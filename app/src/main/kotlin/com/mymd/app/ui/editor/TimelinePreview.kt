@@ -50,12 +50,15 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MAX_STICKER_SCALE
+import com.mymd.app.model.MIN_STICKER_SCALE
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
-import com.mymd.app.model.overlaysAt
+import com.mymd.app.model.overlayClipsInDrawOrderAt
+import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.ui.components.TextFrame
-import com.mymd.app.ui.components.drawStickerOverlay
+import com.mymd.app.ui.components.drawStickerClip
 import com.mymd.app.ui.components.drawTextOverlay
 import com.mymd.app.ui.components.rotatePoint
 import com.mymd.app.ui.components.textFrameOf
@@ -65,6 +68,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -73,14 +77,16 @@ import kotlin.math.roundToLong
 /** Placeholder shown for a text clip whose content is empty (never exported). */
 private const val TEXT_PLACEHOLDER = "双击编辑文字"
 
-private enum class TextDragMode { MOVE, SCALE, ROTATE }
+private enum class OverlayDragMode { MOVE, SCALE, ROTATE }
 
-private data class TextDrag(
+/** One drag on a selected text or sticker overlay. */
+private data class OverlayDrag(
     val clipId: String,
-    val mode: TextDragMode,
+    val mode: OverlayDragMode,
     val start: Offset,
     val centerPx: Offset,
     val initialSizePx: Int,
+    val initialScale: Float,
     val initialRotation: Float,
     val initialTransformX: Float,
     val initialTransformY: Float,
@@ -89,6 +95,19 @@ private data class TextDrag(
     val frameWidth: Float,
     val frameHeight: Float,
 )
+
+/** Axis-aligned overlay bounds (before rotation) in picture pixels. */
+private data class OverlayRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val rotation: Float,
+) {
+    val center: Offset get() = Offset((left + right) / 2f, (top + bottom) / 2f)
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+}
 
 /** Letterboxed picture area plus overlays, the gap timecode and the clock. */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -135,7 +154,7 @@ fun TimelinePreview(
     // Reload when an edit changes clip boundaries or speed.
     LaunchedEffect(project) { playback.resync(project) }
 
-    val overlayClips = project.overlaysAt(playhead)
+    val overlayClips = project.overlayClipsInDrawOrderAt(playhead)
     val stickerPaths = project.tracks.flatMap { it.clips }.mapNotNull { it.stickerPath }.distinct()
     LaunchedEffect(stickerPaths) {
         stickerPaths.forEach { path ->
@@ -157,13 +176,18 @@ fun TimelinePreview(
     val latestEditEnd by rememberUpdatedState(onTextEditEnd)
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    var drag by remember { mutableStateOf<TextDrag?>(null) }
+    var drag by remember { mutableStateOf<OverlayDrag?>(null) }
 
     val handleRadiusPx = with(density) { 22.dp.toPx() }
     val rotateOffsetPx = with(density) { 28.dp.toPx() }
+    // Overlay drags snap to the picture's centre lines and edges (issue #6).
+    val overlaySnapPx = with(density) { 8.dp.toPx() }
 
     fun textClip(id: String?): Clip? =
         id?.let { clipId -> latestClips.firstOrNull { it.id == clipId && it.text != null } }
+
+    fun overlayClip(id: String?): Clip? =
+        id?.let { clipId -> latestClips.firstOrNull { it.id == clipId } }
 
     fun clipCenter(clip: Clip): Offset = Offset(
         (0.5f + clip.transform.x).coerceIn(0f, 1f) * canvasSize.width,
@@ -182,15 +206,40 @@ fun TimelinePreview(
         )
     }
 
-    fun hitText(position: Offset): Clip? {
+    /** Bounds of a text block or a sticker square, in picture pixels. */
+    fun rectOf(clip: Clip): OverlayRect? {
+        if (canvasSize.width <= 0 || canvasSize.height <= 0) return null
+        if (clip.text != null) {
+            val frame = frameOf(clip, placeholder = TEXT_PLACEHOLDER)
+            if (frame.isEmpty) return null
+            return OverlayRect(
+                left = frame.left,
+                top = frame.top,
+                right = frame.right,
+                bottom = frame.bottom,
+                rotation = clip.transform.rotation,
+            )
+        }
+        val side = stickerSidePx(canvasSize.width.toFloat(), clip.transform.scale)
+        if (side <= 0f) return null
+        val center = clipCenter(clip)
+        return OverlayRect(
+            left = center.x - side / 2f,
+            top = center.y - side / 2f,
+            right = center.x + side / 2f,
+            bottom = center.y + side / 2f,
+            rotation = clip.transform.rotation,
+        )
+    }
+
+    fun hitOverlay(position: Offset): Clip? {
         if (canvasSize.width == 0 || canvasSize.height == 0) return null
-        return latestClips.firstOrNull { clip ->
-            if (clip.text == null || clip.text?.text.isNullOrBlank()) return@firstOrNull false
-            val frame = frameOf(clip)
-            if (frame.isEmpty) return@firstOrNull false
-            val local = rotatePoint(position, Offset(frame.centerX, frame.centerY), -clip.transform.rotation)
-            local.x in frame.left - 4f..frame.right + 4f &&
-                local.y in frame.top - 4f..frame.bottom + 4f
+        // The last drawn overlay is the topmost one, so test in reverse.
+        return latestClips.asReversed().firstOrNull { clip ->
+            val rect = rectOf(clip) ?: return@firstOrNull false
+            val local = rotatePoint(position, rect.center, -rect.rotation)
+            local.x in rect.left - 4f..rect.right + 4f &&
+                local.y in rect.top - 4f..rect.bottom + 4f
         }
     }
 
@@ -296,18 +345,18 @@ fun TimelinePreview(
                         detectTapGestures(
                             onTap = { position ->
                                 if (editingClipId != null) {
-                                    val frame = textClip(editingClipId)?.let { frameOf(it) }
-                                    val inside = frame != null && !frame.isEmpty &&
-                                        position.x in frame.left..frame.right &&
-                                        position.y in frame.top..frame.bottom
+                                    val rect = textClip(editingClipId)?.let { rectOf(it) }
+                                    val inside = rect != null &&
+                                        position.x in rect.left..rect.right &&
+                                        position.y in rect.top..rect.bottom
                                     if (!inside) commitEditing()
                                     return@detectTapGestures
                                 }
-                                latestOnSelect(hitText(position)?.id)
+                                latestOnSelect(hitOverlay(position)?.id)
                             },
                             onDoubleTap = { position ->
-                                val hit = hitText(position)
-                                if (hit != null) startEditing(hit)
+                                val hit = hitOverlay(position)
+                                if (hit != null && hit.text != null) startEditing(hit)
                             },
                         )
                     }
@@ -317,21 +366,20 @@ fun TimelinePreview(
                                 if (editingClipId != null) return@detectDragGestures
                                 val size = canvasSize
                                 if (size.width == 0 || size.height == 0) return@detectDragGestures
-                                var target = latestSelected?.let { textClip(it) }
-                                if (target == null) target = hitText(position)
+                                var target = latestSelected?.let { overlayClip(it) }
+                                if (target == null) target = hitOverlay(position)
                                 if (target == null) return@detectDragGestures
-                                val frame = frameOf(target)
-                                if (frame.isEmpty) return@detectDragGestures
+                                val rect = rectOf(target) ?: return@detectDragGestures
                                 val center = clipCenter(target)
-                                val pivot = Offset(frame.centerX, frame.centerY)
+                                val pivot = rect.center
                                 val corners = listOf(
-                                    Offset(frame.left, frame.top),
-                                    Offset(frame.right, frame.top),
-                                    Offset(frame.left, frame.bottom),
-                                    Offset(frame.right, frame.bottom),
+                                    Offset(rect.left, rect.top),
+                                    Offset(rect.right, rect.top),
+                                    Offset(rect.left, rect.bottom),
+                                    Offset(rect.right, rect.bottom),
                                 ).map { rotatePoint(it, pivot, target.transform.rotation) }
                                 val rotateHandle = rotatePoint(
-                                    Offset(frame.centerX, frame.top - rotateOffsetPx),
+                                    Offset(rect.center.x, rect.top - rotateOffsetPx),
                                     pivot,
                                     target.transform.rotation,
                                 )
@@ -339,21 +387,22 @@ fun TimelinePreview(
                                     hypot(
                                         (position.x - rotateHandle.x).toDouble(),
                                         (position.y - rotateHandle.y).toDouble(),
-                                    ) <= handleRadiusPx -> TextDragMode.ROTATE
+                                    ) <= handleRadiusPx -> OverlayDragMode.ROTATE
                                     corners.any {
                                         hypot(
                                             (position.x - it.x).toDouble(),
                                             (position.y - it.y).toDouble(),
                                         ) <= handleRadiusPx
-                                    } -> TextDragMode.SCALE
-                                    else -> TextDragMode.MOVE
+                                    } -> OverlayDragMode.SCALE
+                                    else -> OverlayDragMode.MOVE
                                 }
-                                drag = TextDrag(
+                                drag = OverlayDrag(
                                     clipId = target.id,
                                     mode = mode,
                                     start = position,
                                     centerPx = center,
                                     initialSizePx = target.text?.sizePx ?: 42,
+                                    initialScale = target.transform.scale,
                                     initialRotation = target.transform.rotation,
                                     initialTransformX = target.transform.x,
                                     initialTransformY = target.transform.y,
@@ -386,14 +435,32 @@ fun TimelinePreview(
                         ) { change, _ ->
                             val state = drag ?: return@detectDragGestures
                             change.consume()
-                            val clip = textClip(state.clipId) ?: return@detectDragGestures
+                            val clip = overlayClip(state.clipId) ?: return@detectDragGestures
                             val pos = change.position
                             val next = when (state.mode) {
-                                TextDragMode.MOVE -> {
-                                    val cx = (state.centerPx.x + (pos.x - state.start.x))
+                                OverlayDragMode.MOVE -> {
+                                    var cx = (state.centerPx.x + (pos.x - state.start.x))
                                         .coerceIn(0f, state.frameWidth)
-                                    val cy = (state.centerPx.y + (pos.y - state.start.y))
+                                    var cy = (state.centerPx.y + (pos.y - state.start.y))
                                         .coerceIn(0f, state.frameHeight)
+                                    val rect = rectOf(clip)
+                                    if (rect != null) {
+                                        fun snap(
+                                            value: Float,
+                                            half: Float,
+                                            extent: Float,
+                                        ): Float {
+                                            val target = listOf(extent / 2f, half, extent - half)
+                                                .minByOrNull { abs(value - it) }
+                                            return if (target != null && abs(value - target) <= overlaySnapPx) {
+                                                target
+                                            } else {
+                                                value
+                                            }
+                                        }
+                                        cx = snap(cx, rect.width / 2f, state.frameWidth)
+                                        cy = snap(cy, rect.height / 2f, state.frameHeight)
+                                    }
                                     clip.copy(
                                         transform = clip.transform.copy(
                                             x = cx / state.frameWidth - 0.5f,
@@ -401,17 +468,26 @@ fun TimelinePreview(
                                         ),
                                     )
                                 }
-                                TextDragMode.SCALE -> {
+                                OverlayDragMode.SCALE -> {
                                     val distance = hypot(
                                         (pos.x - state.centerPx.x).toDouble(),
                                         (pos.y - state.centerPx.y).toDouble(),
                                     ).toFloat()
                                     val ratio = distance / state.initialDistance
-                                    val sizePx = (state.initialSizePx * ratio)
-                                        .roundToInt().coerceIn(12, 120)
-                                    clip.copy(text = clip.text?.copy(sizePx = sizePx))
+                                    if (clip.text != null) {
+                                        val sizePx = (state.initialSizePx * ratio)
+                                            .roundToInt().coerceIn(12, 120)
+                                        clip.copy(text = clip.text.copy(sizePx = sizePx))
+                                    } else {
+                                        clip.copy(
+                                            transform = clip.transform.copy(
+                                                scale = (state.initialScale * ratio)
+                                                    .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE),
+                                            ),
+                                        )
+                                    }
                                 }
-                                TextDragMode.ROTATE -> {
+                                OverlayDragMode.ROTATE -> {
                                     val angle = atan2(
                                         (pos.y - state.centerPx.y).toDouble(),
                                         (pos.x - state.centerPx.x).toDouble(),
@@ -456,72 +532,63 @@ fun TimelinePreview(
                             )
                         }
                     }
-                    clip.stickerPath?.let { path ->
-                        drawStickerOverlay(
-                            bitmap = bitmaps[path],
-                            centerX = cx,
-                            centerY = cy,
-                            scale = clip.transform.scale,
-                            alpha = clip.transform.alpha,
-                            rotation = clip.transform.rotation,
-                        )
+                    if (clip.text == null) {
+                        drawStickerClip(clip, clip.stickerPath?.let { bitmaps[it] })
                     }
                 }
 
                 // Dashed selection frame, four corner handles and a rotate
-                // handle, all following the text's own rotation.
-                val selected = textClip(selectedTextClipId)?.takeIf { it.id != editingClipId }
-                if (selected != null) {
-                    val frame = frameOf(selected, placeholder = TEXT_PLACEHOLDER)
-                    if (!frame.isEmpty) {
-                        val accent = Palette.Accent
-                        val dash = androidx.compose.ui.graphics.PathEffect
-                            .dashPathEffect(floatArrayOf(10f, 6f))
-                        rotate(selected.transform.rotation, Offset(frame.centerX, frame.centerY)) {
-                            drawLine(
-                                color = accent,
-                                start = Offset(frame.left, frame.top),
-                                end = Offset(frame.right, frame.top),
-                                strokeWidth = 2f,
-                                pathEffect = dash,
-                            )
-                            drawLine(
-                                color = accent,
-                                start = Offset(frame.right, frame.top),
-                                end = Offset(frame.right, frame.bottom),
-                                strokeWidth = 2f,
-                                pathEffect = dash,
-                            )
-                            drawLine(
-                                color = accent,
-                                start = Offset(frame.right, frame.bottom),
-                                end = Offset(frame.left, frame.bottom),
-                                strokeWidth = 2f,
-                                pathEffect = dash,
-                            )
-                            drawLine(
-                                color = accent,
-                                start = Offset(frame.left, frame.bottom),
-                                end = Offset(frame.left, frame.top),
-                                strokeWidth = 2f,
-                                pathEffect = dash,
-                            )
-                            val handleRadius = with(density) { 5.dp.toPx() }
-                            listOf(
-                                Offset(frame.left, frame.top),
-                                Offset(frame.right, frame.top),
-                                Offset(frame.left, frame.bottom),
-                                Offset(frame.right, frame.bottom),
-                            ).forEach { point ->
-                                drawCircle(Color.White, handleRadius, point)
-                                drawCircle(accent, handleRadius * 0.55f, point)
-                            }
-                            val topCenter = Offset(frame.centerX, frame.top)
-                            val rotateHandle = Offset(frame.centerX, frame.top - rotateOffsetPx)
-                            drawLine(accent, topCenter, rotateHandle, strokeWidth = 2f)
-                            drawCircle(Color.White, handleRadius, rotateHandle)
-                            drawCircle(accent, handleRadius * 0.55f, rotateHandle)
+                // handle, all following the overlay's own rotation.
+                val selected = overlayClip(selectedTextClipId)?.takeIf { it.id != editingClipId }
+                val rect = selected?.let { rectOf(it) }
+                if (selected != null && rect != null) {
+                    val accent = Palette.Accent
+                    val dash = androidx.compose.ui.graphics.PathEffect
+                        .dashPathEffect(floatArrayOf(10f, 6f))
+                    rotate(selected.transform.rotation, rect.center) {
+                        drawLine(
+                            color = accent,
+                            start = Offset(rect.left, rect.top),
+                            end = Offset(rect.right, rect.top),
+                            strokeWidth = 2f,
+                            pathEffect = dash,
+                        )
+                        drawLine(
+                            color = accent,
+                            start = Offset(rect.right, rect.top),
+                            end = Offset(rect.right, rect.bottom),
+                            strokeWidth = 2f,
+                            pathEffect = dash,
+                        )
+                        drawLine(
+                            color = accent,
+                            start = Offset(rect.right, rect.bottom),
+                            end = Offset(rect.left, rect.bottom),
+                            strokeWidth = 2f,
+                            pathEffect = dash,
+                        )
+                        drawLine(
+                            color = accent,
+                            start = Offset(rect.left, rect.bottom),
+                            end = Offset(rect.left, rect.top),
+                            strokeWidth = 2f,
+                            pathEffect = dash,
+                        )
+                        val handleRadius = with(density) { 5.dp.toPx() }
+                        listOf(
+                            Offset(rect.left, rect.top),
+                            Offset(rect.right, rect.top),
+                            Offset(rect.left, rect.bottom),
+                            Offset(rect.right, rect.bottom),
+                        ).forEach { point ->
+                            drawCircle(Color.White, handleRadius, point)
+                            drawCircle(accent, handleRadius * 0.55f, point)
                         }
+                        val topCenter = Offset(rect.center.x, rect.top)
+                        val rotateHandle = Offset(rect.center.x, rect.top - rotateOffsetPx)
+                        drawLine(accent, topCenter, rotateHandle, strokeWidth = 2f)
+                        drawCircle(Color.White, handleRadius, rotateHandle)
+                        drawCircle(accent, handleRadius * 0.55f, rotateHandle)
                     }
                 }
             }

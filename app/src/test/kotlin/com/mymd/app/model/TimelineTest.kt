@@ -335,6 +335,64 @@ class TimelineTest {
     }
 
     @Test
+    fun builtinStickerIdRoundTripsThroughJson() {
+        val p = project(
+            Track("s", TrackKind.STICKER, listOf(
+                Clip(
+                    id = "st", sourcePath = "", sourceDurationMs = 0L,
+                    inMs = 0L, outMs = 2_000L, timelineStartMs = 500L,
+                    stickerAsset = "builtin:star",
+                    transform = Transform(scale = 0.8f, x = 0.1f, y = -0.2f, rotation = 12f, alpha = 0.9f),
+                ),
+            )),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        val clip = decoded.tracks.single().clips.single()
+        assertEquals("builtin:star", clip.stickerAsset)
+        assertNull(clip.stickerPath)
+        assertEquals(p, decoded)
+    }
+
+    @Test
+    fun importedStickerKeepsItsFilePathAndNoBundledId() {
+        val p = project(
+            Track("s", TrackKind.STICKER, listOf(
+                Clip(
+                    id = "st", sourcePath = "", sourceDurationMs = 0L,
+                    inMs = 0L, outMs = 2_000L, timelineStartMs = 0L,
+                    stickerPath = "/projects/p/assets/uuid.png",
+                ),
+            )),
+        )
+        val clip = TimelineJson.decode(TimelineJson.encode(p))!!.tracks.single().clips.single()
+        assertEquals("/projects/p/assets/uuid.png", clip.stickerPath)
+        assertNull(clip.stickerAsset)
+    }
+
+    @Test
+    fun overlayDrawOrderIsTheReverseOfTrackOrder() {
+        val text = Clip(
+            id = "txt", sourcePath = "", sourceDurationMs = 0L,
+            inMs = 0L, outMs = 5_000L, timelineStartMs = 0L,
+            text = TextOverlay("标题"),
+        )
+        val sticker = Clip(
+            id = "st", sourcePath = "", sourceDurationMs = 0L,
+            inMs = 0L, outMs = 5_000L, timelineStartMs = 0L,
+            stickerAsset = "builtin:check",
+        )
+        val p = project(
+            Track("t", TrackKind.TEXT, listOf(text)),
+            Track("s", TrackKind.STICKER, listOf(sticker)),
+        )
+        // The text track is first, so it is drawn last and wins.
+        assertEquals(listOf("st", "txt"), p.overlayClipsInDrawOrder().map { it.id })
+        assertEquals(listOf("st", "txt"), p.overlayClipsInDrawOrderAt(1_000).map { it.id })
+        // The selection/top-first helper keeps track order.
+        assertEquals(listOf("txt", "st"), p.overlaysAt(1_000).map { it.id })
+    }
+
+    @Test
     fun wrapTextHonoursExplicitBreaksAndMaxWidth() {
         val measure = { s: String -> s.length.toFloat() * 10f }
         assertEquals(listOf("ab", "cdef"), wrapTextLines("ab\ncdef", 100f, measure))

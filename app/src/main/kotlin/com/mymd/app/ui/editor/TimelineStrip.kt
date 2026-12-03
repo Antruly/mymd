@@ -67,6 +67,7 @@ import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.builtinStickerLabel
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.endMs
 import com.mymd.app.model.trackOf
@@ -733,6 +734,7 @@ private fun isImagePath(path: String): Boolean =
 
 private fun clipLabel(clip: Clip): String = when {
     clip.text != null -> clip.text.text.ifBlank { "文字" }
+    clip.stickerAsset != null -> builtinStickerLabel(clip.stickerAsset) ?: "贴纸"
     clip.stickerPath != null -> "贴纸"
     else -> clip.sourcePath.substringAfterLast('/')
 }

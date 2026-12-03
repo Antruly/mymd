@@ -4,13 +4,17 @@ import android.media.MediaMetadataRetriever
 import com.mymd.app.data.AppDirs
 import com.mymd.app.model.Clip
 import com.mymd.app.model.Project
+import com.mymd.app.model.STICKER_SIZE_FRACTION
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.clipsOf
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.estimatedTextWidth
+import com.mymd.app.model.overlayClipsInDrawOrder
+import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.model.videoClips
 import com.mymd.app.model.wrapTextLines
+import com.mymd.app.ui.components.renderBuiltinSticker
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -35,6 +39,8 @@ object TimelineExportPlan {
         silentSources: Set<String> = emptySet(),
         imageSources: Set<String> = emptySet(),
         clipFonts: Map<String, String> = emptyMap(),
+        /** Rasterised PNGs for built-in stickers, keyed by clip id. */
+        stickerImages: Map<String, String> = emptyMap(),
     ): List<String> {
         require(output.isNotBlank()) { "output must not be blank" }
         val video = project.videoClips()
@@ -67,7 +73,7 @@ object TimelineExportPlan {
         // filtergraph input pad can only be consumed once without a split.
         val stickerInputs = LinkedHashMap<String, Int>()
         stickerClips.forEach { clip ->
-            val path = clip.stickerPath
+            val path = stickerImages[clip.id] ?: clip.stickerPath
             require(!path.isNullOrBlank()) { "sticker clip ${clip.id} has no image" }
             stickerInputs[clip.id] = video.size + stickerInputs.size
             inputs += listOf("-i", path)
@@ -86,7 +92,8 @@ object TimelineExportPlan {
         graph.append("${concatInputs}concat=n=${segments.size}:v=1:a=1[vcat][acat];")
 
         var current = "vcat"
-        val overlays = (textClips + stickerClips).sortedBy { it.timelineStartMs }
+        // Bottom-most track first, exactly the preview's draw order (issue #6).
+        val overlays = project.overlayClipsInDrawOrder()
         overlays.forEachIndexed { index, clip ->
             val next = "vo$index"
             when {
@@ -112,20 +119,35 @@ object TimelineExportPlan {
                     )
                     graph.append("[$next];")
                 }
-                clip.stickerPath != null -> {
+                clip.stickerPath != null || clip.stickerAsset != null -> {
                     val input = stickerInputs.getValue(clip.id)
-                    val side = (minOf(project.width, project.height) * 0.28f *
-                        clip.transform.scale.coerceIn(0.15f, 3f)).roundToInt().coerceAtLeast(1)
-                    val cx = (0.5f + clip.transform.x) * project.width
-                    val cy = (0.5f + clip.transform.y) * project.height
-                    val x = (cx - side / 2f).roundToInt()
-                    val y = (cy - side / 2f).roundToInt()
+                    val side = stickerSidePx(
+                        project.width.toFloat(),
+                        clip.transform.scale,
+                    ).roundToInt().coerceAtLeast(1)
+                    val cx = (0.5f + clip.transform.x).coerceIn(0f, 1f)
+                    val cy = (0.5f + clip.transform.y).coerceIn(0f, 1f)
                     val start = clip.timelineStartMs
                     val end = start + clip.durationMs()
                     val alpha = String.format(Locale.US, "%.2f", clip.transform.alpha.coerceIn(0f, 1f))
+                    val rotation = clip.transform.rotation
                     graph.append("[$input:v]scale=$side:$side,format=rgba,")
+                    if (rotation != 0f) {
+                        val degrees = decimal(rotation)
+                        val radius = "$degrees*PI/180"
+                        graph.append(
+                            "rotate=a=$radius:ow=rotw($radius):oh=roth($radius):fillcolor=none,",
+                        )
+                    }
                     graph.append("colorchannelmixer=aa=$alpha[st$index];")
-                    graph.append("[$current][st$index]overlay=$x:$y:enable=")
+                    // Centre with overlay_w/overlay_h so a rotated PNG's grown
+                    // bounding box keeps the same centre as the preview.
+                    graph.append("[$current][st$index]overlay=")
+                    graph.append(
+                        "x=(W*${decimal(cx)})-(overlay_w/2):" +
+                            "y=(H*${decimal(cy)})-(overlay_h/2):",
+                    )
+                    graph.append("enable=")
                     graph.append("between(t\\,${seconds(start)}\\,${seconds(end)})[$next];")
                 }
                 else -> return@forEachIndexed
@@ -349,6 +371,28 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 val file = File(path)
                 if (isImage(file)) images += path else if (!hasAudio(file)) silent += path
             }
+            // Bundled stickers are vectors; rasterise each clip once into work/
+            // so ffmpeg gets a PNG while the preview keeps drawing vectors.
+            val stickerImages = HashMap<String, String>()
+            project.clipsOf(TrackKind.STICKER).forEach { clip ->
+                val asset = clip.stickerAsset ?: return@forEach
+                val bitmap = renderBuiltinSticker(asset, 512)
+                    ?: return TimelineExportResult(false, null, "贴纸素材缺失")
+                val file = File(AppDirs.work, "tl-sticker-${clip.id}-$stamp.png")
+                file.parentFile?.mkdirs()
+                val written = runCatching {
+                    file.outputStream().use { stream ->
+                        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, stream)
+                    }
+                }.getOrDefault(false)
+                bitmap.recycle()
+                if (!written) {
+                    file.delete()
+                    return TimelineExportResult(false, null, "贴纸素材缺失")
+                }
+                stickerImages[clip.id] = file.absolutePath
+                tempFiles += file
+            }
             val args = TimelineExportPlan.build(
                 project = project,
                 output = output.absolutePath,
@@ -357,6 +401,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 silentSources = silent,
                 imageSources = images,
                 clipFonts = clipFonts,
+                stickerImages = stickerImages,
             )
             val expected = project.durationMs()
             val result = editor.run(args, expected, onProgress)

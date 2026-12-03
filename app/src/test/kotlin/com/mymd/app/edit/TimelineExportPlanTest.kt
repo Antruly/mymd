@@ -133,10 +133,86 @@ class TimelineExportPlanTest {
         assertTrue(filter.contains("overlay="))
         assertTrue(filter.contains("between(t\\,4.000\\,5.500)"))
         assertTrue(args.contains("/work/sticker.png"))
-        assertTrue(filter.contains("scale=202:202"))
-        // Concatenated picture is fed into the overlay chain, in start order.
-        assertTrue(filter.contains("[vcat]drawtext="))
-        assertTrue(filter.contains("overlay="))
+        assertTrue(filter.contains("scale=180:180"))
+        // The sticker track is below the text track, so it is composited
+        // first and the text wins (issue #6 layer order).
+        assertTrue(filter.contains("[vcat][st0]overlay="))
+        assertTrue(filter.contains("x=(W*0.5)"))
+        assertTrue(filter.contains("y=(H*0.5)"))
+    }
+
+    @Test
+    fun builtinStickerUsesTheRasterisedPngInput() {
+        val sticker = Clip(
+            id = "s1",
+            sourcePath = "",
+            sourceDurationMs = 0L,
+            inMs = 0L,
+            outMs = 2_000L,
+            timelineStartMs = 0L,
+            stickerAsset = "builtin:arrow",
+        )
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                Track("s", TrackKind.STICKER, listOf(sticker)),
+            ),
+        )
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            stickerImages = mapOf("s1" to "/work/tl-sticker-s1.png"),
+        )
+        assertTrue(args.contains("/work/tl-sticker-s1.png"))
+        assertTrue(filterOf(args).contains("[1:v]scale=180:180"))
+    }
+
+    @Test
+    fun stickerTrackBelowTextIsCompositedFirst() {
+        val text = textClip("t1", 0, 2_000)
+        val sticker = stickerClip("s1", 0, 2_000)
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                Track("t", TrackKind.TEXT, listOf(text)),
+                Track("s", TrackKind.STICKER, listOf(sticker)),
+            ),
+        )
+        val filter = filterOf(
+            TimelineExportPlan.build(
+                project,
+                "/out.mp4",
+                mapOf("t1" to "/work/t.txt"),
+                "/system/fonts/font.ttf",
+            ),
+        )
+        // The lower sticker track is drawn before drawtext, so text wins.
+        val stickerAt = filter.indexOf("[vcat][st0]overlay=")
+        val textAt = filter.indexOf("drawtext=")
+        assertTrue(stickerAt in 0 until textAt)
+        assertTrue(filter.contains("[vo0]drawtext="))
+    }
+
+    @Test
+    fun rotatedStickerKeepsItsCentre() {
+        val sticker = stickerClip("s1", 1_000, 2_000).let { clip ->
+            clip.copy(transform = clip.transform.copy(rotation = 30f, x = 0.1f, y = -0.2f))
+        }
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 3_000))),
+                Track("s", TrackKind.STICKER, listOf(sticker)),
+            ),
+        )
+        val filter = filterOf(
+            TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""),
+        )
+        assertTrue(filter.contains("rotate=a=30*PI/180:ow=rotw(30*PI/180)"))
+        assertTrue(filter.contains("x=(W*0.6)-(overlay_w/2)"))
+        assertTrue(filter.contains("y=(H*0.3)-(overlay_h/2)"))
+        assertTrue(filter.contains("enable=between(t\\,1.000\\,3.000)"))
     }
 
     @Test

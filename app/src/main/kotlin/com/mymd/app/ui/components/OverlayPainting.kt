@@ -10,9 +10,11 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.mymd.app.model.Clip
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.TEXT_REFERENCE_WIDTH_PX
 import com.mymd.app.model.estimatedTextWidth
+import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.model.wrapTextLines
 import kotlin.math.roundToInt
@@ -250,7 +252,7 @@ fun DrawScope.drawTextOverlay(
 
 /**
  * Draws an image sticker centred at normalised coordinates with the export's
- * `min(w, h) * 0.28 * scale` sizing rule, optionally rotated.
+ * `frameWidth * 0.25 * scale` sizing rule, optionally rotated.
  */
 fun DrawScope.drawStickerOverlay(
     bitmap: ImageBitmap?,
@@ -261,7 +263,7 @@ fun DrawScope.drawStickerOverlay(
     rotation: Float = 0f,
 ) {
     if (bitmap == null) return
-    val side = minOf(size.width, size.height) * 0.28f * scale.coerceIn(0.15f, 3f)
+    val side = stickerSidePx(size.width, scale)
     if (side <= 0f) return
     val cx = centerX.coerceIn(0f, 1f) * size.width
     val cy = centerY.coerceIn(0f, 1f) * size.height
@@ -279,6 +281,39 @@ fun DrawScope.drawStickerOverlay(
         alpha = alpha.coerceIn(0f, 1f),
     )
     canvas.restore()
+}
+
+/**
+ * Draws either a bundled vector sticker or an imported bitmap, using one
+ * geometry rule so preview and export agree (issue #6). [bitmap] may be null
+ * while an imported image is still decoding.
+ */
+fun DrawScope.drawStickerClip(clip: Clip, bitmap: ImageBitmap?) {
+    val asset = clip.stickerAsset
+    if (asset != null) {
+        val side = stickerSidePx(size.width, clip.transform.scale)
+        if (side <= 0f) return
+        val cx = (0.5f + clip.transform.x).coerceIn(0f, 1f) * size.width
+        val cy = (0.5f + clip.transform.y).coerceIn(0f, 1f) * size.height
+        drawBuiltinSticker(
+            canvas = drawContext.canvas.nativeCanvas,
+            id = asset,
+            left = cx - side / 2f,
+            top = cy - side / 2f,
+            side = side,
+            rotation = clip.transform.rotation,
+            alpha = clip.transform.alpha,
+        )
+    } else {
+        drawStickerOverlay(
+            bitmap = bitmap,
+            centerX = 0.5f + clip.transform.x,
+            centerY = 0.5f + clip.transform.y,
+            scale = clip.transform.scale,
+            alpha = clip.transform.alpha,
+            rotation = clip.transform.rotation,
+        )
+    }
 }
 
 /** Rotates [point] around [pivot] by [degrees]; used for handle hit-testing. */

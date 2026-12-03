@@ -113,6 +113,13 @@ class ProjectStore(
         return assetsDir
     }
 
+    /** Per-project asset directory: `projects/<id>/assets/` (SPEC §17, issue #6). */
+    fun assetsDir(projectId: String): File {
+        val dir = File(File(projectsDir, projectId), "assets")
+        if (!dir.isDirectory) dir.mkdirs()
+        return dir
+    }
+
     /** Writes one sticker PNG, returning its absolute path or null on failure. */
     fun saveStickerAsset(name: String, bytes: (File) -> Boolean): String? {
         val file = File(assetsDir(), name)

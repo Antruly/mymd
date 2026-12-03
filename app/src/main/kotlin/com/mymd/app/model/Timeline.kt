@@ -69,7 +69,14 @@ data class Clip(
     val volume: Float = 1f,
     val transform: Transform = Transform(),
     val text: TextOverlay? = null,
+    /**
+     * Imported sticker image copied into the project's `assets/` directory.
+     * Bundled stickers use [stickerAsset] instead; the two are mutually
+     * exclusive but old projects only know this field.
+     */
     val stickerPath: String? = null,
+    /** Bundled sticker id such as `builtin:arrow` (issue #6). */
+    val stickerAsset: String? = null,
     /** Animation keys, positioned relative to the clip's timeline start. */
     val keyframes: List<Keyframe> = emptyList(),
 )
@@ -222,6 +229,24 @@ fun Project.overlaysAt(positionMs: Long): List<Clip> =
     tracks.filter { it.kind == TrackKind.TEXT || it.kind == TrackKind.STICKER }
         .flatMap { track -> if (track.visible) track.clips else emptyList() }
         .filter { positionMs >= it.timelineStartMs && positionMs < it.endMs() }
+
+/**
+ * All TEXT/STICKER clips in compositing order, bottom-most track first, so
+ * drawing them in list order gives the same layer order as the track list
+ * (first track wins, SPEC §4.4). The preview uses the position-filtered
+ * variant and the exporter uses this full list with per-clip time windows;
+ * sharing the order keeps preview and output consistent (issue #6).
+ */
+fun Project.overlayClipsInDrawOrder(): List<Clip> =
+    tracks.asReversed()
+        .filter { it.kind == TrackKind.TEXT || it.kind == TrackKind.STICKER }
+        .flatMap { track -> if (track.visible) track.clips else emptyList() }
+
+/** [overlayClipsInDrawOrder] restricted to clips visible at [positionMs]. */
+fun Project.overlayClipsInDrawOrderAt(positionMs: Long): List<Clip> =
+    overlayClipsInDrawOrder().filter {
+        positionMs >= it.timelineStartMs && positionMs < it.endMs()
+    }
 
 /** Moves the track with [trackId] to [toIndex], changing compositing order. */
 fun Project.moveTrack(trackId: String, toIndex: Int): Project {
@@ -378,6 +403,11 @@ fun Project.addClip(kind: TrackKind, clip: Clip): Project {
     )
 }
 
+/** Appends [clip] to a specific track; unknown ids leave the project unchanged. */
+fun Project.addClipToTrack(trackId: String, clip: Clip): Project = updateTrack(trackId) { track ->
+    track.copy(clips = track.clips + clip)
+}
+
 /**
  * Pushes clips right so they never overlap inside a track: sorted by start,
  * a clip that begins before the previous end is moved to that end.
@@ -510,6 +540,7 @@ object TimelineJson {
             })
         }
         clip.stickerPath?.let { put("stickerPath", it) }
+        clip.stickerAsset?.let { put("stickerAsset", it) }
         if (clip.keyframes.isNotEmpty()) {
             put("keyframes", JSONArray().apply {
                 clip.keyframes.forEach { key ->
@@ -566,6 +597,7 @@ object TimelineJson {
                 )
             },
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
+            stickerAsset = json.optString("stickerAsset").takeIf { it.isNotBlank() },
             keyframes = json.optJSONArray("keyframes")?.let { array ->
                 (0 until array.length()).map { i ->
                     val key = array.getJSONObject(i)

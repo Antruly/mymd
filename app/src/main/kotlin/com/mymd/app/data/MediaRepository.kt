@@ -1,16 +1,33 @@
 package com.mymd.app.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
+import com.mymd.app.model.StickerImportRules
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.UUID
+
+/** Outcome of one sticker import; [reason] is user-facing when [path] is null. */
+data class StickerImportResult(
+    val path: String?,
+    val reason: String? = null,
+    /** The source was animated; only its first frame was kept. */
+    val animated: Boolean = false,
+) {
+    val ok: Boolean get() = path != null
+}
 
 /**
  * Plaintext media library: imports from SAF URIs into the app-private media
@@ -89,6 +106,66 @@ class MediaRepository(private val context: Context) {
         }
         Unit
     }
+
+    /**
+     * Imports one sticker image from SAF (SPEC §7, issue #6): png/jpg/webp/gif,
+     * at most 8 MB, copied to [targetDir] as `<uuid>.<ext>`. Animated sources
+     * are reduced to their first frame and written as PNG. Rejections carry the
+     * exact Chinese reason the UI shows.
+     */
+    suspend fun importSticker(uri: Uri, targetDir: File): StickerImportResult =
+        withContext(Dispatchers.IO) {
+            val (name, reportedSize) = displayInfo(uri)
+            val extension = StickerImportRules.extensionOf(name)
+                ?: StickerImportRules.extensionForMime(context.contentResolver.getType(uri))
+            StickerImportRules.rejection(extension, reportedSize)?.let {
+                return@withContext StickerImportResult(null, it)
+            }
+            val ext = extension ?: return@withContext StickerImportResult(
+                null,
+                StickerImportRules.REASON_FORMAT,
+            )
+            if (!targetDir.isDirectory && !targetDir.mkdirs() && !targetDir.isDirectory) {
+                return@withContext StickerImportResult(null, StickerImportRules.REASON_READ)
+            }
+            val id = UUID.randomUUID().toString()
+            val target = File(targetDir, "$id.$ext")
+            val copyFailure = copyLimited(uri, target)
+            if (copyFailure != null) {
+                target.delete()
+                return@withContext StickerImportResult(null, copyFailure)
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(target.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                target.delete()
+                return@withContext StickerImportResult(null, StickerImportRules.REASON_READ)
+            }
+            val animated = StickerImportRules.canAnimate(ext) && isAnimatedImage(target, ext)
+            if (!animated) {
+                return@withContext StickerImportResult(target.absolutePath)
+            }
+            // Animated: rasterise the first frame only.
+            val bitmap = decodeFirstFrame(target, targetWidth = 512)
+            if (bitmap == null) {
+                target.delete()
+                return@withContext StickerImportResult(null, StickerImportRules.REASON_READ)
+            }
+            val png = File(targetDir, "$id.png")
+            val written = runCatching {
+                png.outputStream().use { stream ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                }
+            }.getOrDefault(false)
+            bitmap.recycle()
+            target.delete()
+            if (!written || !png.isFile) {
+                png.delete()
+                StickerImportResult(null, StickerImportRules.REASON_READ)
+            } else {
+                StickerImportResult(png.absolutePath, animated = true)
+            }
+        }
 
     fun durationMs(file: File): Long {
         val retriever = MediaMetadataRetriever()
@@ -233,5 +310,137 @@ class MediaRepository(private val context: Context) {
             counter++
         }
         return candidate
+    }
+
+    /** Copies [uri] to [target] while enforcing the 8 MB sticker limit. */
+    private fun copyLimited(uri: Uri, target: File): String? {
+        val stream = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+            ?: return StickerImportRules.REASON_READ
+        return try {
+            stream.use { input ->
+                target.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > StickerImportRules.MAX_BYTES) {
+                            return StickerImportRules.REASON_SIZE
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                    if (total == 0L) StickerImportRules.REASON_READ else null
+                }
+            }
+        } catch (e: SecurityException) {
+            StickerImportRules.REASON_READ
+        } catch (e: IOException) {
+            StickerImportRules.REASON_READ
+        } catch (e: RuntimeException) {
+            StickerImportRules.REASON_READ
+        }
+    }
+
+    /** Display name and reported byte size; size is -1 when unknown. */
+    private fun displayInfo(uri: Uri): Pair<String?, Long> {
+        val info = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                    cursor.getString(nameIndex)
+                } else {
+                    null
+                }
+                val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                    cursor.getLong(sizeIndex)
+                } else {
+                    -1L
+                }
+                name to size
+            }
+        }.getOrNull()
+        return info ?: (displayName(uri) to -1L)
+    }
+
+    /** True when an animated GIF/WebP would otherwise lose its extra frames. */
+    private fun isAnimatedImage(file: File, extension: String): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return runCatching {
+                val source = ImageDecoder.createSource(file)
+                ImageDecoder.decodeDrawable(source) { decoder, _, _ ->
+                    decoder.setTargetSize(64, 64)
+                } is AnimatedImageDrawable
+            }.getOrDefault(false)
+        }
+        // Pre-P has no ImageDecoder; only WebP exposes animation markers we
+        // can cheaply check, so a static GIF simply imports unchanged.
+        if (extension != "webp") return false
+        return runCatching {
+            val bytes = file.readBytes()
+            containsAscii(bytes, "ANMF") || containsAscii(bytes, "ANIM")
+        }.getOrDefault(false)
+    }
+
+    private fun containsAscii(bytes: ByteArray, text: String): Boolean {
+        if (bytes.size < text.length) return false
+        val needle = text.toByteArray(Charsets.US_ASCII)
+        outer@ for (start in 0..bytes.size - needle.size) {
+            for (i in needle.indices) {
+                if (bytes[start + i] != needle[i]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
+    /** Decodes an image file scaled to at most [targetWidth] px wide. */
+    private fun decodeScaledFile(file: File, targetWidth: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= targetWidth) sample *= 2
+        val decoded = BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return null
+        if (decoded.width <= targetWidth) return decoded
+        val height = (decoded.height.toLong() * targetWidth / decoded.width)
+            .toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(decoded, targetWidth, height, true)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
+    }
+
+    /**
+     * First frame of an animated GIF/WebP. Animated WebP has no reliable
+     * BitmapFactory frame, so ImageDecoder is used on P+; both paths scale
+     * while decoding so a large source cannot exhaust the heap.
+     */
+    private fun decodeFirstFrame(file: File, targetWidth: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    val width = info.size.width.coerceAtLeast(1)
+                    val height = info.size.height.coerceAtLeast(1)
+                    val target = targetWidth.coerceAtMost(width).coerceAtLeast(1)
+                    val targetHeight = (height.toLong() * target / width)
+                        .toInt().coerceAtLeast(1)
+                    decoder.setTargetSize(target, targetHeight)
+                }
+            }.getOrNull()
+            if (decoded != null) return decoded
+        }
+        return decodeScaledFile(file, targetWidth)
     }
 }

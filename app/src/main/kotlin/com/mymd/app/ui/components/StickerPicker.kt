@@ -36,14 +36,102 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.data.AppDirs
+import com.mymd.app.model.BUILTIN_STICKERS
 import com.mymd.app.ui.theme.Palette
 import java.io.File
 
-/** The twelve built-in emoji stickers (SPEC §5.4). */
+/** The twelve built-in emoji stickers still used by the photo/mosaic editors. */
 val STICKER_EMOJI: List<String> = listOf(
     "😀", "😂", "😍", "😎", "🤔", "😭",
     "🔥", "👍", "🎉", "❤️", "⭐", "🐱",
 )
+
+/**
+ * The editor's sticker rail: the twelve bundled vectors (SPEC §7) plus an
+ * `导入图片` tile. Built-ins are drawn, not downloaded, and [selected] is a
+ * `builtin:<name>` id so the tile can show its active ring.
+ */
+@Composable
+fun BuiltinStickerPicker(
+    selected: String?,
+    onPick: (String) -> Unit,
+    onPickImage: () -> Unit,
+) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(BUILTIN_STICKERS, key = { it.id }) { sticker ->
+            val active = selected == sticker.id
+            val shape = RoundedCornerShape(14.dp)
+            Column(
+                modifier = Modifier
+                    .height(62.dp)
+                    .width(56.dp)
+                    .clip(shape)
+                    .background(
+                        if (active) Palette.Accent.copy(alpha = 0.16f)
+                        else Palette.SurfaceHi.copy(alpha = 0.7f),
+                    )
+                    .border(
+                        width = if (active) 1.5.dp else 1.dp,
+                        color = if (active) Palette.Accent else Palette.Line,
+                        shape = shape,
+                    )
+                    .clickable(
+                        onClickLabel = sticker.label,
+                        onClick = { onPick(sticker.id) },
+                    )
+                    .padding(vertical = 5.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                BuiltinStickerIcon(
+                    assetId = sticker.id,
+                    modifier = Modifier.size(30.dp),
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = sticker.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (active) Palette.Accent else Palette.Muted,
+                    maxLines = 1,
+                )
+            }
+        }
+        item {
+            val shape = RoundedCornerShape(14.dp)
+            Column(
+                modifier = Modifier
+                    .height(62.dp)
+                    .width(66.dp)
+                    .clip(shape)
+                    .background(Palette.SurfaceHi.copy(alpha = 0.7f))
+                    .border(1.dp, Palette.Line, shape)
+                    .clickable(onClick = onPickImage)
+                    .padding(horizontal = 4.dp, vertical = 5.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.AddPhotoAlternate,
+                    contentDescription = null,
+                    tint = Palette.Muted,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "导入图片",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
 
 /**
  * Horizontal emoji rail plus a `相册图片` tile. Passing null to [onPick] clears

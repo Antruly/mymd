@@ -69,7 +69,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -80,7 +79,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import coil.compose.AsyncImage
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
@@ -92,16 +90,21 @@ import com.mymd.app.model.Clip
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
+import com.mymd.app.model.MediaItem
+import com.mymd.app.model.MediaKind
 import com.mymd.app.model.Project
+import com.mymd.app.model.StickerImportRules
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
-import com.mymd.app.model.Transform
 import com.mymd.app.model.addClip
+import com.mymd.app.model.builtinStickerLabel
+import com.mymd.app.model.defaultStickerTransform
 import com.mymd.app.model.deleteClip
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
+import com.mymd.app.model.isStickerClip
 import com.mymd.app.model.moveTrack
 import com.mymd.app.model.reflowTracks
 import com.mymd.app.model.splitClipDetailed
@@ -110,24 +113,18 @@ import com.mymd.app.model.updateClip
 import com.mymd.app.model.updateTrack
 import com.mymd.app.model.videoClips
 import com.mymd.app.ui.LocalAppState
-import com.mymd.app.ui.LocalMediaImageLoader
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.AuroraBackground
+import com.mymd.app.ui.components.BuiltinStickerPicker
 import com.mymd.app.ui.components.ExportDialog
 import com.mymd.app.ui.components.ExportState
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
-import com.mymd.app.ui.components.STICKER_EMOJI
-import com.mymd.app.ui.components.StickerPicker
 import com.mymd.app.ui.components.TextControls
 import com.mymd.app.ui.components.TextState
-import com.mymd.app.ui.components.decodeSticker
-import com.mymd.app.ui.components.renderEmojiBitmap
-import com.mymd.app.ui.components.writeStickerPng
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
-import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -374,22 +371,30 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         val target = pendingStickerClipId
         pendingStickerClipId = null
         scope.launch {
-            val saved = withContext(Dispatchers.IO) {
-                val bitmap = decodeSticker(context, uri, 512) ?: return@withContext null
-                val dir = store.assetsDir()
-                if (!dir.isDirectory && !dir.mkdirs()) return@withContext null
-                val file = File(dir, "sticker-${UUID.randomUUID()}.png")
-                writeStickerPng(bitmap, file)?.absolutePath
+            val result = withContext(Dispatchers.IO) {
+                repository.importSticker(uri, store.assetsDir(projectId))
             }
-            if (saved == null) {
-                snackbarHostState.showSnackbar("无法读取这张图片")
+            val path = result.path
+            if (path == null) {
+                snackbarHostState.showSnackbar(
+                    result.reason ?: StickerImportRules.REASON_READ,
+                )
                 return@launch
             }
+            if (result.animated) {
+                // The file on disk is now a still PNG; say so explicitly.
+                snackbarHostState.showSnackbar(StickerImportRules.ANIMATED_NOTE)
+            }
             if (target != null) {
-                commitEdit { p -> p.updateClip(target) { it.copy(stickerPath = saved) } }
+                commitEdit { p ->
+                    p.updateClip(target) { it.copy(stickerPath = path, stickerAsset = null) }
+                }
             } else {
                 val base = project ?: return@launch
-                commitEdit { addStickerClip(base, saved) }
+                val clip = newStickerClip(base, playback.playheadMs, stickerPath = path)
+                commitEdit { p -> p.addClip(TrackKind.STICKER, clip) }
+                selectedClipId = clip.id
+                refreshPlayback()
             }
         }
     }
@@ -456,6 +461,42 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 export = ExportState(false, 0f, "", result.error ?: "导出失败，请重试")
             }
         }
+    }
+
+    /**
+     * Material panel `添加`: every selected item becomes a clip on the first
+     * track of [kind], starting at the playhead and packed back to back.
+     * `reflowTracks` keeps the track non-overlapping if something already sits
+     * under the playhead (SPEC §3).
+     */
+    fun addMediaClips(kind: TrackKind, items: List<MediaItem>) {
+        val base = project ?: return
+        if (items.isEmpty()) return
+        var next = base
+        var cursor = playback.playheadMs.coerceAtLeast(0L)
+        var firstId: String? = null
+        items.forEach { item ->
+            val duration = when {
+                kind == TrackKind.AUDIO -> item.durationMs.coerceAtLeast(500L)
+                item.kind == MediaKind.PHOTO -> 3_000L
+                else -> item.durationMs.coerceAtLeast(500L)
+            }
+            val clip = Clip(
+                id = UUID.randomUUID().toString(),
+                sourcePath = item.file.absolutePath,
+                sourceDurationMs = if (item.kind == MediaKind.PHOTO) duration else item.durationMs,
+                inMs = 0L,
+                outMs = duration,
+                timelineStartMs = cursor,
+            )
+            if (firstId == null) firstId = clip.id
+            next = next.addClip(kind, clip)
+            cursor += duration
+        }
+        if (next == base) return
+        commitEdit { next.reflowTracks() }
+        selectedClipId = firstId
+        refreshPlayback()
     }
 
     val current = project
@@ -781,6 +822,24 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                     onEditStart = { beginEdit() },
                                     onEditEnd = { finishEdit() },
                                     onPickSticker = { stickerSheetFor = selected.id },
+                                    onEditTime = { handle ->
+                                        trimDialog = TrimDialogState(
+                                            clipId = selected.id,
+                                            handle = handle,
+                                            value = formatTrimTime(
+                                                if (handle == TrimHandle.LEFT) {
+                                                    selected.timelineStartMs
+                                                } else {
+                                                    selected.endMs()
+                                                },
+                                            ),
+                                            title = if (handle == TrimHandle.LEFT) {
+                                                "开始时间"
+                                            } else {
+                                                "结束时间"
+                                            },
+                                        )
+                                    },
                                     onDelete = { deleteClip(selected) },
                                     onDuplicate = { duplicateClip(selected) },
                                 )
@@ -808,41 +867,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     if (addSheet) {
-        AddClipSheet(
+        MaterialSheet(
             repository = repository,
             onDismiss = { addSheet = false },
-            onAddVideo = { item ->
+            onAdd = { kind, items ->
                 addSheet = false
-                val duration = item.durationMs.coerceAtLeast(500L)
-                val clip = Clip(
-                    id = UUID.randomUUID().toString(),
-                    sourcePath = item.file.absolutePath,
-                    sourceDurationMs = duration,
-                    inMs = 0L,
-                    outMs = duration,
-                    timelineStartMs = playback.playheadMs,
-                )
-                commitEdit { p -> p.addClip(TrackKind.VIDEO, clip).reflowTracks() }
-                selectedClipId = clip.id
-                refreshPlayback()
-            },
-            onAddPhoto = { item ->
-                addSheet = false
-                val clip = Clip(
-                    id = UUID.randomUUID().toString(),
-                    sourcePath = item.file.absolutePath,
-                    sourceDurationMs = 3_000L,
-                    inMs = 0L,
-                    outMs = 3_000L,
-                    timelineStartMs = playback.playheadMs,
-                )
-                commitEdit { p -> p.addClip(TrackKind.VIDEO, clip).reflowTracks() }
-                selectedClipId = clip.id
-                refreshPlayback()
+                addMediaClips(kind, items)
             },
             onAddText = {
                 addSheet = false
-                val base = project ?: return@AddClipSheet
+                val base = project ?: return@MaterialSheet
                 val clip = newTextClip(base, playback.playheadMs)
                 commitEdit { p -> p.addClip(TrackKind.TEXT, clip) }
                 selectedClipId = clip.id
@@ -858,40 +892,34 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     val pickerTarget = stickerSheetFor
     if (pickerTarget != null) {
         val target = pickerTarget.takeIf { it.isNotBlank() }
+        val targetClip = target?.let { id ->
+            project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+        }
         StickerPickerDialog(
-            selected = target?.let { id ->
-                project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }?.stickerPath
-            },
+            selected = targetClip?.stickerAsset,
             onDismiss = { stickerSheetFor = null },
-            onPickEmoji = { emoji ->
-                if (emoji == null) {
-                    stickerSheetFor = null
-                    return@StickerPickerDialog
-                }
-                scope.launch {
-                    val saved = withContext(Dispatchers.IO) {
-                        val dir = store.assetsDir()
-                        if (!dir.isDirectory && !dir.mkdirs()) return@withContext null
-                        val file = File(dir, "sticker-${UUID.randomUUID()}.png")
-                        writeStickerPng(renderEmojiBitmap(emoji, 512), file)?.absolutePath
+            onPickBuiltin = { assetId ->
+                stickerSheetFor = null
+                if (target != null) {
+                    commitEdit { p ->
+                        p.updateClip(target) {
+                            it.copy(stickerAsset = assetId, stickerPath = null)
+                        }
                     }
-                    stickerSheetFor = null
-                    if (saved == null) {
-                        snackbarHostState.showSnackbar("无法生成贴纸")
-                        return@launch
-                    }
-                    if (target != null) {
-                        commitEdit { p -> p.updateClip(target) { it.copy(stickerPath = saved) } }
-                    } else {
-                        val base = project ?: return@launch
-                        commitEdit { addStickerClip(base, saved) }
-                    }
+                } else {
+                    val base = project ?: return@StickerPickerDialog
+                    val clip = newStickerClip(base, playback.playheadMs, stickerAsset = assetId)
+                    commitEdit { p -> p.addClip(TrackKind.STICKER, clip) }
+                    selectedClipId = clip.id
+                    refreshPlayback()
                 }
             },
             onPickImage = {
                 pendingStickerClipId = target
                 stickerSheetFor = null
-                pickStickerImage.launch(arrayOf("image/*"))
+                pickStickerImage.launch(
+                    arrayOf("image/png", "image/jpeg", "image/webp", "image/gif"),
+                )
             },
         )
     }
@@ -920,7 +948,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 Text(
                     clip.text?.text?.takeIf { it.isNotBlank() }
                         ?: clip.sourcePath.substringAfterLast('/')
-                            .ifBlank { if (clip.stickerPath != null) "贴纸" else "片段" },
+                            .ifBlank { if (clip.isStickerClip()) "贴纸" else "片段" },
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1144,6 +1172,8 @@ private data class TrimDialogState(
     val handle: TrimHandle,
     val value: String,
     val error: Boolean = false,
+    /** Overrides the `精确入点/出点` title for sticker start/end edits. */
+    val title: String? = null,
 )
 
 @Composable
@@ -1159,7 +1189,10 @@ private fun TrimTimeDialog(
         titleContentColor = Palette.Ink,
         textContentColor = Palette.Muted,
         title = {
-            Text(if (state.handle == TrimHandle.LEFT) "精确入点" else "精确出点")
+            Text(
+                state.title
+                    ?: if (state.handle == TrimHandle.LEFT) "精确入点" else "精确出点",
+            )
         },
         text = {
             Column {
@@ -1491,6 +1524,7 @@ private fun ClipInspector(
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
     onPickSticker: () -> Unit,
+    onEditTime: (TrimHandle) -> Unit,
     onDelete: () -> Unit,
     onDuplicate: () -> Unit,
 ) {
@@ -1531,7 +1565,12 @@ private fun ClipInspector(
                     onEditEnd = onEditEnd,
                     onClipChange = onClipChange,
                 )
-                TrackKind.STICKER -> StickerInspector(clip, onPickSticker, onClipChange)
+                TrackKind.STICKER -> StickerInspector(
+                    clip = clip,
+                    onPickSticker = onPickSticker,
+                    onEditTime = onEditTime,
+                    onClipChange = onClipChange,
+                )
                 else -> VideoInspector(clip, repository, onClipChange)
             }
         }
@@ -1589,11 +1628,17 @@ private fun TextInspector(
 private fun StickerInspector(
     clip: Clip,
     onPickSticker: () -> Unit,
+    onEditTime: (TrimHandle) -> Unit,
     onClipChange: (Clip) -> Unit,
 ) {
+    val assetLabel = builtinStickerLabel(clip.stickerAsset)
     Column {
         Text(
-            text = clip.stickerPath?.substringAfterLast('/') ?: "还没有贴纸",
+            text = when {
+                assetLabel != null -> "内置贴纸 · $assetLabel"
+                clip.stickerPath != null -> clip.stickerPath.substringAfterLast('/')
+                else -> "还没有贴纸"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = Palette.Muted,
             maxLines = 1,
@@ -1620,6 +1665,21 @@ private fun StickerInspector(
                     ),
                 )
             })
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("时间区间", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+            PillButton(
+                label = "开始 ${formatTrimTime(clip.timelineStartMs)}",
+                onClick = { onEditTime(TrimHandle.LEFT) },
+            )
+            PillButton(
+                label = "结束 ${formatTrimTime(clip.endMs())}",
+                onClick = { onEditTime(TrimHandle.RIGHT) },
+            )
         }
     }
 }
@@ -1722,133 +1782,12 @@ private fun MissingProject(onCreate: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AddClipSheet(
-    repository: MediaRepository,
-    onDismiss: () -> Unit,
-    onAddVideo: (com.mymd.app.model.MediaItem) -> Unit,
-    onAddPhoto: (com.mymd.app.model.MediaItem) -> Unit,
-    onAddText: () -> Unit,
-    onAddSticker: () -> Unit,
-) {
-    var tab by remember { mutableStateOf(0) }
-    var videos by remember { mutableStateOf<List<com.mymd.app.model.MediaItem>>(emptyList()) }
-    var photos by remember { mutableStateOf<List<com.mymd.app.model.MediaItem>>(emptyList()) }
-    LaunchedEffect(Unit) {
-        videos = repository.listVideos()
-        photos = repository.listPhotos()
-    }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = Palette.SurfaceHi,
-        contentColor = Palette.Ink,
-        scrimColor = Palette.Canvas.copy(alpha = 0.45f),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 18.dp),
-        ) {
-            Text(
-                text = "添加片段",
-                style = MaterialTheme.typography.titleMedium,
-                color = Palette.Ink,
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                TimeChip("视频 ${videos.size}", tab == 0) { tab = 0 }
-                TimeChip("照片 ${photos.size}", tab == 1) { tab = 1 }
-                TimeChip("文字", false) {
-                    onDismiss()
-                    onAddText()
-                }
-                TimeChip("贴纸", false) {
-                    onDismiss()
-                    onAddSticker()
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            val items = if (tab == 0) videos else photos
-            if (items.isEmpty()) {
-                Text(
-                    text = if (tab == 0) "视频库还是空的，先在首页导入视频。" else "照片库还是空的。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Muted,
-                    modifier = Modifier.padding(vertical = 18.dp),
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(320.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items(items, key = { it.file.absolutePath }) { item ->
-                        MediaPickerRow(
-                            item = item,
-                            onClick = {
-                                if (tab == 0) onAddVideo(item) else onAddPhoto(item)
-                            },
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MediaPickerRow(item: com.mymd.app.model.MediaItem, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AsyncImage(
-            model = item.file,
-            contentDescription = item.name,
-            imageLoader = LocalMediaImageLoader.current,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(52.dp)
-                .clip(RoundedCornerShape(10.dp)),
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = item.name,
-                style = MaterialTheme.typography.bodyMedium,
-                color = Palette.Ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = listOfNotNull(
-                    item.durationMs.takeIf { it > 0L }?.let { formatDuration(it) },
-                    formatSize(item.sizeBytes),
-                ).joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall,
-                color = Palette.Muted,
-            )
-        }
-    }
-}
 
 @Composable
 private fun StickerPickerDialog(
     selected: String?,
     onDismiss: () -> Unit,
-    onPickEmoji: (String?) -> Unit,
+    onPickBuiltin: (String) -> Unit,
     onPickImage: () -> Unit,
 ) {
     AlertDialog(
@@ -1858,9 +1797,9 @@ private fun StickerPickerDialog(
         textContentColor = Palette.Muted,
         title = { Text("选择贴纸") },
         text = {
-            StickerPicker(
+            BuiltinStickerPicker(
                 selected = selected,
-                onPick = onPickEmoji,
+                onPick = onPickBuiltin,
                 onPickImage = onPickImage,
             )
         },
@@ -1870,20 +1809,23 @@ private fun StickerPickerDialog(
     )
 }
 
-private fun addStickerClip(project: Project, path: String): Project {
-    val start = project.videoClips().firstOrNull()?.timelineStartMs ?: 0L
-    val clip = Clip(
-        id = UUID.randomUUID().toString(),
-        sourcePath = "",
-        sourceDurationMs = 0L,
-        inMs = 0L,
-        outMs = 3_000L,
-        timelineStartMs = start,
-        stickerPath = path,
-        transform = Transform(),
-    )
-    return project.addClip(TrackKind.STICKER, clip)
-}
+/** A sticker clip at [startMs]: either a bundled id or an imported file. */
+private fun newStickerClip(
+    project: Project,
+    startMs: Long,
+    stickerAsset: String? = null,
+    stickerPath: String? = null,
+): Clip = Clip(
+    id = UUID.randomUUID().toString(),
+    sourcePath = "",
+    sourceDurationMs = 0L,
+    inMs = 0L,
+    outMs = 3_000L,
+    timelineStartMs = startMs.coerceAtLeast(0L),
+    stickerAsset = stickerAsset,
+    stickerPath = stickerPath,
+    transform = defaultStickerTransform(project.width, project.height),
+)
 
 private fun newTextClip(project: Project, startMs: Long): Clip {
     val start = startMs.coerceAtLeast(project.videoClips().firstOrNull()?.timelineStartMs ?: 0L)
@@ -1900,6 +1842,6 @@ private fun newTextClip(project: Project, startMs: Long): Clip {
 
 private fun trackKindOf(clip: Clip): TrackKind = when {
     clip.text != null -> TrackKind.TEXT
-    clip.stickerPath != null -> TrackKind.STICKER
+    clip.isStickerClip() -> TrackKind.STICKER
     else -> TrackKind.VIDEO
 }

@@ -145,6 +145,14 @@ fun TimelinePreview(
     onGlFallback: () -> Unit = {},
     /** Measured GL preview frame rate, once per second while playing. */
     onFps: (Int) -> Unit = {},
+    /** `projects/<id>` for the 540p proxy cache (issue #22). */
+    proxyProjectDir: java.io.File? = null,
+    /** `代理预览` auto: prefer a proxy when one exists. Export is unaffected. */
+    proxyEnabled: Boolean = true,
+    /** True while the GL preview is decoding at least one proxy. */
+    onUsingProxy: (Boolean) -> Unit = {},
+    /** Fired once when the measured preview rate stays below 20 fps (#22). */
+    onSlowFrameRate: () -> Unit = {},
 ) {
     val player = playback.player
     val bitmaps = remember { mutableStateMapOf<String, androidx.compose.ui.graphics.ImageBitmap>() }
@@ -158,6 +166,10 @@ fun TimelinePreview(
     val useGl = previewBackend == PreviewBackend.GL && !glFailed
     val latestOnGlFallback by rememberUpdatedState(onGlFallback)
     val latestOnFps by rememberUpdatedState(onFps)
+    val latestOnUsingProxy by rememberUpdatedState(onUsingProxy)
+    val latestOnSlowFrameRate by rememberUpdatedState(onSlowFrameRate)
+    val latestProxyDir by rememberUpdatedState(proxyProjectDir)
+    val latestProxyEnabled by rememberUpdatedState(proxyEnabled)
     LaunchedEffect(previewBackend) { glFailed = false }
 
     // Inline editing is local to the preview: double tap starts it, back or a
@@ -369,6 +381,10 @@ fun TimelinePreview(
                             // `this.` because the composable's onFps parameter
                             // would otherwise shadow the view's property.
                             this.onFps = { value -> latestOnFps(value) }
+                            this.onUsingProxy = { value -> latestOnUsingProxy(value) }
+                            this.onSlowFrameRate = { latestOnSlowFrameRate() }
+                            this.proxyProjectDir = latestProxyDir
+                            this.proxyEnabled = latestProxyEnabled
                             this.onFallback = {
                                 glFailed = true
                                 latestOnGlFallback()
@@ -394,6 +410,8 @@ fun TimelinePreview(
                         view.project = projectState
                         view.positionMs = playback.playheadMs
                         view.playing = playback.playing
+                        view.proxyProjectDir = latestProxyDir
+                        view.proxyEnabled = latestProxyEnabled
                     },
                     onRelease = { view ->
                         view.project = null

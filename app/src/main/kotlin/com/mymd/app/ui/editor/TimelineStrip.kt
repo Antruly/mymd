@@ -2,6 +2,7 @@ package com.mymd.app.ui.editor
 
 import android.graphics.Bitmap
 import android.graphics.Paint
+import android.util.Log
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -64,6 +65,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mymd.app.BuildConfig
 import com.mymd.app.model.Clip
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
@@ -99,7 +101,7 @@ private const val TRIM_THUMB_DP = 48f
 private const val LONG_PRESS_MS = 480L
 private const val THUMB_DEBOUNCE_MS = 80L
 private const val THUMB_CACHE_STEP_MS = 100L
-private const val THUMB_CACHE_LIMIT = 32
+private const val THUMB_CACHE_LIMIT = 24
 
 /** Keyframe diamond drawn radius and its (larger) tap target radius, dp. */
 private const val KEYFRAME_RADIUS_DP = 4f
@@ -132,6 +134,7 @@ internal class TrimFrameCache(private val limit: Int = THUMB_CACHE_LIMIT) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
             size > limit
     }
+    private var peak = 0
 
     private fun key(path: String, atMs: Long): String =
         "$path@${(atMs.coerceAtLeast(0L) / THUMB_CACHE_STEP_MS) * THUMB_CACHE_STEP_MS}"
@@ -142,6 +145,12 @@ internal class TrimFrameCache(private val limit: Int = THUMB_CACHE_LIMIT) {
     @Synchronized
     fun put(path: String, atMs: Long, bitmap: Bitmap) {
         entries[key(path, atMs)] = bitmap
+        if (entries.size > peak) {
+            peak = entries.size
+            if (BuildConfig.DEBUG) {
+                Log.i("TimelineStrip", "thumbnail cache peak=$peak/$limit")
+            }
+        }
     }
 }
 
@@ -432,6 +441,8 @@ private fun DrawScope.drawStrip(
 
     val durationMs = project.effectiveDurationMs().coerceAtLeast(1L)
     val endSec = (offsetSec + width / pps).coerceAtMost(durationMs / 1000f + 2f)
+    // Only clips, beats and ticks inside this window are drawn (issue #22).
+    val window = StripWindowMath.visible(offsetSec, pps, width, durationMs)
 
     // Ruler ticks and labels.
     val step = when {
@@ -472,7 +483,12 @@ private fun DrawScope.drawStrip(
     // Beat ruler (EDITOR-SPEC §11, issue #20): thin ticks above the lanes,
     // visible only while the project's 节拍 toggle is on.
     if (showBeats && beats.isNotEmpty()) {
-        beats.forEach { beatMs ->
+        StripWindowMath.itemsInWindow(
+            items = beats,
+            startMs = { it },
+            endMs = { it + 1L },
+            window = window,
+        ).forEach { beatMs ->
             val x = (beatMs / 1000f - offsetSec) * pps
             if (x >= 0f && x <= width) {
                 drawLine(
@@ -507,15 +523,23 @@ private fun DrawScope.drawStrip(
         val trackAlpha = if (track.visible) 1f else 0.35f
         // VIDEO clips draw at their effective positions so a transition's
         // overlap is visible as two clips meeting inside the window (#16).
-        val placements = track.effectiveClips().associateBy { it.clip.id }
-        track.clips.sortedBy { it.timelineStartMs }.forEach { clip ->
-            val placement = placements[clip.id]
-            val startMs = placement?.startMs ?: clip.timelineStartMs
-            val durationSec = (placement?.durationMs ?: clip.durationMs()) / 1000f
-            if (durationSec <= 0f) return@forEach
+        // Binary-search the visible range instead of painting a 30-minute
+        // project's every clip.
+        val placements = track.effectiveClips().sortedBy { it.startMs }
+        val starts = LongArray(placements.size) { placements[it].startMs }
+        val ends = LongArray(placements.size) { placements[it].endMs }
+        val visible = StripWindowMath.visibleRange(starts, ends, window)
+        for (index in visible) {
+            val placement = placements[index]
+            if (placement.startMs >= window.endMs) break
+            if (!window.intersects(placement.startMs, placement.endMs)) continue
+            val clip = placement.clip
+            val startMs = placement.startMs
+            val durationSec = placement.durationMs / 1000f
+            if (durationSec <= 0f) continue
             val left = (startMs / 1000f - offsetSec) * pps
             val right = (startMs / 1000f + durationSec - offsetSec) * pps
-            if (right < 0f || left > width) return@forEach
+            if (right < 0f || left > width) continue
             val x = left.coerceAtLeast(0f)
             val clipWidth = (right.coerceAtMost(width) - x).coerceAtLeast(3f)
             val inset = 3f * densityPx

@@ -191,6 +191,9 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 
+/** 20 minutes: longer projects get the once-per-session proxy warning (#22). */
+private const val LONG_PROJECT_WARN_MS = 20L * 60L * 1000L
+
 /**
  * P1 multitrack editor: preview plays the video clips sequentially, the strip
  * edits their timing, text and stickers are overlaid live, and export produces
@@ -215,6 +218,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     // GL is the default preview; 渲染测试 can switch back to ExoPlayer (#12a).
     var previewBackend by remember { mutableStateOf(PreviewBackendPrefs.read(context)) }
     var previewFps by remember { mutableIntStateOf(0) }
+    // True while the GL preview decodes a generated proxy (issue #22).
+    var proxyActive by remember { mutableStateOf(false) }
+    // Warn once per editor session when a long project may use proxies.
+    var longProjectWarned by remember { mutableStateOf(false) }
+    // 掉帧提示 (SPEC §12): shown at most once per session when the preview
+    // falls well below the project frame rate.
+    var slowPreviewWarned by remember { mutableStateOf(false) }
     val exporter = remember { TimelineExporter() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -866,6 +876,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     val current = project
+    // EDITOR-SPEC §1.3: a project over 20 minutes gets one session warning;
+    // preview will fall back to 540p proxies for long/high-resolution sources.
+    LaunchedEffect(current?.id, current?.effectiveDurationMs()) {
+        val duration = current?.effectiveDurationMs() ?: 0L
+        if (!longProjectWarned && duration > LONG_PROJECT_WARN_MS) {
+            longProjectWarned = true
+            snackbarHostState.showSnackbar("工程较长，预览将使用代理")
+        }
+    }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var sheetFraction by remember { mutableFloatStateOf(0.70f) }
     val density = LocalDensity.current.density
@@ -921,6 +940,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     playback.resync(current)
                 },
                 onFps = { previewFps = it },
+                proxyProjectDir = store.projectDir(current.id),
+                proxyEnabled = current.proxyPreview,
+                onUsingProxy = { proxyActive = it },
+                onSlowFrameRate = { slowPreviewWarned = true },
                 modifier = slotModifier,
             )
         }
@@ -945,6 +968,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 },
                 fps = if (previewBackend == PreviewBackend.GL) previewFps else null,
                 showFps = playback.debugDiagnostics && previewBackend == PreviewBackend.GL,
+                proxyActive = proxyActive,
+                slowHint = slowPreviewWarned,
             )
         }
     }
@@ -1741,6 +1766,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             hevcSupported = hevcSupported,
             onDismiss = { exportSheet = false },
             onStart = { startExport(it) },
+            onProxyPreviewChange = { enabled ->
+                updateProject { it.copy(proxyPreview = enabled) }
+            },
         )
     }
 
@@ -2337,6 +2365,8 @@ private fun Transport(
     onLongPressTime: () -> Unit,
     fps: Int? = null,
     showFps: Boolean = false,
+    proxyActive: Boolean = false,
+    slowHint: Boolean = false,
 ) {
     Row(
         modifier = Modifier
@@ -2386,6 +2416,21 @@ private fun Transport(
                     fontFeatureSettings = "tnum",
                 ),
                 color = Palette.Accent2,
+            )
+        }
+        if (proxyActive) {
+            Text(
+                text = "代理 540p",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Audio,
+            )
+        }
+        // 掉帧 > 20% (SPEC §12): a one-session hint, playback is not interrupted.
+        if (slowHint) {
+            Text(
+                text = "预览降级",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Audio,
             )
         }
         Text(
@@ -3707,8 +3752,12 @@ private fun ExportSheet(
     hevcSupported: Boolean,
     onDismiss: () -> Unit,
     onStart: (ExportSettings) -> Unit,
+    onProxyPreviewChange: (Boolean) -> Unit = {},
 ) {
     var settings by remember(project.id) { mutableStateOf(initial.normalized()) }
+    var proxyPreview by remember(project.id, project.proxyPreview) {
+        mutableStateOf(project.proxyPreview)
+    }
     val durationMs = project.effectiveDurationMs()
     val hasAudio = (project.originalAudio && project.videoClips().isNotEmpty()) ||
         project.tracks.any { track ->
@@ -3795,6 +3844,15 @@ private fun ExportSheet(
                 options = EXPORT_AUDIO_OPTIONS.map { "$it kbps" to it },
                 selected = settings.audioKbps,
                 onSelect = { settings = settings.copy(audioKbps = it) },
+            )
+            ExportOptionRow(
+                label = "代理预览",
+                options = listOf("自动" to true, "关闭" to false),
+                selected = proxyPreview,
+                onSelect = {
+                    proxyPreview = it
+                    onProxyPreviewChange(it)
+                },
             )
 
             OutlinedTextField(

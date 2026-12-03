@@ -1,11 +1,14 @@
 package com.mymd.app.render
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.util.Log
 import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import com.mymd.app.BuildConfig
 import com.mymd.app.model.Clip
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
@@ -33,13 +36,22 @@ import java.util.Locale
  * [audioPositionMs] and calls [onAudioReseek] when [AudioDriftGuard] trips.
  *
  * Decoders are created when a track first appears and released when it is no
- * longer visible or its source changes. If every decoder track fails to open,
- * [onFallback] fires once and the caller swaps back to the ExoPlayer preview.
+ * longer visible, its source changes, the preview has been paused and idle for
+ * 30 s, or the process reports memory pressure (issue #22). If every decoder
+ * track fails to open, [onFallback] fires once and the caller swaps back to the
+ * ExoPlayer preview.
+ *
+ * Long or high-resolution sources are previewed through a 540p proxy from
+ * [ProxyStore] when one exists; the exporter never sees a proxy.
  */
-class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
+    ComponentCallbacks2 {
 
     /** Called once per second while playing with the measured frame rate. */
     var onFps: ((Int) -> Unit)? = null
+
+    /** Called once per session when playback stays below [MIN_SMOOTH_FPS]. */
+    var onSlowFrameRate: (() -> Unit)? = null
 
     /** Called when no decoder track can open; the caller shows the fallback. */
     var onFallback: (() -> Unit)? = null
@@ -65,6 +77,31 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             requestFrame()
         }
 
+    /** `代理预览` auto mode: prefer a generated 540p proxy when one exists. */
+    var proxyEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            // The next frame re-resolves every slot through the new policy.
+            requestFrame()
+        }
+
+    /** `projects/<id>`; a `proxy/` cache is kept inside it. Null disables proxies. */
+    var proxyProjectDir: File? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            proxyStore = value?.let { ProxyStore(it) }
+            requestFrame()
+        }
+
+    /** Reports whether any visible slot is currently decoding a proxy. */
+    var onUsingProxy: ((Boolean) -> Unit)? = null
+
+    private var proxyStore: ProxyStore? = null
+    private val failedProxies = HashSet<String>()
+    private var usingProxy = false
+
     /** Timeline playhead in milliseconds. */
     var positionMs: Long = 0L
         set(value) {
@@ -82,6 +119,8 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             if (!value) {
                 framesInWindow = 0
                 fpsWindowStartNs = 0L
+                fpsWindows = 0
+                fpsHistory.clear()
             }
             requestFrame()
         }
@@ -90,7 +129,10 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val trackId: String,
         var map: TimelineMap,
         var track: Track,
+        /** File handed to the decoder: the proxy when one is in use. */
         val sourcePath: String,
+        /** Original source; export and proxy fallback use this. */
+        val originalPath: String,
         val decoder: TrackDecoder,
         val external: GlCompositor.ExternalTexture,
         /** Clip this slot is locked to during a transition; null = track slice. */
@@ -116,6 +158,14 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     private var lastRenderedPositionMs = Long.MIN_VALUE
     private var settleUntilNs = 0L
 
+    /** Last user/clock activity while paused; drives the idle codec release. */
+    private var lastActivityNs = System.nanoTime()
+    /** Set after an idle/memory release; interaction clears it and redraws. */
+    private var pipelineReleased = false
+    /** High-water mark for the texture-slot log (debug builds). */
+    private var peakSlots = 0
+    private var callbacksRegistered = false
+
     /** Pump window after opening per-clip transition decoders (issue #16). */
     private var clipSettleUntilNs = 0L
 
@@ -124,7 +174,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private var framesInWindow = 0
     private var fpsWindowStartNs = 0L
-    private var fpsWarned = false
+    /** 掉帧提示 is once per editor session (SPEC §12). */
+    private var slowHintSent = false
+    private var fpsWindows = 0
     private val fpsHistory = ArrayDeque<Int>()
 
     private val texMatrix = FloatArray(16)
@@ -172,14 +224,44 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         lastRenderedPositionMs = Long.MIN_VALUE
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!callbacksRegistered) {
+            context.applicationContext.registerComponentCallbacks(this)
+            callbacksRegistered = true
+        }
+    }
+
     override fun onDetachedFromWindow() {
         stopLoop()
         releasePipeline()
         compositor?.stop()
         compositor = null
         RenderArbiter.setPreviewOpenSlots(0)
+        if (callbacksRegistered) {
+            context.applicationContext.unregisterComponentCallbacks(this)
+            callbacksRegistered = false
+        }
         super.onDetachedFromWindow()
     }
+
+    /**
+     * Memory pressure: drop every codec and texture now (issue #22). The next
+     * interaction rebuilds the pipeline from scratch.
+     */
+    override fun onTrimMemory(level: Int) {
+        if (!RenderResourcePolicy.shouldReleaseOnTrimMemory(level)) return
+        Log.i(TAG, "trim memory $level: releasing ${slots.size + clipSlots.size} decoders")
+        releasePipeline()
+        pipelineReleased = true
+        lastRenderedPositionMs = Long.MIN_VALUE
+    }
+
+    override fun onLowMemory() {
+        onTrimMemory(RenderResourcePolicy.TRIM_MEMORY_RUNNING_CRITICAL)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
     private fun stopLoop() {
         animating = false
@@ -197,6 +279,8 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private fun requestFrame() {
         forceDraw = true
+        pipelineReleased = false
+        lastActivityNs = System.nanoTime()
     }
 
     // ---- frame loop ----------------------------------------------------------
@@ -217,7 +301,24 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             lastRenderedPositionMs = Long.MIN_VALUE
         }
         RenderArbiter.setPreviewOpenSlots(slots.size + clipSlots.size)
-        if (compositor != null && project != null && !fallbackTriggered && !exportOwnsDecoders) {
+        // A paused preview that has not moved for 30 s gives its codecs back
+        // (issue #22); any new position/play wakes it through requestFrame().
+        if (playing) {
+            lastActivityNs = frameTimeNanos
+        } else if (!pipelineReleased && !exportOwnsDecoders &&
+            RenderResourcePolicy.shouldReleaseOnIdle(
+                paused = true,
+                idleMs = (frameTimeNanos - lastActivityNs) / 1_000_000L,
+            ) && (slots.isNotEmpty() || clipSlots.isNotEmpty())
+        ) {
+            Log.i(TAG, "preview idle 30s: releasing ${slots.size + clipSlots.size} decoders")
+            releasePipeline()
+            pipelineReleased = true
+            lastRenderedPositionMs = Long.MIN_VALUE
+        }
+        if (compositor != null && project != null && !fallbackTriggered && !exportOwnsDecoders &&
+            !pipelineReleased
+        ) {
             // A seek needs several draws to pump the codec from its sync point
             // even while paused; a freshly opened per-clip transition decoder
             // needs the same treatment (issue #16).
@@ -310,6 +411,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         // map, so one track can show two pictures at once (issue #16).
         val transitionClips = clipsNeedingTransition(project, ms)
         syncClipSlots(compositor, transitionClips)
+        enforceSlotBudget()
         transitionClips.forEach { (clip, startMs) ->
             val slot = clipSlots[keyOfClip(clip)] ?: return@forEach
             val source = RenderTimeline.sourceForClipAt(clip, ms, startMs)
@@ -386,28 +488,31 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         if (!RenderArbiter.previewMayOpenDecoders()) return
         clips.forEach { (clip, startMs) ->
             val key = keyOfClip(clip)
+            val original = clip.sourcePath
+            val source = previewSource(original, clip.sourceDurationMs)
             val existing = clipSlots[key]
-            if (existing != null && existing.sourcePath == clip.sourcePath) {
+            if (existing != null && existing.sourcePath == source) {
                 return@forEach
             }
             if (existing != null) releaseClipSlot(key)
-            if (clip.sourcePath.isBlank() || isImagePath(clip.sourcePath)) return@forEach
-            if (clip.sourcePath in unavailable) return@forEach
+            if (source.isBlank() || isImagePath(source)) return@forEach
+            if (keyOf(key, source) in unavailable) return@forEach
             val external = compositor.createExternalTexture() ?: return@forEach
-            val decoder = TrackDecoder(File(clip.sourcePath), external.surfaceTexture, external.handle)
+            val decoder = TrackDecoder(File(source), external.surfaceTexture, external.handle)
             decoder.prepare(RenderTimeline.sourceForClipAt(clip, positionMs, startMs))
             if (decoder.failed) {
-                Log.w(TAG, "transition decoder failed for ${File(clip.sourcePath).name}")
+                Log.w(TAG, "transition decoder failed for ${File(source).name}")
                 runCatching { decoder.release() }
                 compositor.releaseExternalTexture(external.handle)
-                unavailable += clip.sourcePath
+                markSourceUnavailable(key, original, source)
                 return@forEach
             }
             clipSlots[key] = Slot(
                 trackId = key,
                 map = RenderTimeline.mapOf(Track(id = key, kind = TrackKind.VIDEO, clips = listOf(clip))),
                 track = Track(id = key, kind = TrackKind.VIDEO, clips = listOf(clip)),
-                sourcePath = clip.sourcePath,
+                sourcePath = source,
+                originalPath = original,
                 decoder = decoder,
                 external = external,
                 clipId = clip.id,
@@ -416,12 +521,14 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             // decoder has produced its first frame.
             clipSettleUntilNs = System.nanoTime() + SETTLE_NANOS
         }
+        reportProxyState()
     }
 
     private fun releaseClipSlot(key: String) {
         val slot = clipSlots.remove(key) ?: return
         runCatching { slot.decoder.release() }
         compositor?.releaseExternalTexture(slot.external.handle)
+        reportProxyState()
     }
 
     /** Opaque black 1×1 texture for the fade-through-black midpoint. */
@@ -442,11 +549,15 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
         desired.forEach { track ->
             val map = mapFor(track)
-            val source = sourceFor(track, map)
-            if (source == null) {
+            val original = sourceFor(track, map)
+            if (original == null) {
                 releaseSlot(track.id)
                 return@forEach
             }
+            val duration = track.clips
+                .firstOrNull { it.sourcePath == original }
+                ?.sourceDurationMs ?: 0L
+            val source = previewSource(original, duration)
             val existing = slots[track.id]
             if (existing != null && existing.sourcePath == source) {
                 // Edits change clip timing and transforms, not the open codec.
@@ -460,7 +571,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             val external = compositor.createExternalTexture() ?: return@forEach
             val decoder = TrackDecoder(File(source), external.surfaceTexture, external.handle)
             val startMs = RenderTimeline.sliceAt(track, map, positionMs)?.sourceMs
-                ?: track.clips.firstOrNull { it.sourcePath == source }?.inMs
+                ?: track.clips.firstOrNull { it.sourcePath == original }?.inMs
                 ?: 0L
             decoder.prepare(startMs)
             if (decoder.failed) {
@@ -468,14 +579,67 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
                     TAG,
                     "decoder could not open ${File(source).name}: ${decoder.failureReason}",
                 )
-                unavailable += key
+                markSourceUnavailable(key, original, source)
                 runCatching { decoder.release() }
                 compositor.releaseExternalTexture(external.handle)
                 return@forEach
             }
-            slots[track.id] = Slot(track.id, map, track, source, decoder, external)
+            slots[track.id] = Slot(track.id, map, track, source, original, decoder, external)
         }
+        reportProxyState()
         evaluateFallback(project)
+    }
+
+    /**
+     * Resolves a source to its proxy when `代理预览` is auto and a proxy exists.
+     * The original is used until the background generation finishes; that
+     * callback forces one more frame so this slot re-opens on the proxy.
+     */
+    private fun previewSource(original: String, durationMs: Long): String {
+        val store = proxyStore ?: return original
+        if (!proxyEnabled || !RenderArbiter.previewMayOpenDecoders()) return original
+        val proxy = store.existing(original)
+        if (proxy == null) {
+            store.request(original, durationMs) { requestFrame() }
+            return original
+        }
+        return if (proxy.absolutePath in failedProxies) original else proxy.absolutePath
+    }
+
+    /** A proxy that cannot decode falls back to the original source. */
+    private fun markSourceUnavailable(key: String, original: String, source: String) {
+        if (source != original) {
+            failedProxies += source
+            proxyStore?.invalidate(original)
+        } else {
+            unavailable += key
+        }
+    }
+
+    private fun reportProxyState() {
+        val active = slots.values.any { it.sourcePath != it.originalPath } ||
+            clipSlots.values.any { it.sourcePath != it.originalPath }
+        if (active != usingProxy) {
+            usingProxy = active
+            onUsingProxy?.invoke(active)
+        }
+    }
+
+    /** Keeps external texture slots inside the 8-slot budget (issue #22). */
+    private fun enforceSlotBudget() {
+        val open = slots.size + clipSlots.size
+        if (open > peakSlots) {
+            peakSlots = open
+            if (BuildConfig.DEBUG) {
+                Log.i(TAG, "texture slots peak=$open (max ${RenderResourcePolicy.MAX_TEXTURE_SLOTS})")
+            }
+        }
+        var excess = RenderResourcePolicy.excessSlots(open)
+        while (excess > 0 && clipSlots.isNotEmpty()) {
+            // Clip (transition) slots are the newest; drop the oldest first.
+            releaseClipSlot(clipSlots.keys.first())
+            excess--
+        }
     }
 
     /** The file a decoder should hold for [track] right now, or null. */
@@ -501,6 +665,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val slot = slots.remove(trackId) ?: return
         runCatching { slot.decoder.release() }
         compositor?.releaseExternalTexture(slot.external.handle)
+        reportProxyState()
     }
 
     private fun releasePipeline() {
@@ -517,6 +682,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         clipSlots.clear()
         blackTextureId = 0
         RenderArbiter.setPreviewOpenSlots(0)
+        reportProxyState()
     }
 
     /**
@@ -587,19 +753,25 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         framesInWindow = 0
         fpsWindowStartNs = nowNs
         onFps?.invoke(fps)
+        if (BuildConfig.DEBUG) Log.i(TAG, "preview fps=$fps")
         fpsHistory.addLast(fps)
         while (fpsHistory.size > FPS_WINDOW_S) fpsHistory.removeFirst()
         if (fpsHistory.size == FPS_WINDOW_S) {
             val average = fpsHistory.average()
-            if (average < MIN_SMOOTH_FPS && !fpsWarned) {
-                fpsWarned = true
+            val expected = project?.fps?.coerceAtLeast(1) ?: 30
+            // 掉帧 > 20% (SPEC §12) rather than a fixed floor, so a 60 fps
+            // project is not slowed to 24 fps before the hint appears. The
+            // first windows after play starts are warm-up (seek + codec ramp).
+            fpsWindows++
+            val degraded = fpsWindows > WARMUP_WINDOWS && average < expected * 0.8
+            if (degraded && !slowHintSent) {
+                slowHintSent = true
+                onSlowFrameRate?.invoke()
                 Log.w(
                     TAG,
                     "preview fps low: ${String.format(Locale.US, "%.1f", average)} avg over " +
                         "${FPS_WINDOW_S}s (${fpsHistory.joinToString("/")})",
                 )
-            } else if (average >= MIN_SMOOTH_FPS) {
-                fpsWarned = false
             }
         }
     }
@@ -626,6 +798,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
         const val MIN_SMOOTH_FPS = 20.0
         const val FPS_WINDOW_S = 3
+
+        /** Warm-up windows ignored after play starts before judging 掉帧. */
+        const val WARMUP_WINDOWS = 2
 
         val IMAGE_EXTENSIONS =
             setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")

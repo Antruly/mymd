@@ -55,6 +55,11 @@ data class Project(
     val originalAudio: Boolean = true,
     /** Beat ruler above the timeline (EDITOR-SPEC §11, issue #20). */
     val showBeats: Boolean = false,
+    /**
+     * `代理预览` (issue #22): auto (true) uses a generated 540p proxy when one
+     * exists; false always previews the original source. Export ignores it.
+     */
+    val proxyPreview: Boolean = true,
 )
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
@@ -808,6 +813,7 @@ object TimelineJson {
         root.put("pauseOnScrub", project.pauseOnScrub)
         root.put("originalAudio", project.originalAudio)
         root.put("showBeats", project.showBeats)
+        root.put("proxyPreview", project.proxyPreview)
         root.put("exportSettings", JSONObject().apply {
             val settings = project.exportSettings
             put("resolution", settings.resolution.name)
@@ -874,6 +880,7 @@ object TimelineJson {
             pauseOnScrub = root.optBoolean("pauseOnScrub", true),
             originalAudio = root.optBoolean("originalAudio", true),
             showBeats = root.optBoolean("showBeats", false),
+            proxyPreview = root.optBoolean("proxyPreview", true),
             exportSettings = decodeExportSettings(root.optJSONObject("exportSettings")),
         )
     }.getOrNull()

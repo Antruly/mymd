@@ -222,8 +222,12 @@ fun Clip.endMs(): Long = timelineStartMs + durationMs()
 fun Project.durationMs(): Long =
     tracks.flatMap { it.clips }.maxOfOrNull { it.timelineStartMs + it.durationMs() } ?: 0L
 
-/** The video track, which the preview plays sequentially. */
-fun Project.videoTrack(): Track? = tracks.firstOrNull { it.kind == TrackKind.VIDEO }
+/**
+ * The base video track, which the preview's main player plays sequentially.
+ * It is the bottom-most video track: track order is compositing order (first
+ * track on top, SPEC §4.4), so anything before it is a PIP overlay (#11).
+ */
+fun Project.videoTrack(): Track? = tracks.lastOrNull { it.kind == TrackKind.VIDEO }
 
 /** The video track whose pixels the preview shows (topmost visible one). */
 fun Project.visibleVideoTrack(): Track? =
@@ -427,6 +431,92 @@ fun Project.addClip(kind: TrackKind, clip: Clip): Project {
 /** Appends [clip] to a specific track; unknown ids leave the project unchanged. */
 fun Project.addClipToTrack(trackId: String, clip: Clip): Project = updateTrack(trackId) { track ->
     track.copy(clips = track.clips + clip)
+}
+
+/**
+ * Adds a video [clip] where it belongs (issue #11): the base track takes it
+ * while that track is empty, otherwise it goes to the second video track
+ * `V2`, which is created on first use directly above `V1` in compositing
+ * order. Never grows beyond [MAX_VIDEO_TRACKS]; with two tracks present the
+ * clip joins `V2`. A clip landing on `V2` without an explicit transform gets
+ * [defaultPipTransform] so it appears as a 40 % inset instead of full-frame.
+ */
+fun Project.addVideoClip(clip: Clip, newTrackId: String): Project {
+    val videoTracks = tracks.filter { it.kind == TrackKind.VIDEO }
+    val base = videoTracks.lastOrNull()
+    if (base == null) {
+        return copy(
+            tracks = tracks + Track(
+                id = newTrackId,
+                kind = TrackKind.VIDEO,
+                clips = listOf(clip),
+                name = "V1",
+            ),
+        )
+    }
+    if (base.clips.isEmpty()) {
+        return updateTrack(base.id) {
+            it.copy(name = it.name ?: "V1", clips = it.clips + clip)
+        }
+    }
+    val pipClip = clip.copy(
+        transform = if (clip.transform == Transform()) defaultPipTransform() else clip.transform,
+    )
+    val pipTrack = videoTracks.firstOrNull { it.id != base.id }
+    if (pipTrack != null) {
+        return updateTrack(pipTrack.id) { it.copy(clips = it.clips + pipClip) }
+    }
+    val named = updateTrack(base.id) { it.copy(name = it.name ?: "V1") }
+    val index = named.tracks.indexOfFirst { it.id == base.id }
+    val created = Track(
+        id = newTrackId,
+        kind = TrackKind.VIDEO,
+        clips = listOf(pipClip),
+        name = "V2",
+    )
+    // Inserted before the base so the PIP track composites over it.
+    return named.copy(
+        tracks = named.tracks.toMutableList().apply { add(index, created) },
+    )
+}
+
+/** Visible video tracks that composite over the base track (PIP layers). */
+fun Project.pipVideoTracks(): List<Track> {
+    val baseId = videoTrack()?.id
+    return tracks.filter { it.kind == TrackKind.VIDEO && it.id != baseId && it.visible }
+}
+
+/** One PIP layer: the track it lives on and the clip under the playhead. */
+data class PipPlacement(val track: Track, val clip: Clip)
+
+/** The PIP clip visible at [positionMs], topmost track first, or null. */
+fun Project.pipClipAt(positionMs: Long): PipPlacement? {
+    pipVideoTracks().forEach { track ->
+        track.clips
+            .sortedBy { it.timelineStartMs }
+            .firstOrNull { positionMs >= it.timelineStartMs && positionMs < it.endMs() }
+            ?.let { return PipPlacement(track, it) }
+    }
+    return null
+}
+
+/**
+ * Moves a video track to [videoIndex] among the video tracks (0 = base).
+ * Other kinds keep their absolute position, so the surrounding text/audio
+ * layout does not jump when only the video stacking order changes.
+ */
+fun Project.moveVideoTrack(trackId: String, videoIndex: Int): Project {
+    val videoTracks = tracks.filter { it.kind == TrackKind.VIDEO }
+    val from = videoTracks.indexOfFirst { it.id == trackId }
+    val to = videoIndex.coerceIn(0, (videoTracks.size - 1).coerceAtLeast(0))
+    if (from < 0 || from == to) return this
+    val reordered = videoTracks.toMutableList().apply { add(to, removeAt(from)) }
+    var cursor = 0
+    return copy(
+        tracks = tracks.map { track ->
+            if (track.kind == TrackKind.VIDEO) reordered[cursor++] else track
+        },
+    )
 }
 
 /**

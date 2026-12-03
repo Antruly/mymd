@@ -23,6 +23,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -52,9 +53,11 @@ import androidx.compose.foundation.Canvas as ComposeCanvas
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MAX_STICKER_SCALE
 import com.mymd.app.model.MIN_STICKER_SCALE
+import com.mymd.app.model.PipSnap
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.overlayClipsInDrawOrderAt
+import com.mymd.app.model.pipClipAt
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.ui.components.TextFrame
@@ -123,6 +126,11 @@ fun TimelinePreview(
     onTextCommit: (Clip, String) -> Unit = { _, _ -> },
     onTextEditStart: () -> Unit = {},
     onTextEditEnd: () -> Unit = {},
+    /** Pocket player for the picture-in-picture track (issue #11). */
+    pipPlayback: PipPlayback? = null,
+    onPipLiveChange: (Clip) -> Unit = {},
+    onPipEditStart: () -> Unit = {},
+    onPipEditEnd: () -> Unit = {},
 ) {
     val player = playback.player
     val bitmaps = remember { mutableStateMapOf<String, androidx.compose.ui.graphics.ImageBitmap>() }
@@ -138,7 +146,7 @@ fun TimelinePreview(
     val focusRequester = remember { FocusRequester() }
 
     // Drives the timeline clock; also flushes a throttled scrub seek while idle.
-    LaunchedEffect(playback) {
+    LaunchedEffect(playback, pipPlayback) {
         while (isActive) {
             if (playback.playing) {
                 val elapsed = playback.elapsedSinceLastTickMs()
@@ -147,14 +155,23 @@ fun TimelinePreview(
                 playback.elapsedSinceLastTickMs()
                 playback.pump(projectState)
             }
+            // The PIP player follows the same clock but has no clock of its own;
+            // outside the PIP clip it idles and the overlay layer stays hidden.
+            pipPlayback?.sync(projectState, playback.playheadMs, playback.playing)
             delay(33L)
         }
     }
 
     // Reload when an edit changes clip boundaries or speed.
-    LaunchedEffect(project) { playback.resync(project) }
+    LaunchedEffect(project) {
+        playback.resync(project)
+        pipPlayback?.resync()
+    }
 
     val overlayClips = project.overlayClipsInDrawOrderAt(playhead)
+    // The second video track's clip under the playhead; absent in its gaps,
+    // which hides the overlay layer entirely.
+    val pipClip = project.pipClipAt(playhead)?.clip
     val stickerPaths = project.tracks.flatMap { it.clips }.mapNotNull { it.stickerPath }.distinct()
     LaunchedEffect(stickerPaths) {
         stickerPaths.forEach { path ->
@@ -166,6 +183,30 @@ fun TimelinePreview(
         }
     }
 
+    // A photo as the PIP clip needs its still decoded for the overlay layer.
+    var pipImage by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    val pipImagePath = pipClip?.sourcePath?.takeIf { isImageSource(it) }
+    LaunchedEffect(pipImagePath) {
+        val path = pipImagePath
+        if (path == null) {
+            pipImage = null
+            return@LaunchedEffect
+        }
+        val cached = bitmaps[path]
+        if (cached != null) {
+            pipImage = cached
+            return@LaunchedEffect
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching { android.graphics.BitmapFactory.decodeFile(path) }.getOrNull()
+        }?.asImageBitmap()
+        if (decoded == null) return@LaunchedEffect
+        bitmaps[path] = decoded
+        pipImage = decoded
+    }
+
+    val pipSelected = pipClip != null && pipClip.id == selectedTextClipId
+
     val latestClips by rememberUpdatedState(overlayClips)
     val latestSelected by rememberUpdatedState(selectedTextClipId)
     val latestProject by rememberUpdatedState(project)
@@ -174,9 +215,14 @@ fun TimelinePreview(
     val latestCommit by rememberUpdatedState(onTextCommit)
     val latestEditStart by rememberUpdatedState(onTextEditStart)
     val latestEditEnd by rememberUpdatedState(onTextEditEnd)
+    val latestPipLive by rememberUpdatedState(onPipLiveChange)
+    val latestPipStart by rememberUpdatedState(onPipEditStart)
+    val latestPipEnd by rememberUpdatedState(onPipEditEnd)
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var drag by remember { mutableStateOf<OverlayDrag?>(null) }
+    // PIP guide lines while a drag is snapped to a frame edge or centre.
+    var pipGuide by remember { mutableStateOf<PipSnap?>(null) }
 
     val handleRadiusPx = with(density) { 22.dp.toPx() }
     val rotateOffsetPx = with(density) { 28.dp.toPx() }
@@ -278,10 +324,16 @@ fun TimelinePreview(
         val containerAspect = containerWidth.value / containerHeight.value
         val frameWidth = if (aspect >= containerAspect) containerWidth else containerHeight * aspect
         val frameHeight = if (aspect >= containerAspect) containerWidth / aspect else containerHeight
+        val frameSizePx = with(density) {
+            IntSize(frameWidth.roundToPx(), frameHeight.roundToPx())
+        }
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
                 .size(frameWidth, frameHeight)
+                // PIP and overlays stay inside the picture; nothing spills
+                // into the letterbox bars.
+                .clipToBounds()
                 .onSizeChanged(onPictureSize),
         ) {
             AndroidView(
@@ -336,6 +388,15 @@ fun TimelinePreview(
                     }
                 }
             }
+
+            // Second video track over the base one (issue #11). Isolated here
+            // so #12 only swaps the body of PipOverlayLayer.
+            PipOverlayLayer(
+                clip = pipClip,
+                player = pipPlayback?.player,
+                image = pipImage,
+                frameSize = frameSizePx,
+            )
 
             ComposeCanvas(
                 Modifier
@@ -591,7 +652,87 @@ fun TimelinePreview(
                         drawCircle(accent, handleRadius * 0.55f, rotateHandle)
                     }
                 }
+
+                // PIP selection frame and drag guides (issue #11). The box
+                // uses the same layout as PipGestureLayer.
+                val pipLayout = pipClip?.let {
+                    PipLayout.of(
+                        it.transform,
+                        IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                    )
+                }
+                if (pipSelected && pipLayout != null) {
+                    val accent = Palette.Accent2
+                    val dash = androidx.compose.ui.graphics.PathEffect
+                        .dashPathEffect(floatArrayOf(10f, 6f))
+                    val center = pipLayout.centerPx
+                    rotate(pipLayout.rotation, center) {
+                        val left = pipLayout.leftPx
+                        val top = pipLayout.topPx
+                        val right = left + pipLayout.widthPx
+                        val bottom = top + pipLayout.heightPx
+                        drawRect(
+                            color = accent,
+                            topLeft = Offset(left, top),
+                            size = androidx.compose.ui.geometry.Size(
+                                pipLayout.widthPx,
+                                pipLayout.heightPx,
+                            ),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                width = 2f,
+                                pathEffect = dash,
+                            ),
+                        )
+                        val handleRadius = with(density) { 5.dp.toPx() }
+                        listOf(
+                            Offset(left, top),
+                            Offset(right, top),
+                            Offset(left, bottom),
+                            Offset(right, bottom),
+                        ).forEach { point ->
+                            drawCircle(Color.White, handleRadius, point)
+                            drawCircle(accent, handleRadius * 0.55f, point)
+                        }
+                        val topCenter = Offset(center.x, top)
+                        val rotateHandle = Offset(center.x, top - rotateOffsetPx)
+                        drawLine(accent, topCenter, rotateHandle, strokeWidth = 2f)
+                        drawCircle(Color.White, handleRadius, rotateHandle)
+                        drawCircle(accent, handleRadius * 0.55f, rotateHandle)
+                    }
+                }
+                pipGuide?.guideX?.let { fraction ->
+                    val x = fraction * size.width
+                    drawLine(
+                        color = Palette.Accent2.copy(alpha = 0.85f),
+                        start = Offset(x, 0f),
+                        end = Offset(x, size.height),
+                        strokeWidth = 1.5f,
+                    )
+                }
+                pipGuide?.guideY?.let { fraction ->
+                    val y = fraction * size.height
+                    drawLine(
+                        color = Palette.Accent2.copy(alpha = 0.85f),
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1.5f,
+                    )
+                }
             }
+
+            // Direct manipulation over the PIP clip: drag, corner/rotate
+            // handles and two-finger pinch/rotate, one undo step per gesture.
+            PipGestureLayer(
+                clip = pipClip,
+                frameSize = frameSizePx,
+                selected = pipSelected,
+                snapThresholdPx = overlaySnapPx,
+                onSelect = { id -> latestOnSelect(id) },
+                onLiveChange = latestPipLive,
+                onEditStart = latestPipStart,
+                onEditEnd = latestPipEnd,
+                onGuides = { pipGuide = it },
+            )
 
             // Inline editor: a transparent field placed over the text so the
             // IME popup points at it. Its font matches the drawn overlay.

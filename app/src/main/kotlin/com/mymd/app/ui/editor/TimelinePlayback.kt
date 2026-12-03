@@ -17,7 +17,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.trackOf
 import com.mymd.app.model.videoClips
-import com.mymd.app.model.visibleVideoTrack
+import com.mymd.app.model.videoTrack
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -345,8 +345,9 @@ class TimelinePlayback(val player: ExoPlayer) {
     fun sync(project: Project, forceSeek: Boolean = false) {
         currentProject = project
         val map = mapOf(project)
-        // A hidden video track must not show pixels in the preview.
-        val visible = project.visibleVideoTrack() != null
+        // A hidden base video track must not show pixels in the preview; PIP
+        // tracks above it are drawn by PipPlayback (issue #11).
+        val visible = project.videoTrack()?.visible == true
         val placed = if (visible) map.clipAt(playheadMs) else null
         mutedTrackIds = project.tracks.filter { it.muted }.map { it.id }.toSet()
 

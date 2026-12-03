@@ -108,6 +108,8 @@ import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
+import com.mymd.app.model.PIP_MAX_SCALE
+import com.mymd.app.model.PIP_MIN_SCALE
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.Project
@@ -116,7 +118,11 @@ import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.addClip
+import com.mymd.app.model.addVideoClip
 import com.mymd.app.model.builtinStickerLabel
+import com.mymd.app.model.clampPipAlpha
+import com.mymd.app.model.clampPipTransform
+import com.mymd.app.model.defaultPipTransform
 import com.mymd.app.model.defaultStickerTransform
 import com.mymd.app.model.deleteClip
 import com.mymd.app.model.durationMs
@@ -124,6 +130,7 @@ import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
 import com.mymd.app.model.isStickerClip
 import com.mymd.app.model.moveTrack
+import com.mymd.app.model.moveVideoTrack
 import com.mymd.app.model.reflowTracks
 import com.mymd.app.model.splitClipDetailed
 import com.mymd.app.model.trackOf
@@ -174,6 +181,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             ExoPlayer.Builder(context).build().apply { repeatMode = ExoPlayer.REPEAT_MODE_OFF },
         )
     }
+    // Second player for the PIP video track (issue #11); follows the same clock.
+    val pipPlayback = remember { PipPlayback(context) }
     val exporter = remember { TimelineExporter() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -488,6 +497,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     playback.pause()
+                    pipPlayback.pause()
                     val snapshot = project
                     if (snapshot != null) {
                         val position = playback.playheadMs
@@ -503,6 +513,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             playback.release()
+            pipPlayback.release()
         }
     }
 
@@ -588,7 +599,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 timelineStartMs = cursor,
             )
             if (firstId == null) firstId = clip.id
-            next = next.addClip(kind, clip)
+            // A second video clip opens the PIP track V2 (issue #11, SPEC §1.3).
+            next = if (kind == TrackKind.VIDEO) {
+                next.addVideoClip(clip, newTrackId = UUID.randomUUID().toString())
+            } else {
+                next.addClip(kind, clip)
+            }
             cursor += duration
         }
         if (next == base) return
@@ -639,6 +655,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 onTextCommit = { clip, raw -> commitInlineText(clip, raw) },
                 onTextEditStart = { beginEdit() },
                 onTextEditEnd = { finishEdit() },
+                pipPlayback = pipPlayback,
+                onPipLiveChange = { updated ->
+                    val base = project ?: return@TimelinePreview
+                    if (editBaseline == null) editBaseline = base
+                    project = base.updateClip(updated.id) { updated }
+                },
+                onPipEditStart = { beginEdit() },
+                onPipEditEnd = { finishEdit() },
                 modifier = slotModifier,
             )
         }
@@ -952,10 +976,23 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                             val selected = current.tracks.flatMap { it.clips }
                                 .firstOrNull { it.id == selectedClipId }
                             if (selected != null) {
+                                val videoTracks = current.tracks
+                                    .filter { it.kind == TrackKind.VIDEO }
+                                val videoLayerIndex = videoTracks.indexOfFirst { track ->
+                                    track.clips.any { it.id == selected.id }
+                                }
                                 ClipInspector(
                                     clip = selected,
                                     originalAudio = current.originalAudio,
                                     repository = repository,
+                                    videoLayerIndex = videoLayerIndex,
+                                    videoLayerCount = videoTracks.size,
+                                    onMoveVideoLayer = { target ->
+                                        val track = current.trackOf(selected.id)
+                                        if (track != null) {
+                                            commitEdit { p -> p.moveVideoTrack(track.id, target) }
+                                        }
+                                    },
                                     onClipChange = { updated ->
                                         commitEdit { p -> p.updateClip(updated.id) { updated } }
                                     },
@@ -1692,6 +1729,9 @@ private fun ClipInspector(
     clip: Clip,
     originalAudio: Boolean,
     repository: MediaRepository,
+    videoLayerIndex: Int,
+    videoLayerCount: Int,
+    onMoveVideoLayer: (Int) -> Unit,
     onClipChange: (Clip) -> Unit,
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
@@ -1750,7 +1790,19 @@ private fun ClipInspector(
                     onEditEnd = onEditEnd,
                 )
                 else -> Column {
+                    if (videoLayerCount > 1) {
+                        VideoLayerToolbar(
+                            layerIndex = videoLayerIndex,
+                            layerCount = videoLayerCount,
+                            onMoveLayer = onMoveVideoLayer,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
                     VideoInspector(clip, repository, onClipChange)
+                    if (videoLayerIndex > 0) {
+                        Spacer(Modifier.height(6.dp))
+                        PipTransformInspector(clip = clip, onClipChange = onClipChange)
+                    }
                     AudioClipInspector(
                         clip = clip,
                         originalAudio = originalAudio,
@@ -1916,6 +1968,155 @@ private fun VideoInspector(clip: Clip, repository: MediaRepository, onClipChange
                 color = Palette.Muted,
             )
         }
+    }
+}
+
+/** 置顶/置底/上移/下移 for a video clip's track (issue #11, SPEC §4.4). */
+@Composable
+private fun VideoLayerToolbar(
+    layerIndex: Int,
+    layerCount: Int,
+    onMoveLayer: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "层级",
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.Muted,
+        )
+        ToolbarChip(
+            label = "置顶",
+            enabled = layerIndex > 0,
+            onClick = { onMoveLayer(0) },
+        )
+        ToolbarChip(
+            label = "上移",
+            enabled = layerIndex > 0,
+            onClick = { onMoveLayer(layerIndex - 1) },
+        )
+        ToolbarChip(
+            label = "下移",
+            enabled = layerIndex < layerCount - 1,
+            onClick = { onMoveLayer(layerIndex + 1) },
+        )
+        ToolbarChip(
+            label = "置底",
+            enabled = layerIndex < layerCount - 1,
+            onClick = { onMoveLayer(layerCount - 1) },
+        )
+    }
+}
+
+/**
+ * Numeric X/Y/缩放/旋转/不透明度 fields with steppers for the PIP clip
+ * (SPEC §5.5). Each tap is one undo step; 重置 returns to the 40 % top-right
+ * default inset rather than a full-frame identity.
+ */
+@Composable
+private fun PipTransformInspector(clip: Clip, onClipChange: (Clip) -> Unit) {
+    val transform = clip.transform
+    fun update(value: com.mymd.app.model.Transform) {
+        onClipChange(clip.copy(transform = com.mymd.app.model.clampPipTransform(value)))
+    }
+    Column {
+        Text(
+            text = "画中画变换",
+            style = MaterialTheme.typography.titleSmall,
+            color = Palette.Ink,
+            modifier = Modifier.padding(bottom = 6.dp),
+        )
+        StepperRow(
+            label = "X",
+            value = String.format(Locale.US, "%.2f", transform.x),
+            minusEnabled = transform.x > -1f,
+            plusEnabled = transform.x < 1f,
+            onMinus = { update(transform.copy(x = transform.x - 0.05f)) },
+            onPlus = { update(transform.copy(x = transform.x + 0.05f)) },
+        )
+        StepperRow(
+            label = "Y",
+            value = String.format(Locale.US, "%.2f", transform.y),
+            minusEnabled = transform.y > -1f,
+            plusEnabled = transform.y < 1f,
+            onMinus = { update(transform.copy(y = transform.y - 0.05f)) },
+            onPlus = { update(transform.copy(y = transform.y + 0.05f)) },
+        )
+        StepperRow(
+            label = "缩放",
+            value = String.format(Locale.US, "%.0f%%", transform.scale * 100f),
+            minusEnabled = transform.scale > PIP_MIN_SCALE,
+            plusEnabled = transform.scale < PIP_MAX_SCALE,
+            onMinus = { update(transform.copy(scale = transform.scale - 0.05f)) },
+            onPlus = { update(transform.copy(scale = transform.scale + 0.05f)) },
+        )
+        StepperRow(
+            label = "旋转",
+            value = String.format(Locale.US, "%.0f°", transform.rotation),
+            minusEnabled = true,
+            plusEnabled = true,
+            onMinus = { update(transform.copy(rotation = transform.rotation - 5f)) },
+            onPlus = { update(transform.copy(rotation = transform.rotation + 5f)) },
+        )
+        StepperRow(
+            label = "不透明度",
+            value = String.format(Locale.US, "%.0f%%", clampPipAlpha(transform.alpha) * 100f),
+            minusEnabled = transform.alpha > 0f,
+            plusEnabled = transform.alpha < 1f,
+            onMinus = { update(transform.copy(alpha = transform.alpha - 0.05f)) },
+            onPlus = { update(transform.copy(alpha = transform.alpha + 0.05f)) },
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PillButton("重置", onClick = {
+                onClipChange(clip.copy(transform = defaultPipTransform()))
+            })
+            Text(
+                text = "复位到右上角 40%",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.align(Alignment.CenterVertically),
+            )
+        }
+    }
+}
+
+/** One `− value +` numeric field row for the PIP inspector. */
+@Composable
+private fun StepperRow(
+    label: String,
+    value: String,
+    minusEnabled: Boolean,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    plusEnabled: Boolean = true,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.Muted,
+            modifier = Modifier.width(60.dp),
+        )
+        ToolbarChip(label = "−", enabled = minusEnabled, onClick = onMinus)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            color = Palette.Ink,
+            modifier = Modifier.weight(1f),
+        )
+        ToolbarChip(label = "+", enabled = plusEnabled, onClick = onPlus)
     }
 }
 

@@ -74,7 +74,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val APP_VERSION = "MyMD 0.1.0 (1)"
+private val APP_VERSION = "MyMD ${com.mymd.app.BuildConfig.VERSION_NAME} (${com.mymd.app.BuildConfig.VERSION_CODE})"
 private const val HIDDEN_TAP_COUNT = 7
 private const val HIDDEN_TAP_WINDOW_MS = 3_000L
 private const val PULL_OPEN_DP = 140f

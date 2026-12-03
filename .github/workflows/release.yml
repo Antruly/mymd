@@ -1,8 +1,7 @@
 name: release
 
+# Manual only until the signing secrets are configured in the repository.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:

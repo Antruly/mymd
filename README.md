@@ -1,5 +1,7 @@
 # MyMD
 
+[![android](https://github.com/Antruly/mymd/actions/workflows/android.yml/badge.svg)](https://github.com/Antruly/mymd/actions/workflows/android.yml)
+
 本机媒体工作台：视频 / 照片 / 音频的浏览、播放与轻量编辑，外加一个不显眼的加密保险箱。
 
 不联网、不上传、不需要账号。所有文件都在你自己的设备上。

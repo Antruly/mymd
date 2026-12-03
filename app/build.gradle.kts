@@ -11,8 +11,8 @@ android {
         applicationId = "com.mymd.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         buildConfigField("String", "REPO_OWNER", "\"Antruly\"")
         buildConfigField("String", "REPO_NAME", "\"mymd\"")
@@ -28,10 +28,13 @@ android {
 
     signingConfigs {
         create("mymd") {
-            storeFile = file("keystore/mymd-release.jks")
-            storePassword = "mymd-release"
-            keyAlias = "mymd"
-            keyPassword = "mymd-release"
+            // CI writes app/keystore/mymd-release.jks from a secret and passes the
+            // passwords through env vars; local builds fall back to the checked-out
+            // (git-ignored) keystore so every release keeps the same signature.
+            storeFile = file(System.getenv("MYMD_KEYSTORE") ?: "keystore/mymd-release.jks")
+            storePassword = System.getenv("MYMD_STORE_PASSWORD") ?: "mymd-release"
+            keyAlias = System.getenv("MYMD_KEY_ALIAS") ?: "mymd"
+            keyPassword = System.getenv("MYMD_KEY_PASSWORD") ?: "mymd-release"
         }
     }
 

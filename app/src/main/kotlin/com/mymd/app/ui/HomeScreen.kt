@@ -296,7 +296,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     start = 18.dp,
                     end = 18.dp,
                     top = 4.dp,
-                    bottom = 124.dp,
+                    bottom = 148.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -397,6 +397,19 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 drawStopIndicator = {},
             )
         }
+
+        // Fade the list out under the FAB so nothing looks clipped behind it.
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(104.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Palette.Canvas.copy(alpha = 0.55f), Palette.Canvas),
+                    ),
+                ),
+        )
 
         Box(
             Modifier

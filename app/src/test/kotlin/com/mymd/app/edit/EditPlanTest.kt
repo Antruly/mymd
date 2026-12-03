@@ -116,4 +116,66 @@ class EditPlanTest {
         assertEquals("3.500", EditPlan.seconds(3500))
         assertEquals("0.000", EditPlan.seconds(0))
     }
+
+    private fun sticker(path: String = "/tmp/sticker.png") = StickerSpec(
+        path = path,
+        x = 100,
+        y = 50,
+        w = 160,
+        h = 160,
+        startMs = 1000L,
+        endMs = 4000L,
+        alpha = 0.5f,
+    )
+
+    @Test
+    fun stickerArgsOverlayWindowAndAlpha() {
+        val sticker = sticker()
+        val args = EditPlan.stickerArgs(input, sticker, videoOut, 6000L)
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(args.contains("-i"))
+        assertTrue(args.contains(sticker.path))
+        assertTrue(filter.contains("[1:v]scale=160:160,format=rgba,colorchannelmixer=aa=0.50[st]"))
+        assertTrue(filter.contains("overlay=100:50:enable=between(t\\,1.000\\,4.000)"))
+        assertTrue(args.contains("-map"))
+        assertTrue(args.contains("[v]"))
+        assertTrue(args.contains("-crf"))
+    }
+
+    @Test
+    fun stickerNegativePositionClampedAndWindowClamped() {
+        val sticker = sticker().copy(x = -30, y = -5, startMs = -500L, endMs = 90_000L)
+        val args = EditPlan.stickerArgs(input, sticker, videoOut, 5000L)
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("overlay=0:0:enable=between(t\\,0.000\\,5.000)"))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun stickerEmptyWindowThrows() {
+        EditPlan.stickerArgs(input, sticker().copy(startMs = 0L, endMs = 0L), videoOut, 6000L)
+    }
+
+    @Test
+    fun mosaicAndStickerChainsBothEffects() {
+        val args = EditPlan.mosaicAndStickerArgs(
+            input = input,
+            rect = MosaicRect(0.25f, 0.25f, 0.5f, 0.5f),
+            blockPx = 32,
+            videoWidth = 1280,
+            videoHeight = 720,
+            sticker = sticker(),
+            durationMs = 6000L,
+            output = videoOut,
+        )
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("pixelize=w=32:h=32"))
+        assertTrue(filter.contains("[base][m]overlay=320:180[v0]"))
+        assertTrue(filter.contains("[1:v]scale=160:160"))
+        assertTrue(filter.contains("[v0][st]overlay=100:50:enable=between(t\\,1.000\\,4.000)[v]"))
+        assertTrue(args.contains(sticker().path))
+        assertTrue(args.indexOf(sticker().path) > args.indexOf(input))
+    }
 }

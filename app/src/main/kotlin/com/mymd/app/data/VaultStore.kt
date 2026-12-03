@@ -219,6 +219,13 @@ class VaultStore(private val context: Context) {
     // ---- entries ---------------------------------------------------------
 
     /** All entries, or an empty list while locked. */
+    suspend fun trashedEntries(): List<VaultEntry> = withContext(Dispatchers.IO) {
+        if (sessionState == null) return@withContext emptyList()
+        val (master, kek) = requireKeys()
+        readIndexFromDisk(master, kek).entries.filter { it.trashedAt != null }
+            .sortedByDescending { it.trashedAt ?: 0L }
+    }
+
     suspend fun entries(): List<VaultEntry> = withContext(Dispatchers.IO) {
         readIndexLocked().entries
     }
@@ -228,9 +235,60 @@ class VaultStore(private val context: Context) {
         readIndexLocked().folders
     }
 
+    /**
+     * Re-attaches encrypted blobs that exist on disk but are missing from the
+     * index (interrupted import, index restored from an older backup, folder
+     * operations from an older build). Each orphan is opened with the current
+     * KEK; files that do not decrypt are left untouched. Returns how many
+     * entries were recovered.
+     */
+    suspend fun recoverOrphans(): Int = withContext(Dispatchers.IO) {
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            val known = index.entries.map { it.blobName }.toHashSet()
+            val skip = setOf(indexNameFor(master), canaryNameFor(master))
+            val recovered = ArrayList<VaultEntry>()
+            val files = AppDirs.vault.listFiles() ?: return@withLock 0
+            for (file in files) {
+                if (!file.isFile) continue
+                val name = file.name
+                if (name in known || name in skip) continue
+                if (name.length != ORPHAN_NAME_LENGTH || !name.all { it in "0123456789abcdef" }) continue
+                val reader = runCatching { VaultReader(file, kek.copyOf()) }.getOrNull() ?: continue
+                val entry = try {
+                    reader.use { r ->
+                        val mime = r.meta.mime
+                        if (mime.startsWith("application/octet-stream")) null
+                        else {
+                            val video = mime.startsWith("video/")
+                            val count = index.entries.count { it.isVideo == video } + recovered.count { it.isVideo == video } + 1
+                            VaultEntry(
+                                blobName = name,
+                                alias = "%s %02d".format(if (video) "保险箱视频" else "保险箱照片", count),
+                                sizeBytes = r.plainSize,
+                                durationMs = 0L,
+                                isVideo = video,
+                                addedAt = System.currentTimeMillis(),
+                                folderId = null,
+                            )
+                        }
+                    }
+                } catch (t: Throwable) {
+                    null
+                }
+                if (entry != null) recovered += entry
+            }
+            if (recovered.isNotEmpty()) {
+                writeIndex(master, kek, index.copy(entries = index.entries + recovered))
+            }
+            recovered.size
+        }
+    }
+
     /** Entries in [folderId], or at the root when it is null. */
     suspend fun entriesIn(folderId: String?): List<VaultEntry> = withContext(Dispatchers.IO) {
-        readIndexLocked().entries.filter { it.folderId == folderId }
+        readIndexLocked().entries.filter { it.folderId == folderId && it.trashedAt == null }
     }
 
     /**
@@ -302,11 +360,35 @@ class VaultStore(private val context: Context) {
         entry ?: throw IllegalStateException("add failed")
     }
 
-    suspend fun deleteEntry(entry: VaultEntry) = withContext(Dispatchers.IO) {
-        if (sessionState == null) throw IllegalStateException("vault is locked")
+    /** Moves [entry] into the encrypted recycle bin (blob stays on disk). */
+    suspend fun trashEntry(entry: VaultEntry) = withContext(Dispatchers.IO) {
         indexLock.withLock {
-            val master = masterState ?: throw IllegalStateException("vault is locked")
-            val kek = sessionState?.kek ?: throw IllegalStateException("vault is locked")
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            val now = System.currentTimeMillis()
+            val updated = index.entries.map {
+                if (it.blobName == entry.blobName) it.copy(trashedAt = now) else it
+            }
+            writeIndex(master, kek, index.copy(entries = updated))
+        }
+    }
+
+    /** Puts a trashed entry back into the root of the vault. */
+    suspend fun restoreEntry(entry: VaultEntry) = withContext(Dispatchers.IO) {
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            val updated = index.entries.map {
+                if (it.blobName == entry.blobName) it.copy(trashedAt = null, folderId = null) else it
+            }
+            writeIndex(master, kek, index.copy(entries = updated))
+        }
+    }
+
+    /** Shreds one trashed blob for good. */
+    suspend fun purgeEntry(entry: VaultEntry) = withContext(Dispatchers.IO) {
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
             val index = readIndexFromDisk(master, kek)
             val remaining = index.entries.filterNot { it.blobName == entry.blobName }
             writeIndex(master, kek, index.copy(entries = remaining))
@@ -314,6 +396,25 @@ class VaultStore(private val context: Context) {
         }
         Unit
     }
+
+    /** Shreds everything in the recycle bin. */
+    suspend fun emptyTrash() = withContext(Dispatchers.IO) {
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            val trashed = index.entries.filter { it.trashedAt != null }
+            if (trashed.isEmpty()) return@withLock
+            writeIndex(master, kek, index.copy(entries = index.entries.filter { it.trashedAt == null }))
+            trashed.forEach { runCatching { blobFor(it).delete() } }
+        }
+        Unit
+    }
+
+    /**
+     * Legacy call kept for the UI: deleting moves the entry to the recycle bin,
+     * never shreds immediately.
+     */
+    suspend fun deleteEntry(entry: VaultEntry) = trashEntry(entry)
 
     /**
      * Decrypts [entry] into [target] without touching the index. The caller
@@ -426,7 +527,20 @@ class VaultStore(private val context: Context) {
                 kek,
                 IndexData(index.folders.filterNot { it.id == id }, entries),
             )
-            if (deleteContents) contained.forEach { blobFor(it).delete() }
+            if (deleteContents) {
+                val now = System.currentTimeMillis()
+                val trashedBlobs = index.entries.filter { it.folderId == id }.map { it.blobName }.toSet()
+                writeIndex(
+                    master,
+                    kek,
+                    IndexData(
+                        index.folders.filterNot { it.id == id },
+                        index.entries.map {
+                            if (it.blobName in trashedBlobs) it.copy(folderId = null, trashedAt = now) else it
+                        },
+                    ),
+                )
+            }
         }
         Unit
     }
@@ -819,6 +933,9 @@ class VaultStore(private val context: Context) {
                 out.flush()
                 out.fd.sync()
             }
+            if (target.isFile) {
+                runCatching { target.copyTo(File(target.parentFile, target.name + ".bak"), overwrite = true) }
+            }
             try {
                 Files.move(
                     temp.toPath(),
@@ -859,6 +976,7 @@ class VaultStore(private val context: Context) {
                     put("durationMs", entry.durationMs)
                     put("isVideo", entry.isVideo)
                     put("addedAt", entry.addedAt)
+                    put("trashedAt", entry.trashedAt ?: JSONObject.NULL)
                 },
             )
         }
@@ -895,6 +1013,7 @@ class VaultStore(private val context: Context) {
                 isVideo = objectValue.optBoolean("isVideo", false),
                 addedAt = objectValue.optLong("addedAt", 0L),
                 folderId = folderId,
+                trashedAt = objectValue.optLong("trashedAt", 0L).takeIf { it > 0L },
             )
         }
         return IndexData(folders, entries)
@@ -1063,6 +1182,7 @@ class VaultStore(private val context: Context) {
         private const val CANARY_PLAIN_SIZE = 32
         private const val INDEX_TAG = "index"
         private const val INDEX_VERSION = 1
+        private const val ORPHAN_NAME_LENGTH = 32
         private const val INDEX_AAD = "MYMD-INDEX"
         private const val MIGRATED_BLOB_TAG = "blob:"
         private const val COPY_BUFFER_SIZE = 64 * 1024

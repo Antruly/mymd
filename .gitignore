@@ -8,3 +8,5 @@ local.properties
 app/keystore/
 docs/icon-1024.png.bak
 .cc/
+MyMD-*.apk
+MyMD-*.apk.sha256

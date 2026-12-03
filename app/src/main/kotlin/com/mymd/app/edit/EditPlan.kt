@@ -6,6 +6,21 @@ import kotlin.math.roundToInt
 /** Normalised crop region, 0..1 of the frame. */
 data class MosaicRect(val left: Float, val top: Float, val width: Float, val height: Float)
 
+/**
+ * Sticker draw rect in output pixels (top-left + size) and the optional display
+ * window. [alpha] is 0..1; ffmpeg rounds it to two decimals.
+ */
+data class StickerSpec(
+    val path: String,
+    val x: Int,
+    val y: Int,
+    val w: Int,
+    val h: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val alpha: Float,
+)
+
 /** Pure ffmpeg command builder. No Android imports: unit-testable on the JVM. */
 object EditPlan {
 
@@ -104,6 +119,81 @@ object EditPlan {
         return mosaicArgsFor(input, output, filter)
     }
 
+    /**
+     * Overlays one PNG sticker over the whole video, optionally limited to
+     * `[startMs, endMs]`. The sticker is drawn at its top-left pixel position.
+     */
+    fun stickerArgs(
+        input: String,
+        sticker: StickerSpec,
+        output: String,
+        durationMs: Long,
+    ): List<String> {
+        requirePaths(input, output)
+        require(sticker.path.isNotBlank()) { "sticker path must not be blank" }
+        val (x, y, w, h) = stickerPixels(sticker)
+        val (start, end) = window(sticker.startMs, sticker.endMs, durationMs)
+        val alpha = alphaText(sticker.alpha)
+        val filter = "[1:v]scale=$w:$h,format=rgba,colorchannelmixer=aa=$alpha[st];" +
+            "[0:v][st]overlay=$x:$y:enable=between(t\\,${seconds(start)}\\,${seconds(end)})[v]"
+        return listOf(
+            "-y",
+            "-i", input,
+            "-i", sticker.path,
+            "-filter_complex", filter,
+            "-map", "[v]",
+            "-map", "0:a?",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            output,
+        )
+    }
+
+    /**
+     * Mosaic region first, then the sticker on top of the mosaic output. Both
+     * chains share the same video stream; the sticker comes from input 1.
+     */
+    fun mosaicAndStickerArgs(
+        input: String,
+        rect: MosaicRect,
+        blockPx: Int,
+        videoWidth: Int,
+        videoHeight: Int,
+        sticker: StickerSpec,
+        durationMs: Long,
+        output: String,
+    ): List<String> {
+        requirePaths(input, output)
+        require(sticker.path.isNotBlank()) { "sticker path must not be blank" }
+        val block = requireBlock(blockPx)
+        val (mx, my, mw, mh) = pix(rect, videoWidth, videoHeight)
+        val (sx, sy, sw, sh) = stickerPixels(sticker)
+        val (start, end) = window(sticker.startMs, sticker.endMs, durationMs)
+        val alpha = alphaText(sticker.alpha)
+        val filter = "[0:v]split=2[base][c];" +
+            "[c]crop=$mw:$mh:$mx:$my,pixelize=w=$block:h=$block[m];" +
+            "[base][m]overlay=$mx:$my[v0];" +
+            "[1:v]scale=$sw:$sh,format=rgba,colorchannelmixer=aa=$alpha[st];" +
+            "[v0][st]overlay=$sx:$sy:enable=between(t\\,${seconds(start)}\\,${seconds(end)})[v]"
+        return listOf(
+            "-y",
+            "-i", input,
+            "-i", sticker.path,
+            "-filter_complex", filter,
+            "-map", "[v]",
+            "-map", "0:a?",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "21",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            output,
+        )
+    }
+
     fun extractAudioArgs(input: String, output: String): List<String> {
         requirePaths(input, output)
         return listOf(
@@ -186,6 +276,29 @@ object EditPlan {
         val r = pixelRect(rect, videoWidth, videoHeight)
         return Pix(r[0], r[1], r[2], r[3])
     }
+
+    /** Sticker pixel rect: top-left clamped to >= 0, size at least 1x1. */
+    private fun stickerPixels(sticker: StickerSpec): Pix {
+        require(sticker.alpha.isFinite()) { "alpha must be finite" }
+        return Pix(
+            x = sticker.x.coerceAtLeast(0),
+            y = sticker.y.coerceAtLeast(0),
+            w = sticker.w.coerceAtLeast(1),
+            h = sticker.h.coerceAtLeast(1),
+        )
+    }
+
+    /** Clamps the display window to the clip; an empty window is an error. */
+    private fun window(startMs: Long, endMs: Long, durationMs: Long): Pair<Long, Long> {
+        require(durationMs > 0L) { "durationMs must be positive" }
+        val start = startMs.coerceIn(0L, durationMs)
+        val end = endMs.coerceIn(0L, durationMs)
+        require(end > start) { "sticker time window is empty" }
+        return start to end
+    }
+
+    private fun alphaText(alpha: Float): String =
+        String.format(Locale.US, "%.2f", alpha.coerceIn(0f, 1f))
 
     private fun evenDown(value: Int): Int = value and 1.inv()
 

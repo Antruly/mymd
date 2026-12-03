@@ -143,6 +143,7 @@ private fun FileMenu(
     onView: () -> Unit,
     onTrim: () -> Unit,
     onMosaic: () -> Unit,
+    onEditPhoto: () -> Unit,
     onExtract: (audio: Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -161,6 +162,7 @@ private fun FileMenu(
             }
             MediaKind.PHOTO -> {
                 DropdownMenuItem(text = { Text("查看") }, onClick = onView)
+                DropdownMenuItem(text = { Text("编辑") }, onClick = onEditPhoto)
             }
             MediaKind.AUDIO -> {
                 DropdownMenuItem(text = { Text("播放") }, onClick = onPlay)
@@ -460,6 +462,7 @@ fun FolderScreen(repository: MediaRepository, kind: MediaKind) {
                                         onView = { dismiss(); openItem(item, index) },
                                         onTrim = { dismiss(); state.go(Screen.Trim(item)) },
                                         onMosaic = { dismiss(); state.go(Screen.Mosaic(item)) },
+                                        onEditPhoto = { dismiss(); state.go(Screen.PhotoEditor(item)) },
                                         onExtract = { audio -> dismiss(); extract(item, audio) },
                                         onDelete = { dismiss(); pendingDelete = item },
                                     )
@@ -493,6 +496,7 @@ fun FolderScreen(repository: MediaRepository, kind: MediaKind) {
                                         onView = { dismiss(); openItem(item, index) },
                                         onTrim = { dismiss(); state.go(Screen.Trim(item)) },
                                         onMosaic = { dismiss(); state.go(Screen.Mosaic(item)) },
+                                        onEditPhoto = { dismiss(); state.go(Screen.PhotoEditor(item)) },
                                         onExtract = { audio -> dismiss(); extract(item, audio) },
                                         onDelete = { dismiss(); pendingDelete = item },
                                     )

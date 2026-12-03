@@ -17,6 +17,7 @@ sealed interface Screen {
     data class VaultPlayer(val entry: VaultEntry) : Screen
     data class Trim(val item: MediaItem) : Screen
     data class Mosaic(val item: MediaItem) : Screen
+    data class PhotoEditor(val item: MediaItem) : Screen
     data object Vault : Screen
     data object Settings : Screen
     data object About : Screen

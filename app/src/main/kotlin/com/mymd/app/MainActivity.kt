@@ -31,6 +31,7 @@ import com.mymd.app.ui.HomeScreen
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.LocalMediaImageLoader
 import com.mymd.app.ui.MosaicScreen
+import com.mymd.app.ui.PhotoEditorScreen
 import com.mymd.app.ui.PhotoViewer
 import com.mymd.app.ui.PlayerScreen
 import com.mymd.app.ui.Screen
@@ -92,6 +93,7 @@ class MainActivity : ComponentActivity() {
                             is Screen.VaultPlayer -> VaultPlayerScreen(screen.entry, vaultStore)
                             is Screen.Trim -> TrimScreen(screen.item, repository)
                             is Screen.Mosaic -> MosaicScreen(screen.item, repository)
+                            is Screen.PhotoEditor -> PhotoEditorScreen(screen.item, repository)
                             Screen.Vault -> VaultScreen(vaultStore, repository)
                             Screen.Settings -> SettingsScreen(
                                 store = vaultStore,

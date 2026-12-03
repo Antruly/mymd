@@ -1,0 +1,739 @@
+package com.mymd.app.ui
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.mymd.app.data.AppDirs
+import com.mymd.app.data.MediaRepository
+import com.mymd.app.edit.MosaicRect
+import com.mymd.app.model.MediaItem
+import com.mymd.app.ui.components.AccentFab
+import com.mymd.app.ui.components.AuroraBackground
+import com.mymd.app.ui.components.ExportDialog
+import com.mymd.app.ui.components.ExportState
+import com.mymd.app.ui.components.GlassCard
+import com.mymd.app.ui.components.GlassIconButton
+import com.mymd.app.ui.components.GlassSlider
+import com.mymd.app.ui.components.StickerCanvas
+import com.mymd.app.ui.components.StickerPicker
+import com.mymd.app.ui.components.StickerShapeControls
+import com.mymd.app.ui.components.StickerState
+import com.mymd.app.ui.components.decodeSticker
+import com.mymd.app.ui.components.renderEmojiBitmap
+import com.mymd.app.ui.theme.Palette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+private enum class PhotoTab { MOSAIC, STICKER }
+
+/** Drag mode for the mosaic rectangle overlay. */
+private enum class PhotoDragMode { MOVE, RESIZE }
+
+/** Fine / medium / coarse cell counts across the selected region. */
+private val photoDivisions = intArrayOf(24, 12, 6)
+private val photoDivisionLabels = listOf("小", "中", "大")
+
+/** Holds the small bitmap used to pixelate a region without reallocating. */
+private class PixelScratch {
+    private var bitmap: Bitmap? = null
+    private val canvas = AndroidCanvas()
+
+    fun render(source: Bitmap, srcRect: Rect, dstRect: Rect, divisions: Int, target: AndroidCanvas) {
+        val outW = (dstRect.width() / divisions).coerceAtLeast(1)
+        val outH = (dstRect.height() / divisions).coerceAtLeast(1)
+        var buf = bitmap
+        if (buf == null || buf.width != outW || buf.height != outH) {
+            buf?.recycle()
+            buf = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            bitmap = buf
+        }
+        canvas.setBitmap(buf)
+        val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(source, srcRect, Rect(0, 0, outW, outH), smooth)
+        val blocky = Paint().apply { isFilterBitmap = false }
+        val save = target.save()
+        target.clipRect(dstRect)
+        target.drawBitmap(buf, Rect(0, 0, outW, outH), dstRect, blocky)
+        target.restoreToCount(save)
+    }
+}
+
+/**
+ * Photo editor: a mosaic region and/or one sticker, composited at full
+ * resolution and saved as a new JPEG next to the original.
+ */
+@Composable
+fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
+    val context = LocalContext.current
+    val state = LocalAppState.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scratch = remember { PixelScratch() }
+
+    var tab by remember { mutableStateOf(PhotoTab.MOSAIC) }
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var loadFailed by remember { mutableStateOf(false) }
+    var rect by remember { mutableStateOf(MosaicRect(0.1f, 0.1f, 0.8f, 0.8f)) }
+    var divisionIndex by remember { mutableIntStateOf(1) }
+    var export by remember { mutableStateOf<ExportState?>(null) }
+
+    var stickerEmoji by remember { mutableStateOf<String?>(null) }
+    var stickerBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var stickerState by remember {
+        mutableStateOf(StickerState(0.5f, 0.5f, 1f, 1f, null))
+    }
+
+    val preview: ImageBitmap? = remember(bitmap) { bitmap?.asImageBitmap() }
+    val stickerImage: ImageBitmap? = remember(stickerBitmap) { stickerBitmap?.asImageBitmap() }
+
+    LaunchedEffect(item) {
+        bitmap = withContext(Dispatchers.IO) { decodePreview(item.file) }
+        loadFailed = bitmap == null
+    }
+
+    val pickImage = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val picked = withContext(Dispatchers.IO) {
+                runCatching { decodeSticker(context, uri, 512) }.getOrNull()
+            }
+            if (picked == null) {
+                snackbarHostState.showSnackbar("无法读取这张图片")
+            } else {
+                stickerBitmap = picked
+                stickerEmoji = null
+                stickerState = stickerState.copy(emoji = null)
+            }
+        }
+    }
+
+    fun pickEmoji(emoji: String?) {
+        stickerEmoji = emoji
+        stickerBitmap = emoji?.let { renderEmojiBitmap(it, 512) }
+        stickerState = stickerState.copy(emoji = emoji)
+    }
+
+    fun startExport() {
+        if (export?.running == true) return
+        if (bitmap == null) return
+        val snapshotRect = rect
+        val snapshotDivisions = photoDivisions[divisionIndex]
+        val snapshotSticker = stickerState
+        val snapshotStickerBitmap = stickerBitmap
+        val useMosaic = tab == PhotoTab.MOSAIC
+        export = ExportState(running = true, fraction = 0f, label = "正在导出")
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    exportPhoto(
+                        item = item,
+                        rect = snapshotRect,
+                        divisions = snapshotDivisions,
+                        sticker = snapshotSticker,
+                        stickerBitmap = snapshotStickerBitmap,
+                        useMosaic = useMosaic,
+                        scratch = scratch,
+                    ) { fraction ->
+                        export = ExportState(true, fraction, "正在导出")
+                    }
+                }
+            }
+            outcome.onSuccess {
+                export = null
+                snackbarHostState.showSnackbar("已保存到 照片 文件夹")
+                delay(1200L)
+                state.back()
+            }.onFailure {
+                export = ExportState(false, 0f, "", "导出失败，请重试")
+            }
+        }
+    }
+
+    var displayedRect by remember { mutableStateOf(rect) }
+    displayedRect = rect
+
+    Box(Modifier.fillMaxSize()) {
+        AuroraBackground {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                PhotoTopBar(title = "照片编辑", onBack = { state.back() })
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 4.dp, bottom = 12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(300.dp)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val shown = preview
+                        if (shown == null) {
+                            Text(
+                                text = if (loadFailed) "无法打开这张照片" else "正在加载…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Palette.Muted,
+                            )
+                        } else {
+                            PhotoFrame(bitmap = shown, modifier = Modifier.fillMaxSize()) {
+                                Image(
+                                    bitmap = shown,
+                                    contentDescription = item.name,
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                if (tab == PhotoTab.MOSAIC) {
+                                    PhotoMosaicOverlay(
+                                        rect = displayedRect,
+                                        onRectChange = { rect = it },
+                                        source = shown.asAndroidBitmap(),
+                                        divisions = photoDivisions[divisionIndex],
+                                        scratch = scratch,
+                                    )
+                                } else {
+                                    StickerCanvas(
+                                        state = stickerState,
+                                        bitmap = stickerImage,
+                                        emoji = stickerEmoji,
+                                        onStateChange = {
+                                            stickerState = it.copy(emoji = stickerEmoji)
+                                        },
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    corner = 18.dp,
+                ) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        PhotoTabs(selected = tab, onSelect = { tab = it })
+                        Spacer(Modifier.height(10.dp))
+                        if (tab == PhotoTab.MOSAIC) {
+                            PhotoMosaicControls(
+                                divisionIndex = divisionIndex,
+                                onDivisionIndex = { divisionIndex = it },
+                                onExport = { startExport() },
+                            )
+                        } else {
+                            PhotoStickerControls(
+                                emoji = stickerEmoji,
+                                hasSticker = stickerBitmap != null,
+                                state = stickerState,
+                                onPick = { pickEmoji(it) },
+                                onPickImage = { pickImage.launch(arrayOf("image/*")) },
+                                onStateChange = {
+                                    stickerState = it.copy(emoji = stickerEmoji)
+                                },
+                                onExport = { startExport() },
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(96.dp))
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(16.dp),
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                containerColor = Palette.SurfaceHi,
+                contentColor = Palette.Ink,
+            )
+        }
+    }
+
+    export?.let { current ->
+        ExportDialog(
+            state = current,
+            onCancel = { if (!current.running) export = null },
+        )
+    }
+}
+
+/** Mosaic rectangle: drag to move, drag the bottom-right corner to resize. */
+@Composable
+private fun PhotoMosaicOverlay(
+    rect: MosaicRect,
+    onRectChange: (MosaicRect) -> Unit,
+    source: Bitmap,
+    divisions: Int,
+    scratch: PixelScratch,
+) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                var mode = PhotoDragMode.MOVE
+                val handlePx = 28.dp.toPx()
+                detectDragGestures(
+                    onDragStart = { position ->
+                        val w = size.width.toFloat()
+                        val h = size.height.toFloat()
+                        val right = (rect.left + rect.width) * w
+                        val bottom = (rect.top + rect.height) * h
+                        val nearRight = abs(position.x - right) <= handlePx
+                        val nearBottom = abs(position.y - bottom) <= handlePx
+                        mode = if (nearRight && nearBottom) PhotoDragMode.RESIZE else PhotoDragMode.MOVE
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        val w = size.width.toFloat()
+                        val h = size.height.toFloat()
+                        if (w <= 0f || h <= 0f) return@detectDragGestures
+                        val dx = dragAmount.x / w
+                        val dy = dragAmount.y / h
+                        onRectChange(
+                            if (mode == PhotoDragMode.RESIZE) {
+                                rect.copy(
+                                    width = (rect.width + dx).coerceIn(0.05f, 1f - rect.left),
+                                    height = (rect.height + dy).coerceIn(0.05f, 1f - rect.top),
+                                )
+                            } else {
+                                rect.copy(
+                                    left = (rect.left + dx).coerceIn(0f, 1f - rect.width),
+                                    top = (rect.top + dy).coerceIn(0f, 1f - rect.height),
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+    ) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val left = rect.left.coerceIn(0f, 1f) * w
+        val top = rect.top.coerceIn(0f, 1f) * h
+        val right = ((rect.left + rect.width).coerceIn(0f, 1f)) * w
+        val bottom = ((rect.top + rect.height).coerceIn(0f, 1f)) * h
+        val regionW = (right - left).coerceAtLeast(1f)
+        val regionH = (bottom - top).coerceAtLeast(1f)
+
+        // Live pixelation, using the same cell count as the export.
+        if (source.width > 1 && source.height > 1) {
+            val srcRect = Rect(
+                (rect.left.coerceIn(0f, 1f) * source.width).roundToInt().coerceIn(0, source.width - 1),
+                (rect.top.coerceIn(0f, 1f) * source.height).roundToInt().coerceIn(0, source.height - 1),
+                ((rect.left + rect.width).coerceIn(0f, 1f) * source.width).roundToInt()
+                    .coerceIn(1, source.width),
+                ((rect.top + rect.height).coerceIn(0f, 1f) * source.height).roundToInt()
+                    .coerceIn(1, source.height),
+            )
+            if (srcRect.width() > 1 && srcRect.height() > 1) {
+                scratch.render(
+                    source = source,
+                    srcRect = srcRect,
+                    dstRect = Rect(
+                        left.roundToInt(),
+                        top.roundToInt(),
+                        right.roundToInt(),
+                        bottom.roundToInt(),
+                    ),
+                    divisions = divisions,
+                    target = drawContext.canvas.nativeCanvas,
+                )
+            }
+        }
+
+        // Dim outside the selection.
+        val dim = Color.Black.copy(alpha = 0.42f)
+        drawRect(dim, Offset.Zero, Size(w, top))
+        drawRect(dim, Offset(0f, bottom), Size(w, h - bottom))
+        drawRect(dim, Offset(0f, top), Size(left, regionH))
+        drawRect(dim, Offset(right, top), Size((w - right).coerceAtLeast(0f), regionH))
+
+        drawRect(
+            color = Palette.Accent,
+            topLeft = Offset(left, top),
+            size = Size(regionW, regionH),
+            style = Stroke(width = 2.dp.toPx()),
+        )
+        val handle = 16.dp.toPx()
+        drawRect(
+            color = Palette.Accent,
+            topLeft = Offset((right - handle).coerceAtLeast(left), (bottom - handle).coerceAtLeast(top)),
+            size = Size(handle, handle),
+            style = Stroke(width = 2.dp.toPx()),
+        )
+    }
+}
+
+/** Places an aspect-fit picture frame inside its parent. */
+@Composable
+private fun PhotoFrame(
+    bitmap: ImageBitmap,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        val aspect = if (bitmap.height > 0) bitmap.width.toFloat() / bitmap.height else 1f
+        val containerAspect = maxWidth.value / maxHeight.value
+        val frameWidth: Dp
+        val frameHeight: Dp
+        if (aspect >= containerAspect) {
+            frameWidth = maxWidth
+            frameHeight = maxWidth / aspect
+        } else {
+            frameHeight = maxHeight
+            frameWidth = maxHeight * aspect
+        }
+        Box(Modifier.size(frameWidth, frameHeight)) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun PhotoTopBar(title: String, onBack: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlassIconButton(
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            description = "返回",
+            onClick = onBack,
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(text = title, style = MaterialTheme.typography.titleLarge, color = Palette.Ink)
+    }
+}
+
+@Composable
+private fun PhotoTabs(selected: PhotoTab, onSelect: (PhotoTab) -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Palette.SurfaceHi.copy(alpha = 0.6f))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        PhotoTab.entries.forEach { tab ->
+            val active = tab == selected
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(if (active) Palette.Accent else Color.Transparent)
+                    .clickable { onSelect(tab) }
+                    .padding(vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (tab == PhotoTab.MOSAIC) "马赛克" else "贴纸",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (active) Palette.OnAccent else Palette.Muted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoMosaicControls(
+    divisionIndex: Int,
+    onDivisionIndex: (Int) -> Unit,
+    onExport: () -> Unit,
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            photoDivisionLabels.forEachIndexed { index, label ->
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (index == divisionIndex) Palette.Accent else Palette.Muted,
+                )
+            }
+        }
+        GlassSlider(
+            value = divisionIndex.toFloat(),
+            onValueChange = { onDivisionIndex(it.roundToInt().coerceIn(0, photoDivisions.lastIndex)) },
+            onValueChangeFinished = { },
+            valueRange = 0f..2f,
+            steps = 1,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "拖动画框，右下角调整大小",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            AccentFab(text = "导出", icon = Icons.Filled.IosShare, onClick = onExport)
+        }
+    }
+}
+
+@Composable
+private fun PhotoStickerControls(
+    emoji: String?,
+    hasSticker: Boolean,
+    state: StickerState,
+    onPick: (String?) -> Unit,
+    onPickImage: () -> Unit,
+    onStateChange: (StickerState) -> Unit,
+    onExport: () -> Unit,
+) {
+    Column {
+        StickerPicker(
+            selected = emoji ?: if (hasSticker) "image" else null,
+            onPick = onPick,
+            onPickImage = onPickImage,
+        )
+        Spacer(Modifier.height(6.dp))
+        if (hasSticker) {
+            StickerShapeControls(
+                scale = state.scale,
+                alpha = state.alpha,
+                onScaleChange = { onStateChange(state.copy(scale = it)) },
+                onAlphaChange = { onStateChange(state.copy(alpha = it)) },
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (hasSticker) "拖动移动 · 双指缩放" else "先选一个贴纸",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            AccentFab(
+                text = "导出",
+                icon = Icons.Filled.IosShare,
+                onClick = onExport,
+                enabled = hasSticker,
+            )
+        }
+    }
+}
+
+/** Preview decode: max side 2048 px, EXIF rotation applied. */
+private fun decodePreview(file: File): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val decoded = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+    return applyExifRotation(file, decoded)
+}
+
+/** Full-resolution decode for export; > 40 MP is halved once (SPEC §5.7). */
+private fun decodeFull(file: File): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val megapixels = bounds.outWidth.toLong() * bounds.outHeight / 1_000_000L
+    val options = BitmapFactory.Options().apply { inSampleSize = if (megapixels > 40) 2 else 1 }
+    val decoded = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+    return applyExifRotation(file, decoded)
+}
+
+/** android.media.ExifInterface (API 24+) keeps phone photos upright. */
+private fun applyExifRotation(file: File, bitmap: Bitmap): Bitmap {
+    val rotation = runCatching {
+        val exif = android.media.ExifInterface(file.absolutePath)
+        when (exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+    }.getOrDefault(0f)
+    if (rotation == 0f) return bitmap
+    val matrix = android.graphics.Matrix().apply { postRotate(rotation) }
+    val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (rotated !== bitmap) bitmap.recycle()
+    return rotated
+}
+
+/** Blocking export; call from Dispatchers.IO. Never overwrites the original. */
+private fun exportPhoto(
+    item: MediaItem,
+    rect: MosaicRect,
+    divisions: Int,
+    sticker: StickerState,
+    stickerBitmap: Bitmap?,
+    useMosaic: Boolean,
+    scratch: PixelScratch,
+    onProgress: (Float) -> Unit,
+): File {
+    onProgress(0.2f)
+    val decoded = decodeFull(item.file) ?: error("decode failed")
+    val out = decoded.copy(Bitmap.Config.ARGB_8888, true) ?: error("copy failed")
+    decoded.recycle()
+    val canvas = AndroidCanvas(out)
+
+    if (useMosaic) {
+        val srcRect = Rect(
+            (rect.left.coerceIn(0f, 1f) * out.width).roundToInt().coerceIn(0, out.width - 1),
+            (rect.top.coerceIn(0f, 1f) * out.height).roundToInt().coerceIn(0, out.height - 1),
+            ((rect.left + rect.width).coerceIn(0f, 1f) * out.width).roundToInt()
+                .coerceIn(1, out.width),
+            ((rect.top + rect.height).coerceIn(0f, 1f) * out.height).roundToInt()
+                .coerceIn(1, out.height),
+        )
+        if (srcRect.width() > 1 && srcRect.height() > 1) {
+            scratch.render(
+                source = out,
+                srcRect = srcRect,
+                dstRect = srcRect,
+                divisions = divisions,
+                target = canvas,
+            )
+        }
+    }
+    onProgress(0.6f)
+
+    if (stickerBitmap != null) {
+        val side = (min(out.width, out.height) * 0.28f * sticker.scale.coerceIn(0.15f, 3f))
+            .roundToInt().coerceAtLeast(1)
+        val cx = sticker.centerX.coerceIn(0f, 1f) * out.width
+        val cy = sticker.centerY.coerceIn(0f, 1f) * out.height
+        val dst = Rect(
+            (cx - side / 2f).roundToInt(),
+            (cy - side / 2f).roundToInt(),
+            (cx + side / 2f).roundToInt(),
+            (cy + side / 2f).roundToInt(),
+        )
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
+            alpha = (sticker.alpha.coerceIn(0.3f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+        }
+        canvas.drawBitmap(stickerBitmap, null, dst, paint)
+    }
+    onProgress(0.8f)
+
+    val dir = AppDirs.photos
+    if (!dir.isDirectory && !dir.mkdirs()) error("cannot create photos dir")
+    val stem = item.name.substringBeforeLast('.', item.name)
+    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+    val target = uniqueTarget(dir, "${stem}_编辑_$stamp.jpg")
+    target.outputStream().use { stream ->
+        if (!out.compress(Bitmap.CompressFormat.JPEG, 92, stream)) error("write failed")
+    }
+    out.recycle()
+    onProgress(1f)
+    return target
+}
+
+/** First free name in [dir], deduping as `stem (1).ext`. Never overwrites. */
+private fun uniqueTarget(dir: File, name: String): File {
+    var candidate = File(dir, name)
+    if (!candidate.exists()) return candidate
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val extension = if (dot > 0) name.substring(dot) else ""
+    var counter = 1
+    while (candidate.exists()) {
+        candidate = File(dir, "$stem ($counter)$extension")
+        counter++
+    }
+    return candidate
+}

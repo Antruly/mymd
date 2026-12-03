@@ -14,6 +14,7 @@ data class VaultEntry(
     val blobName: String, val alias: String, val sizeBytes: Long,
     val durationMs: Long, val isVideo: Boolean, val addedAt: Long,
     val folderId: String? = null,
+    val trashedAt: Long? = null,
 )
 
 data class EditProgress(val fraction: Float, val label: String)

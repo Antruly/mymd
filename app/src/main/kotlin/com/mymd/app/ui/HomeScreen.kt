@@ -170,6 +170,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var vaultAskPasswordFor by remember { mutableStateOf<com.mymd.app.model.VaultKey?>(null) }
     var vaultPassword by remember { mutableStateOf("") }
     var vaultPasswordError by remember { mutableStateOf(false) }
+    var vaultFolderFor by remember { mutableStateOf<MediaItem?>(null) }
+    var vaultFolders by remember { mutableStateOf<List<com.mymd.app.model.VaultFolder>>(emptyList()) }
+    var vaultTargetLabel by remember { mutableStateOf("") }
+    var vaultPendingItem by remember { mutableStateOf<MediaItem?>(null) }
     var tool by remember { mutableStateOf<Tool?>(null) }
 
     suspend fun refresh() {
@@ -512,17 +516,13 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                                     vaultPickItem = null
                                     vaultPickKeys = emptyList()
                                     if (chosen.id == vaultStore.activeKeyId() && vaultStore.session != null) {
-                                        scope.launch {
-                                            if (storeToVault(vaultStore, target, null)) {
-                                                runCatching { repository.delete(target) }
-                                                refresh()
-                                                snackbarHostState.showSnackbar("已加密存入「${chosen.label}」")
-                                            }
-                                        }
+                                        vaultTargetLabel = chosen.label
+                                        vaultFolderFor = target
                                     } else {
                                         vaultAskPasswordFor = chosen
                                         vaultPassword = ""
                                         vaultPasswordError = false
+                                        vaultPendingItem = target
                                     }
                                 }
                                 .padding(vertical = 10.dp),
@@ -542,7 +542,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     }
 
     vaultAskPasswordFor?.let { key ->
-        val target = vaultPickItem
+        val target = vaultPendingItem
         AlertDialog(
             onDismissRequest = { vaultAskPasswordFor = null },
             containerColor = Palette.SurfaceHi,
@@ -573,6 +573,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     val item = target
                     vaultPassword = ""
                     vaultAskPasswordFor = null
+                    vaultPendingItem = null
                     if (item == null) return@TextButton
                     scope.launch {
                         val ok = runCatching {
@@ -584,12 +585,9 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                         if (!ok) {
                             vaultPasswordError = true
                             vaultAskPasswordFor = chosen
-                        } else if (storeToVault(vaultStore, item, null)) {
-                            runCatching { repository.delete(item) }
-                            refresh()
-                            snackbarHostState.showSnackbar("已加密存入「${chosen.label}」")
                         } else {
-                            snackbarHostState.showSnackbar("存入失败")
+                            vaultTargetLabel = chosen.label
+                            vaultFolderFor = item
                         }
                     }
                 }) { Text("解锁并存入", color = Palette.Accent) }
@@ -598,6 +596,84 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 TextButton(onClick = { vaultAskPasswordFor = null }) { Text("取消", color = Palette.Muted) }
             },
         )
+    }
+
+    vaultFolderFor?.let { item ->
+        AlertDialog(
+            onDismissRequest = { vaultFolderFor = null; vaultFolders = emptyList() },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("存到「${vaultTargetLabel}」的哪里") },
+            text = {
+                Column {
+                    Text("选择保险箱里的文件夹。", style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    val label = "保险箱根目录"
+                    Text(
+                        text = label,
+                        color = Palette.Accent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val target = item
+                                vaultFolderFor = null
+                                vaultFolders = emptyList()
+                                scope.launch {
+                                    if (storeToVault(vaultStore, target, null)) {
+                                        runCatching { repository.delete(target) }
+                                        refresh()
+                                        snackbarHostState.showSnackbar("已加密存入「${vaultTargetLabel}」根目录")
+                                    } else {
+                                        snackbarHostState.showSnackbar("存入失败")
+                                    }
+                                }
+                            }
+                            .padding(vertical = 10.dp),
+                    )
+                    vaultFolders.forEach { folder ->
+                        Text(
+                            text = folder.name,
+                            color = Palette.Ink,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val target = item
+                                    val id = folder.id
+                                    val name = folder.name
+                                    vaultFolderFor = null
+                                    vaultFolders = emptyList()
+                                    scope.launch {
+                                        if (storeToVault(vaultStore, target, id)) {
+                                            runCatching { repository.delete(target) }
+                                            refresh()
+                                            snackbarHostState.showSnackbar("已加密存入「$name」")
+                                        } else {
+                                            snackbarHostState.showSnackbar("存入失败")
+                                        }
+                                    }
+                                }
+                                .padding(vertical = 10.dp),
+                        )
+                    }
+                    if (vaultFolders.isEmpty()) {
+                        Text(
+                            "保险箱里还没有文件夹，可以先存到根目录。",
+                            color = Palette.Muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { vaultFolderFor = null; vaultFolders = emptyList() }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+        if (vaultFolders.isEmpty()) {
+            scope.launch { vaultFolders = runCatching { vaultStore.folders() }.getOrDefault(emptyList()) }
+        }
     }
 
     quickItem?.let { item ->
@@ -626,14 +702,20 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     quickItem = null
                     val keys = runCatching { vaultStore.keys() }.getOrDefault(emptyList())
                     if (keys.size <= 1) {
-                        scope.launch {
-                            if (storeToVault(vaultStore, target, null)) {
-                                runCatching { repository.delete(target) }
-                                refresh()
-                                snackbarHostState.showSnackbar("已加密存入保险箱")
+                        if (vaultStore.session == null) {
+                            val only = keys.firstOrNull()
+                            if (only != null) {
+                                vaultAskPasswordFor = only
+                                vaultPassword = ""
+                                vaultPasswordError = false
+                                vaultPendingItem = target
+                                vaultPickItem = null
                             } else {
-                                snackbarHostState.showSnackbar("需要先在保险箱里解锁一次")
+                                scope.launch { snackbarHostState.showSnackbar("请先在保险箱里创建密钥") }
                             }
+                        } else {
+                            vaultTargetLabel = keys.firstOrNull()?.label.orEmpty()
+                            vaultFolderFor = target
                         }
                     } else {
                         vaultPickItem = target
@@ -1498,5 +1580,10 @@ private suspend fun storeToVault(
     item: MediaItem,
     folderId: String?,
 ): Boolean = runCatching {
-    store.add(item.file, item.isVideo, folderId) { }
+    store.add(
+        source = item.file,
+        isVideo = item.isVideo,
+        folderId = folderId,
+        originDir = com.mymd.app.data.AppDirs.originDirOf(item.file),
+    ) { }
 }.isSuccess

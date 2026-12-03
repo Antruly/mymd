@@ -271,7 +271,8 @@ private fun GridCard(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.42f)),
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp)),
                     ) {
                         Icon(
                             Icons.Filled.MoreVert,

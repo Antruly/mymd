@@ -171,4 +171,104 @@ class TimelineTest {
         assertNull(TimelineJson.decode("""{"version":99,"id":"x"}"""))
         assertNull(TimelineJson.decode("""{"version":1}"""))
     }
+
+    @Test
+    fun jsonRoundTripKeepsEditorViewState() {
+        val p = project(Track("v", TrackKind.VIDEO, listOf(videoClip("a", 0)))).copy(
+            playheadMs = 1_234L,
+            zoomPxPerSec = 213.5f,
+            snapEnabled = false,
+            previewRatio = 0.62f,
+            pauseOnScrub = false,
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        assertEquals(1_234L, decoded.playheadMs)
+        assertEquals(213.5f, decoded.zoomPxPerSec, 0.001f)
+        assertEquals(false, decoded.snapEnabled)
+        assertEquals(0.62f, decoded.previewRatio, 0.001f)
+        assertEquals(false, decoded.pauseOnScrub)
+    }
+
+    @Test
+    fun olderJsonGetsViewStateDefaults() {
+        val json = """{"version":1,"id":"p","name":"旧","createdAt":0,"updatedAt":0,"tracks":[]}"""
+        val decoded = TimelineJson.decode(json)!!
+        assertEquals(0L, decoded.playheadMs)
+        assertEquals(80f, decoded.zoomPxPerSec, 0.001f)
+        assertEquals(true, decoded.snapEnabled)
+        assertEquals(0.45f, decoded.previewRatio, 0.001f)
+        assertEquals(true, decoded.pauseOnScrub)
+    }
+
+    @Test
+    fun storedZoomIsClampedOnRead() {
+        val json = """{"version":1,"id":"p","name":"x","createdAt":0,"updatedAt":0,
+            "zoomPxPerSec":9999.0,"tracks":[]}""".trimIndent()
+        assertEquals(640f, TimelineJson.decode(json)!!.zoomPxPerSec, 0.001f)
+    }
+
+    @Test
+    fun trackFlagsRoundTrip() {
+        val p = project(
+            Track("v", TrackKind.VIDEO, emptyList(), muted = true, visible = false, locked = true, name = "主视频"),
+            Track("t", TrackKind.TEXT, emptyList()),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        assertEquals(p, decoded)
+        assertEquals("主视频", decoded.tracks[0].name)
+        assertEquals(true, decoded.tracks[0].locked)
+        assertEquals(false, decoded.tracks[0].visible)
+    }
+
+    @Test
+    fun moveTrackChangesCompositingOrder() {
+        val p = project(
+            Track("v1", TrackKind.VIDEO, emptyList()),
+            Track("v2", TrackKind.VIDEO, emptyList()),
+            Track("t", TrackKind.TEXT, emptyList()),
+        )
+        assertEquals(listOf("t", "v1", "v2"), p.moveTrack("t", 0).tracks.map { it.id })
+        assertEquals(listOf("v2", "v1", "t"), p.moveTrack("v2", 0).tracks.map { it.id })
+        // Out-of-range moves are ignored.
+        assertEquals(p.tracks.map { it.id }, p.moveTrack("v2", 9).tracks.map { it.id })
+    }
+
+    @Test
+    fun splitClipAtKeepsBothHalves() {
+        val p = project(Track("v", TrackKind.VIDEO, listOf(videoClip("a", 2_000, inMs = 1_000, outMs = 5_000))))
+        val (next, rightId) = p.splitClipAt("a", atMs = 4_000, newId = "b")
+        assertEquals("b", rightId)
+        val clips = next.tracks.single().clips
+        assertEquals(listOf("a", "b"), clips.map { it.id })
+        assertEquals(3_000L, clips[0].outMs)
+        assertEquals(2_000L, clips[0].timelineStartMs)
+        assertEquals(3_000L, clips[1].inMs)
+        assertEquals(4_000L, clips[1].timelineStartMs)
+        // Outside the clip nothing happens.
+        assertEquals(p, p.splitClipAt("a", atMs = 2_000, newId = "c").first)
+        assertNull(p.splitClipAt("a", atMs = 1_000, newId = "c").second)
+    }
+
+    @Test
+    fun insertClipAfterPlacesCopyNextToOrigin() {
+        val track = Track("v", TrackKind.VIDEO, listOf(videoClip("a", 0), videoClip("b", 5_000)))
+        val p = project(track)
+        val copy = videoClip("a-copy", 0)
+        val next = p.insertClipAfter("a", copy)
+        assertEquals(listOf("a", "a-copy", "b"), next.tracks.single().clips.map { it.id })
+    }
+
+    @Test
+    fun hiddenTrackClipsAreNotOverlaid() {
+        val p = project(
+            Track("t", TrackKind.TEXT, listOf(
+                Clip(
+                    id = "txt", sourcePath = "", sourceDurationMs = 0L,
+                    inMs = 0L, outMs = 5_000L, timelineStartMs = 0L,
+                    text = TextOverlay("标题"),
+                ),
+            ), visible = false),
+        )
+        assertEquals(emptyList<String>(), p.overlaysAt(1_000).map { it.id })
+    }
 }

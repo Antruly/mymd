@@ -1,19 +1,29 @@
 package com.mymd.app.ui.editor
 
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -46,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,8 +64,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -63,20 +77,32 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
+import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.edit.EditPlan
+import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
+import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
+import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.Transform
 import com.mymd.app.model.addClip
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.endMs
+import com.mymd.app.model.insertClipAfter
+import com.mymd.app.model.moveTrack
 import com.mymd.app.model.removeClip
 import com.mymd.app.model.reflowTracks
+import com.mymd.app.model.splitClipAt
+import com.mymd.app.model.trackOf
 import com.mymd.app.model.updateClip
+import com.mymd.app.model.updateTrack
 import com.mymd.app.model.videoClips
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.LocalMediaImageLoader
@@ -101,6 +127,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToLong
 import java.io.File
 import java.util.UUID
 
@@ -135,15 +162,39 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var longPressClip by remember { mutableStateOf<Clip?>(null) }
     var export by remember { mutableStateOf<ExportState?>(null) }
     var exportResult by remember { mutableStateOf<TimelineExportResult?>(null) }
+    var extracting by remember { mutableStateOf(false) }
+    val trimShake = remember { Animatable(0f) }
 
     suspend fun loadProject() {
         loading = true
         val loaded = withContext(Dispatchers.IO) { store.load(projectId) }
         project = loaded
         loading = false
+        if (loaded != null) {
+            // Restore the zoom first so the strip's own restore is a no-op,
+            // then seek the playhead to where the project was left.
+            playback.seek(loaded, loaded.playheadMs)
+        }
     }
 
     LaunchedEffect(projectId) { loadProject() }
+
+    // Persist the playhead without putting it in the project state: that would
+    // re-identify the project every frame and re-sync playback needlessly.
+    // Structural autosave attaches the live playhead, and a 2 s tick keeps
+    // long playback sessions recoverable (spec §14).
+    val playheadSnapshot = project
+    LaunchedEffect(playheadSnapshot?.id, playback.playing) {
+        if (playheadSnapshot == null) return@LaunchedEffect
+        while (true) {
+            delay(2_000L)
+            val snap = project ?: continue
+            val position = playback.playheadMs
+            withContext(Dispatchers.IO) {
+                runCatching { store.save(snap.copy(playheadMs = position)) }
+            }
+        }
+    }
 
     val pickStickerImage = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -178,11 +229,25 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         project?.let { playback.resync(it) }
     }
 
-    // Debounced autosave: any structural change lands within 400 ms.
+    /** Applies a project edit without losing the persisted UI state fields. */
+    fun applyProject(next: Project) {
+        project = next
+        refreshPlayback()
+    }
+
+    fun showToast(message: String) {
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    // Debounced autosave: any structural change lands within 400 ms, stamping
+    // the live playhead so reopening resumes where the user left off.
     LaunchedEffect(project) {
         val snapshot = project ?: return@LaunchedEffect
         delay(400L)
-        withContext(Dispatchers.IO) { runCatching { store.save(snapshot) } }
+        val position = playback.playheadMs
+        withContext(Dispatchers.IO) {
+            runCatching { store.save(snapshot.copy(playheadMs = position)) }
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -192,7 +257,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     playback.pause()
                     val snapshot = project
                     if (snapshot != null) {
-                        scope.launch(Dispatchers.IO) { runCatching { store.save(snapshot) } }
+                        val position = playback.playheadMs
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { store.save(snapshot.copy(playheadMs = position)) }
+                        }
                     }
                 }
                 else -> Unit
@@ -236,27 +304,141 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     val current = project
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var sheetFraction by remember { mutableFloatStateOf(0.70f) }
+    val density = LocalDensity.current.density
+
+    /** Persists a UI-only change (zoom, ratio, toggles, playhead). */
+    fun updateProject(change: (Project) -> Project) {
+        val base = project ?: return
+        project = change(base)
+    }
+
+    val previewSlot: @Composable (Modifier) -> Unit = { slotModifier ->
+        if (current != null) {
+            TimelinePreview(
+                project = current,
+                playback = playback,
+                onPictureSize = { },
+                modifier = slotModifier,
+            )
+        }
+    }
+    val transportSlot: @Composable () -> Unit = {
+        if (current != null) {
+            Transport(
+                playing = playback.playing,
+                playheadMs = playback.playheadMs,
+                totalMs = current.durationMs(),
+                frameMs = (1000f / current.fps.coerceAtLeast(1)).roundToLong(),
+                onToggle = { playback.toggle(current) },
+                onStep = { delta ->
+                    playback.pause()
+                    playback.seek(current, playback.playheadMs + delta)
+                },
+            )
+        }
+    }
+    val stripSlot: @Composable (Modifier) -> Unit = { slotModifier ->
+        if (current != null) {
+            TimelineStrip(
+                project = current,
+                playheadMs = playback.playheadMs,
+                selectedClipId = selectedClipId,
+                onSelect = { clip ->
+                    selectedClipId = clip?.id
+                    val hit = clip ?: return@TimelineStrip
+                    // Select without yanking the playhead: it stays where the user scrubbed.
+                    if (playback.playheadMs !in hit.timelineStartMs until hit.endMs()) {
+                        playback.seek(current, hit.timelineStartMs)
+                    }
+                },
+                onSeek = { playback.seek(current, it) },
+                onSeekStart = { playback.beginScrub(current, current.pauseOnScrub) },
+                onSeekEnd = { playback.endScrub(current) },
+                onEditClip = { updated ->
+                    val base = project ?: return@TimelineStrip
+                    project = base.updateClip(updated.id) { updated }
+                    refreshPlayback()
+                },
+                onTrimRejected = {
+                    showToast("至少保留 0.1 秒")
+                    scope.launch {
+                        // Quick left-right bounce to signal the rejected trim.
+                        trimShake.snapTo(0f)
+                        trimShake.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 70),
+                        )
+                        trimShake.animateTo(0f, tween(durationMillis = 120))
+                    }
+                },
+                onLongPressClip = { longPressClip = it },
+                onToggleMute = { track ->
+                    updateProject { p -> p.updateTrack(track.id) { it.copy(muted = !it.muted) } }
+                    refreshPlayback()
+                },
+                onToggleVisible = { track ->
+                    updateProject { p -> p.updateTrack(track.id) { it.copy(visible = !it.visible) } }
+                    refreshPlayback()
+                },
+                onToggleLock = { track ->
+                    updateProject { p -> p.updateTrack(track.id) { it.copy(locked = !it.locked) } }
+                },
+                onTrackReorder = { ids ->
+                    updateProject { p ->
+                        ids.fold(p) { acc, id -> acc.moveTrack(id, ids.indexOf(id)) }
+                    }
+                    refreshPlayback()
+                },
+                onToggleSnap = {
+                    updateProject { p -> p.copy(snapEnabled = !p.snapEnabled) }
+                },
+                onZoomChange = { zoom ->
+                    updateProject { p ->
+                        p.copy(
+                            zoomPxPerSec = zoom.coerceIn(MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC),
+                        )
+                    }
+                },
+                thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
+                modifier = slotModifier,
+            )
+        }
+    }
+    val addRowSlot: @Composable () -> Unit = {
+        if (current != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AccentFab(
+                    text = "添加",
+                    icon = Icons.Filled.Add,
+                    onClick = { addSheet = true },
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "${formatDuration(playback.playheadMs)} / " +
+                        formatDuration(current.durationMs()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         AuroraBackground {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                EditorHeader(
-                    title = current?.name ?: "多轨编辑",
-                    onBack = {
-                        playback.pause()
-                        val snapshot = current
-                        if (snapshot != null) {
-                            scope.launch(Dispatchers.IO) { runCatching { store.save(snapshot) } }
-                        }
-                        appState.back()
-                    },
-                    onExport = { startExport() },
-                    exportEnabled = current != null && export?.running != true,
-                )
-                if (loading) {
+            when {
+                loading -> Column(Modifier.fillMaxSize()) {
+                    EditorHeader(
+                        title = "多轨编辑",
+                        onBack = { appState.back() },
+                        onExport = {},
+                        exportEnabled = false,
+                    )
                     Box(
                         Modifier
                             .fillMaxWidth()
@@ -265,108 +447,151 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     ) {
                         Text("正在打开工程…", color = Palette.Muted)
                     }
-                } else if (current == null) {
+                }
+                current == null -> Column(Modifier.fillMaxSize()) {
+                    EditorHeader(
+                        title = "多轨编辑",
+                        onBack = { appState.back() },
+                        onExport = {},
+                        exportEnabled = false,
+                    )
                     MissingProject(onCreate = {
                         scope.launch {
                             val created = withContext(Dispatchers.IO) { store.create("新工程") }
                             appState.go(Screen.ProjectEditor(created.id))
                         }
                     })
-                } else {
-                    TimelinePreview(
-                        project = current,
-                        playback = playback,
-                        onPictureSize = { },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .height(320.dp)
-                            .clip(RoundedCornerShape(18.dp)),
-                    )
-                    Transport(
-                        playing = playback.playing,
-                        playheadMs = playback.playheadMs,
-                        totalMs = current.durationMs(),
-                        onToggle = { playback.toggle(current) },
-                    )
-                    GlassCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        corner = 18.dp,
-                    ) {
-                        Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
-                            if (current.videoClips().isEmpty()) {
-                                Text(
-                                    text = "还没有工程，从一个视频开始",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Palette.Muted,
-                                    modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
-                                )
+                }
+                landscape -> LandscapeEditor(
+                    preview = previewSlot,
+                    transport = transportSlot,
+                    strip = stripSlot,
+                    addRow = addRowSlot,
+                    sheetFraction = sheetFraction,
+                    onSheetFractionChange = { sheetFraction = it },
+                    header = {
+                        EditorHeader(
+                            title = current.name,
+                            onBack = {
+                                playback.pause()
+                                val snapshot = project
+                                if (snapshot != null) {
+                                    val position = playback.playheadMs
+                                    scope.launch(Dispatchers.IO) {
+                                        runCatching { store.save(snapshot.copy(playheadMs = position)) }
+                                    }
+                                }
+                                appState.back()
+                            },
+                            onExport = { startExport() },
+                            exportEnabled = export?.running != true,
+                        )
+                    },
+                )
+                else -> Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding(),
+                ) {
+                    EditorHeader(
+                        title = current.name,
+                        onBack = {
+                            playback.pause()
+                            val snapshot = current
+                            val position = playback.playheadMs
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { store.save(snapshot.copy(playheadMs = position)) }
                             }
-                            TimelineStrip(
-                                project = current,
-                                playheadMs = playback.playheadMs,
-                                selectedClipId = selectedClipId,
-                                onSelect = { clip ->
-                                    selectedClipId = clip?.id
-                                    if (clip != null) {
-                                        playback.seek(current, clip.timelineStartMs)
+                            appState.back()
+                        },
+                        onExport = { startExport() },
+                        exportEnabled = export?.running != true,
+                    )
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val containerHeight = maxHeight
+                        val previewHeight = (containerHeight * current.previewRatio)
+                            .coerceIn(170.dp, 430.dp)
+                        Column {
+                            previewSlot(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                                    .height(previewHeight)
+                                    .clip(RoundedCornerShape(18.dp)),
+                            )
+                            transportSlot()
+                            PreviewRatioDivider(
+                                onDrag = { dy ->
+                                    updateProject { p ->
+                                        p.copy(
+                                            previewRatio = (p.previewRatio + dy / containerHeight.value)
+                                                .coerceIn(0.30f, 0.70f),
+                                        )
                                     }
                                 },
-                                onSeek = { playback.seek(current, it) },
-                                onEditClip = { updated ->
-                                    project = current.updateClip(updated.id) { updated }
-                                    refreshPlayback()
-                                },
-                                onLongPressClip = { longPressClip = it },
                             )
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            GlassCard(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                corner = 18.dp,
                             ) {
-                                AccentFab(
-                                    text = "添加",
-                                    icon = Icons.Filled.Add,
-                                    onClick = { addSheet = true },
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(
-                                    text = "${formatDuration(playback.playheadMs)} / " +
-                                        formatDuration(current.durationMs()),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Palette.Muted,
+                                Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
+                                    if (current.videoClips().isEmpty()) {
+                                        Text(
+                                            text = "还没有工程，从一个视频开始",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Palette.Muted,
+                                            modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
+                                        )
+                                    }
+                                    stripSlot(
+                                        Modifier.offset(
+                                            x = (kotlin.math.sin(trimShake.value * Math.PI * 3) * 5).dp,
+                                        ),
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    addRowSlot()
+                                }
+                            }
+                            val selected = current.tracks.flatMap { it.clips }
+                                .firstOrNull { it.id == selectedClipId }
+                            if (selected != null) {
+                                ClipInspector(
+                                    clip = selected,
+                                    repository = repository,
+                                    onClipChange = { updated ->
+                                        project = current.updateClip(updated.id) { updated }.reflowTracks()
+                                        refreshPlayback()
+                                    },
+                                    onPickSticker = { stickerSheetFor = selected.id },
+                                    onDelete = {
+                                        project = current.removeClip(selected.id)
+                                        selectedClipId = null
+                                        refreshPlayback()
+                                    },
+                                    onDuplicate = {
+                                        val id = UUID.randomUUID().toString()
+                                        val kind = current.trackOf(selected.id)?.kind
+                                            ?: trackKindOf(selected)
+                                        val base = current.insertClipAfter(
+                                            selected.id,
+                                            selected.copy(id = id),
+                                        ).reflowTracks()
+                                        project = if (base.trackOf(id) == null) {
+                                            current.addClip(kind, selected.copy(id = id)).reflowTracks()
+                                        } else {
+                                            base
+                                        }
+                                        selectedClipId = id
+                                        refreshPlayback()
+                                    },
                                 )
                             }
+                            Spacer(Modifier.height(96.dp))
                         }
                     }
-                    val selected = current.tracks.flatMap { it.clips }
-                        .firstOrNull { it.id == selectedClipId }
-                    if (selected != null) {
-                        ClipInspector(
-                            clip = selected,
-                            repository = repository,
-                            onClipChange = { updated ->
-                                project = current.updateClip(updated.id) { updated }.reflowTracks()
-                                refreshPlayback()
-                            },
-                            onPickSticker = { stickerSheetFor = selected.id },
-                            onDelete = {
-                                project = current.removeClip(selected.id)
-                                selectedClipId = null
-                                refreshPlayback()
-                            },
-                            onDuplicate = {
-                                val id = UUID.randomUUID().toString()
-                                project = current.addClip(trackKindOf(selected), selected.copy(id = id)).reflowTracks()
-                                selectedClipId = id
-                                refreshPlayback()
-                            },
-                        )
-                    }
-                    Spacer(Modifier.height(96.dp))
                 }
             }
         }
@@ -477,6 +702,19 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     longPressClip?.let { clip ->
+        val base = project
+        val kind = base?.trackOf(clip.id)?.kind ?: trackKindOf(clip)
+        val canCopySplitDelete = true
+        val canMute = kind == TrackKind.VIDEO || kind == TrackKind.AUDIO
+        val canExtractAudio = kind == TrackKind.VIDEO && clip.sourcePath.isNotBlank()
+        val canSplit = base != null && playback.playheadMs > clip.timelineStartMs &&
+            playback.playheadMs < clip.endMs()
+        fun withEdit(change: (Project) -> Project) {
+            val p = project ?: return
+            project = change(p)
+            longPressClip = null
+            refreshPlayback()
+        }
         AlertDialog(
             onDismissRequest = { longPressClip = null },
             containerColor = Palette.SurfaceHi,
@@ -494,25 +732,86 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val base = project ?: return@TextButton
-                    project = base.removeClip(clip.id)
+                    withEdit { p -> p.removeClip(clip.id) }
                     if (selectedClipId == clip.id) selectedClipId = null
-                    longPressClip = null
-                    refreshPlayback()
                 }) {
                     Text("删除", color = Palette.Danger)
                 }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    val base = project ?: return@TextButton
-                    val copy = clip.copy(id = UUID.randomUUID().toString())
-                    project = base.addClip(trackKindOf(clip), copy).reflowTracks()
-                    selectedClipId = copy.id
-                    longPressClip = null
-                    refreshPlayback()
-                }) {
-                    Text("复制", color = Palette.Accent)
+                Row {
+                    if (canCopySplitDelete) {
+                        TextButton(onClick = {
+                            val p = project ?: return@TextButton
+                            val copy = clip.copy(id = UUID.randomUUID().toString())
+                            val sameTrack = p.insertClipAfter(clip.id, copy).reflowTracks()
+                            project = if (sameTrack.trackOf(copy.id) == null) {
+                                p.addClip(kind, copy).reflowTracks()
+                            } else {
+                                sameTrack
+                            }
+                            selectedClipId = copy.id
+                            longPressClip = null
+                            refreshPlayback()
+                        }) {
+                            Text("复制", color = Palette.Accent)
+                        }
+                        TextButton(
+                            enabled = canSplit,
+                            onClick = {
+                                val p = project ?: return@TextButton
+                                val rightId = UUID.randomUUID().toString()
+                                val (next, splitId) = p.splitClipAt(clip.id, playback.playheadMs, rightId)
+                                if (splitId != null) {
+                                    project = next
+                                    selectedClipId = splitId
+                                }
+                                longPressClip = null
+                                refreshPlayback()
+                            },
+                        ) {
+                            Text(
+                                "分割",
+                                color = if (canSplit) Palette.Accent else Palette.Muted,
+                            )
+                        }
+                        if (canMute) {
+                            val muted = base?.trackOf(clip.id)?.muted == true
+                            TextButton(onClick = {
+                                withEdit { p ->
+                                    p.trackOf(clip.id)?.let { t ->
+                                        p.updateTrack(t.id) { it.copy(muted = !it.muted) }
+                                    } ?: p
+                                }
+                            }) {
+                                Text(if (muted) "取消静音" else "静音", color = Palette.Accent)
+                            }
+                        }
+                        if (canExtractAudio) {
+                            TextButton(
+                                enabled = !extracting,
+                                onClick = {
+                                    longPressClip = null
+                                    extracting = true
+                                    val source = clip.sourcePath
+                                    val startMs = clip.inMs
+                                    val endMs = clip.outMs
+                                    scope.launch {
+                                        val saved = withContext(Dispatchers.IO) {
+                                            extractAudio(source, startMs, endMs)
+                                        }
+                                        extracting = false
+                                        showToast(
+                                            if (saved != null) "已提取音频：${File(saved).name}"
+                                            else "提取音频失败",
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("提取音频", color = Palette.Accent)
+                            }
+                        }
+                    }
                 }
             },
         )
@@ -619,14 +918,16 @@ private fun Transport(
     playing: Boolean,
     playheadMs: Long,
     totalMs: Long,
+    frameMs: Long,
     onToggle: () -> Unit,
+    onStep: (Long) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(
             modifier = Modifier
@@ -643,6 +944,7 @@ private fun Transport(
                 modifier = Modifier.size(20.dp),
             )
         }
+        StepButton(label = "−1 帧", description = "后退一帧") { onStep(-frameMs) }
         Text(
             text = "${formatTimelineTime(playheadMs)} / ${formatTimelineTime(totalMs)}",
             style = MaterialTheme.typography.bodySmall.copy(
@@ -650,6 +952,7 @@ private fun Transport(
             ),
             color = Palette.Ink,
         )
+        StepButton(label = "+1 帧", description = "前进一帧") { onStep(frameMs) }
         Spacer(Modifier.weight(1f))
         Text(
             text = if (playing) "预览播放中" else "已暂停",
@@ -658,6 +961,162 @@ private fun Transport(
         )
     }
 }
+
+@Composable
+private fun StepButton(label: String, description: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(Palette.SurfaceHi)
+            .clickable(onClickLabel = description, onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+    }
+}
+
+/** Thin grabber between preview and strip; drag to change the 30:70..70:30 split. */
+@Composable
+private fun PreviewRatioDivider(onDrag: (fractionDelta: Float) -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(14.dp)
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    onDrag(dragAmount.y)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .width(44.dp)
+                .height(3.dp)
+                .clip(RoundedCornerShape(percent = 50))
+                .background(Palette.Muted.copy(alpha = 0.45f)),
+        )
+    }
+}
+
+/** Landscape: preview fills the screen, the editor is a 70%-height bottom sheet. */
+@Composable
+private fun LandscapeEditor(
+    preview: @Composable (Modifier) -> Unit,
+    transport: @Composable () -> Unit,
+    strip: @Composable (Modifier) -> Unit,
+    addRow: @Composable () -> Unit,
+    sheetFraction: Float,
+    onSheetFractionChange: (Float) -> Unit,
+    header: @Composable () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val fullHeight = maxHeight
+        val sheetHeight = fullHeight * sheetFraction
+        header()
+        Box(Modifier.fillMaxSize()) {
+            preview(
+                Modifier
+                    .fillMaxSize()
+                    .padding(top = 52.dp, bottom = sheetHeight - 8.dp),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(sheetHeight)
+                .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                .background(Palette.CanvasDeep.copy(alpha = 0.97f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp)
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            onSheetFractionChange(
+                                (sheetFraction - dragAmount.y / fullHeight.value)
+                                    .coerceIn(0.35f, 0.85f),
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .width(44.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(Palette.Muted.copy(alpha = 0.5f)),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                transport()
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+            ) {
+                GlassCard(modifier = Modifier.fillMaxWidth(), corner = 18.dp) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
+                        strip(Modifier)
+                        Spacer(Modifier.height(8.dp))
+                        addRow()
+                    }
+                }
+                Spacer(Modifier.height(20.dp))
+            }
+        }
+    }
+}
+
+/** Grabs one frame from [path] at [atMs] for the trim preview; null on failure. */
+private suspend fun extractFrame(path: String, atMs: Long): Bitmap? = withContext(Dispatchers.IO) {
+    if (path.isBlank() || !File(path).isFile) return@withContext null
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(path)
+        retriever.getFrameAtTime(atMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    } catch (e: Exception) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+/** Extracts the clip's audio range to a new file; returns its path or null. */
+private suspend fun extractAudio(sourcePath: String, inMs: Long, outMs: Long): String? =
+    withContext(Dispatchers.IO) {
+        val input = File(sourcePath)
+        if (!input.isFile) return@withContext null
+        val stamp = System.currentTimeMillis()
+        val output = File(
+            AppDirs.audio,
+            "${input.nameWithoutExtension}-${stamp}.m4a",
+        )
+        if (!AppDirs.audio.isDirectory && !AppDirs.audio.mkdirs()) return@withContext null
+        val args = mutableListOf("-y", "-ss", EditPlan.seconds(inMs), "-to", EditPlan.seconds(outMs))
+        args += listOf("-i", input.absolutePath)
+        args += listOf("-map", "0:a:0?", "-vn", "-c:a", "aac", "-b:a", "192k")
+        args += output.absolutePath
+        val result = FfmpegEditor().run(args, expectedDurationMs = (outMs - inMs).coerceAtLeast(1L)) { }
+        if (result.ok && output.isFile) output.absolutePath
+        else {
+            output.delete()
+            null
+        }
+    }
 
 @Composable
 private fun ClipInspector(

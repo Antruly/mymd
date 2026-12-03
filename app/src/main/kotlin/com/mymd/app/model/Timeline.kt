@@ -2,6 +2,12 @@ package com.mymd.app.model
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToLong
+
+/** Default timeline zoom, in pixels per second of timeline time. */
+const val DEFAULT_ZOOM_PX_PER_SEC = 80f
+const val MIN_ZOOM_PX_PER_SEC = 20f
+const val MAX_ZOOM_PX_PER_SEC = 640f
 
 /** One multitrack editing project. Times are milliseconds on the timeline. */
 data class Project(
@@ -13,15 +19,33 @@ data class Project(
     val height: Int = 1920,
     val fps: Int = 30,
     val tracks: List<Track> = emptyList(),
+    /** Last playhead position; restored when the project is reopened. */
+    val playheadMs: Long = 0L,
+    /** Persisted horizontal zoom of the timeline strip. */
+    val zoomPxPerSec: Float = DEFAULT_ZOOM_PX_PER_SEC,
+    /** `磁吸` toggle: whether clip drags snap to targets. */
+    val snapEnabled: Boolean = true,
+    /** Preview share of the editor height, 0.30..0.70 (SPEC §2.2). */
+    val previewRatio: Float = 0.45f,
+    /** Pause playback while the ruler is being scrubbed (SPEC §4.3). */
+    val pauseOnScrub: Boolean = true,
 )
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
 
+/**
+ * One track. [visible] hides its pixels in the preview; [locked] blocks drag
+ * and trim but still allows selection. List order is compositing order: the
+ * first track is drawn on top.
+ */
 data class Track(
     val id: String,
     val kind: TrackKind,
     val clips: List<Clip>,
     val muted: Boolean = false,
+    val visible: Boolean = true,
+    val locked: Boolean = false,
+    val name: String? = null,
 )
 
 /**
@@ -75,6 +99,14 @@ fun Project.durationMs(): Long =
 /** The video track, which the preview plays sequentially. */
 fun Project.videoTrack(): Track? = tracks.firstOrNull { it.kind == TrackKind.VIDEO }
 
+/** The video track whose pixels the preview shows (topmost visible one). */
+fun Project.visibleVideoTrack(): Track? =
+    tracks.firstOrNull { it.kind == TrackKind.VIDEO && it.visible }
+
+/** The track holding [clipId], if any. */
+fun Project.trackOf(clipId: String): Track? =
+    tracks.firstOrNull { track -> track.clips.any { it.id == clipId } }
+
 /** VIDEO clips sorted by timeline position, ready for playback and export. */
 fun Project.videoClips(): List<Clip> =
     videoTrack()?.clips.orEmpty().sortedBy { it.timelineStartMs }
@@ -87,10 +119,58 @@ fun Project.clipsOf(kind: TrackKind): List<Clip> =
 fun Project.videoClipAt(positionMs: Long): Clip? =
     videoClips().firstOrNull { positionMs >= it.timelineStartMs && positionMs < it.endMs() }
 
-/** TEXT/STICKER clips visible at [positionMs]. */
+/** TEXT/STICKER clips visible at [positionMs], topmost track first. */
 fun Project.overlaysAt(positionMs: Long): List<Clip> =
-    (clipsOf(TrackKind.TEXT) + clipsOf(TrackKind.STICKER))
+    tracks.filter { it.kind == TrackKind.TEXT || it.kind == TrackKind.STICKER }
+        .flatMap { track -> if (track.visible) track.clips else emptyList() }
         .filter { positionMs >= it.timelineStartMs && positionMs < it.endMs() }
+
+/** Moves the track with [trackId] to [toIndex], changing compositing order. */
+fun Project.moveTrack(trackId: String, toIndex: Int): Project {
+    val from = tracks.indexOfFirst { it.id == trackId }
+    if (from < 0 || toIndex !in tracks.indices || from == toIndex) return this
+    val reordered = tracks.toMutableList()
+    val track = reordered.removeAt(from)
+    reordered.add(toIndex, track)
+    return copy(tracks = reordered)
+}
+
+/** Inserts [newClip] right after [clipId] on the same track (spec §5.4 copy). */
+fun Project.insertClipAfter(clipId: String, newClip: Clip): Project = copy(
+    tracks = tracks.map { track ->
+        val index = track.clips.indexOfFirst { it.id == clipId }
+        if (index < 0) track else track.copy(
+            clips = track.clips.toMutableList().apply { add(index + 1, newClip) },
+        )
+    },
+)
+
+/**
+ * Splits the clip at [atMs] (a timeline position) into two clips and returns
+ * the project plus the id of the right-hand clip, or null when [atMs] is not
+ * strictly inside the clip. Both halves keep every other property.
+ */
+fun Project.splitClipAt(clipId: String, atMs: Long, newId: String): Pair<Project, String?> {
+    val track = trackOf(clipId) ?: return this to null
+    val clip = track.clips.firstOrNull { it.id == clipId } ?: return this to null
+    if (atMs <= clip.timelineStartMs || atMs >= clip.endMs()) return this to null
+    val speed = clip.speed.coerceAtLeast(0.25f)
+    val offsetMs = if (clip.sourcePath.isBlank()) {
+        atMs - clip.timelineStartMs
+    } else {
+        ((atMs - clip.timelineStartMs) * speed).roundToLong()
+    }
+    val splitOut = clip.inMs + offsetMs
+    if (splitOut <= clip.inMs || splitOut >= clip.outMs) return this to null
+    val left = clip.copy(outMs = splitOut)
+    val right = clip.copy(id = newId, inMs = splitOut, timelineStartMs = atMs)
+    val index = track.clips.indexOfFirst { it.id == clipId }
+    val clips = track.clips.toMutableList().apply {
+        this[index] = left
+        add(index + 1, right)
+    }
+    return copy(tracks = tracks.map { if (it.id == track.id) it.copy(clips = clips) else it }) to newId
+}
 
 /** Replaces one clip in place, keeping track order. */
 fun Project.updateClip(clipId: String, change: (Clip) -> Clip): Project = copy(
@@ -99,6 +179,11 @@ fun Project.updateClip(clipId: String, change: (Clip) -> Clip): Project = copy(
             clips = track.clips.map { clip -> if (clip.id == clipId) change(clip) else clip },
         )
     },
+)
+
+/** Replaces one track in place, keeping track order. */
+fun Project.updateTrack(trackId: String, change: (Track) -> Track): Project = copy(
+    tracks = tracks.map { track -> if (track.id == trackId) change(track) else track },
 )
 
 /** Removes [clipId] from whichever track holds it. */
@@ -152,12 +237,20 @@ object TimelineJson {
         root.put("width", project.width)
         root.put("height", project.height)
         root.put("fps", project.fps)
+        root.put("playheadMs", project.playheadMs)
+        root.put("zoomPxPerSec", project.zoomPxPerSec.toDouble())
+        root.put("snapEnabled", project.snapEnabled)
+        root.put("previewRatio", project.previewRatio.toDouble())
+        root.put("pauseOnScrub", project.pauseOnScrub)
         root.put("tracks", JSONArray().apply {
             project.tracks.forEach { track ->
                 put(JSONObject().apply {
                     put("id", track.id)
                     put("kind", track.kind.name)
                     put("muted", track.muted)
+                    put("visible", track.visible)
+                    put("locked", track.locked)
+                    track.name?.let { put("name", it) }
                     put("clips", JSONArray().apply {
                         track.clips.forEach { clip -> put(encodeClip(clip)) }
                     })
@@ -179,6 +272,9 @@ object TimelineJson {
                 id = trackJson.getString("id"),
                 kind = TrackKind.valueOf(trackJson.getString("kind")),
                 muted = trackJson.optBoolean("muted", false),
+                visible = trackJson.optBoolean("visible", true),
+                locked = trackJson.optBoolean("locked", false),
+                name = trackJson.optString("name").takeIf { it.isNotBlank() },
                 clips = (0 until clipsJson.length()).map { c -> decodeClip(clipsJson.getJSONObject(c)) },
             )
         }
@@ -191,6 +287,14 @@ object TimelineJson {
             height = root.optInt("height", 1920),
             fps = root.optInt("fps", 30),
             tracks = tracks,
+            playheadMs = root.optLong("playheadMs", 0L).coerceAtLeast(0L),
+            zoomPxPerSec = root.optDouble("zoomPxPerSec", DEFAULT_ZOOM_PX_PER_SEC.toDouble())
+                .toFloat()
+                .let { if (it.isFinite()) it.coerceIn(MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC) else DEFAULT_ZOOM_PX_PER_SEC },
+            snapEnabled = root.optBoolean("snapEnabled", true),
+            previewRatio = root.optDouble("previewRatio", 0.45).toFloat()
+                .let { if (it.isFinite()) it.coerceIn(0.30f, 0.70f) else 0.45f },
+            pauseOnScrub = root.optBoolean("pauseOnScrub", true),
         )
     }.getOrNull()
 

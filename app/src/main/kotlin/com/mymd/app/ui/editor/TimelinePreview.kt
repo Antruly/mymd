@@ -35,7 +35,9 @@ import androidx.compose.foundation.Canvas as ComposeCanvas
 import com.mymd.app.model.Project
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.overlaysAt
+import com.mymd.app.model.trackOf
 import com.mymd.app.model.videoClipAt
+import com.mymd.app.model.visibleVideoTrack
 import com.mymd.app.model.videoClips
 import com.mymd.app.ui.components.drawStickerOverlay
 import com.mymd.app.ui.components.drawTextOverlay
@@ -69,6 +71,13 @@ class TimelinePlayback(val player: ExoPlayer) {
     var activeImagePath by mutableStateOf<String?>(null)
         private set
 
+    /** Muted track ids, for overlays that carry audio (currently only the video track). */
+    var mutedTrackIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** True while the user is scrubbing the ruler with [pauseOnScrub] on. */
+    private var scrubPaused = false
+
     private var appliedSpeed = 1f
     private var appliedVolume = 1f
     private var lastTickNanos = 0L
@@ -98,6 +107,7 @@ class TimelinePlayback(val player: ExoPlayer) {
     }
 
     fun pause() {
+        scrubPaused = false
         playing = false
         player.pause()
         player.playWhenReady = false
@@ -105,6 +115,26 @@ class TimelinePlayback(val player: ExoPlayer) {
 
     fun toggle(project: Project) {
         if (playing) pause() else play(project)
+    }
+
+    /**
+     * Called when a ruler scrub starts. Pauses playback when [pauseOnScrub]
+     * is on and remembers whether it was playing so [endScrub] can resume.
+     */
+    fun beginScrub(project: Project, pauseOnScrub: Boolean) {
+        scrubPaused = false
+        if (pauseOnScrub && playing) {
+            pause()
+            scrubPaused = true
+        }
+    }
+
+    /** Resumes playback that [beginScrub] interrupted. */
+    fun endScrub(project: Project) {
+        if (scrubPaused) {
+            scrubPaused = false
+            play(project)
+        }
     }
 
     /** Jump to [positionMs] and keep the current play/pause state. */
@@ -126,7 +156,9 @@ class TimelinePlayback(val player: ExoPlayer) {
 
     /** Makes the player show the clip under the playhead at the right offset. */
     fun sync(project: Project, forceSeek: Boolean = false) {
-        val clip = project.videoClipAt(playheadMs)
+        // A hidden video track must not show pixels in the preview.
+        val clip = if (project.visibleVideoTrack() == null) null else project.videoClipAt(playheadMs)
+        mutedTrackIds = project.tracks.filter { it.muted }.map { it.id }.toSet()
         if (clip == null) {
             if (activeClipId != null) {
                 player.pause()
@@ -162,7 +194,8 @@ class TimelinePlayback(val player: ExoPlayer) {
             player.seekTo(offset)
         }
         appliedSpeed = clip.speed.coerceIn(0.25f, 4f)
-        appliedVolume = clip.volume.coerceIn(0f, 1f)
+        val clipTrack = project.trackOf(clip.id)
+        appliedVolume = if (clipTrack?.muted == true) 0f else clip.volume.coerceIn(0f, 1f)
         player.playbackParameters = PlaybackParameters(appliedSpeed)
         player.volume = appliedVolume
         player.playWhenReady = playing
@@ -318,7 +351,7 @@ fun TimelinePreview(
     }
 }
 
-/** Format `m:ss.SSS` for the transport display. */
+/** Format `m:ss.SS` for the transport display. */
 fun formatTimelineTime(ms: Long): String {
     val clamped = ms.coerceAtLeast(0L)
     val minutes = clamped / 60_000L

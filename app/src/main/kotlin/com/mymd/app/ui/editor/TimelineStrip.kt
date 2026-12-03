@@ -1,32 +1,40 @@
 package com.mymd.app.ui.editor
 
+import android.graphics.Bitmap
 import android.graphics.Paint
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,36 +43,58 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.model.Clip
 import com.mymd.app.model.Project
+import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
-import com.mymd.app.model.clipsOf
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.endMs
+import com.mymd.app.model.trackOf
 import com.mymd.app.ui.theme.Palette
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
-private val LANE_KINDS = listOf(TrackKind.VIDEO, TrackKind.TEXT, TrackKind.STICKER)
 private const val RULER_HEIGHT_DP = 22f
-private const val LANE_HEIGHT_DP = 46f
-private const val LANE_GAP_DP = 2f
-private const val MIN_PPS = 40f
-private const val MAX_PPS = 400f
+private const val TRACK_HEIGHT_DP = 46f
+private const val TRACK_GAP_DP = 4f
+private const val HEADER_WIDTH_DP = 132f
+private const val MIN_CLIP_WIDTH_DP = 24f
+private const val SNAP_THRESHOLD_DP = 8f
+private const val TRIM_THUMB_WIDTH_DP = 78f
+private const val TRIM_THUMB_HEIGHT_DP = 44f
+private const val LONG_PRESS_MS = 480L
+private const val THUMB_DEBOUNCE_MS = 80L
+internal const val MIN_CLIP_DURATION_MS = 100L
 
 internal enum class DragMode { PAN, SEEK, MOVE, TRIM_LEFT, TRIM_RIGHT }
 
+/** The frame to preview while trimming; [atMs] is a source position. */
+internal data class TrimPreview(val clipId: String, val atMs: Long, val sourceMs: Long)
+
+/** Decodes one frame of [path] at [atMs]; `null` when the frame is unavailable. */
+internal typealias ThumbnailLoader = suspend (path: String, atMs: Long) -> Bitmap?
+
 /**
- * Canvas timeline: ruler plus one row per track, pinch to zoom (40–400 px/s),
- * tap the ruler to seek, drag empty space to scroll, drag clips to move and
- * their edges to trim, long-press for the delete/duplicate menu.
+ * Canvas timeline: ruler, one header row per track (icon, name, `M`, `👁`,
+ * `🔒`), pinch zoom anchored on the centroid, flick pan, clip move/trim with
+ * snapping, ruler scrub and long-press menus.
  */
 @Composable
 fun TimelineStrip(
@@ -73,302 +103,606 @@ fun TimelineStrip(
     selectedClipId: String?,
     onSelect: (Clip?) -> Unit,
     onSeek: (Long) -> Unit,
+    onSeekStart: () -> Unit = {},
+    onSeekEnd: () -> Unit = {},
     onEditClip: (Clip) -> Unit,
+    onTrimRejected: () -> Unit = {},
     onLongPressClip: (Clip) -> Unit,
+    onToggleMute: (Track) -> Unit = {},
+    onToggleVisible: (Track) -> Unit = {},
+    onToggleLock: (Track) -> Unit = {},
+    onTrackReorder: (List<String>) -> Unit = {},
+    onToggleSnap: () -> Unit = {},
+    onZoomChange: (Float) -> Unit = {},
+    thumbnailLoader: ThumbnailLoader? = null,
     modifier: Modifier = Modifier,
 ) {
-    var pps by remember { mutableFloatStateOf(80f) }
+    var pps by remember { mutableFloatStateOf(project.zoomPxPerSec) }
     var offsetSec by remember { mutableFloatStateOf(0f) }
+    var snapGuide by remember { mutableStateOf<SnapResult?>(null) }
     var zoomLabel by remember { mutableStateOf("") }
+    var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
+    val haptics = LocalHapticFeedback.current
+    val densityPx = LocalDensity.current.density
+    val thresholdPx = SNAP_THRESHOLD_DP * densityPx
+    val scope = rememberCoroutineScope()
+    var flingJob by remember { mutableStateOf<Job?>(null) }
+    val projectState by rememberUpdatedState(project)
+    // Fling host: animates scroll pixels, translated into timeline seconds.
+    val flingState = androidx.compose.foundation.gestures.rememberScrollableState { delta ->
+        val ppsLocal = pps
+        val maxOffset = TimelineZoom.maxOffsetSec(projectState.durationMs())
+        val before = offsetSec
+        val after = (before - delta / ppsLocal).coerceIn(0f, maxOffset)
+        offsetSec = after
+        (before - after) * ppsLocal
+    }
 
-    val currentProject by rememberUpdatedState(project)
-    val currentSelected by rememberUpdatedState(selectedClipId)
+    val selectedState by rememberUpdatedState(selectedClipId)
+    val playheadState by rememberUpdatedState(playheadMs)
+    val onEditClipState by rememberUpdatedState(onEditClip)
+    val onZoomChangeState by rememberUpdatedState(onZoomChange)
     val onSelectState by rememberUpdatedState(onSelect)
     val onSeekState by rememberUpdatedState(onSeek)
-    val onEditState by rememberUpdatedState(onEditClip)
+    val onSeekStartState by rememberUpdatedState(onSeekStart)
+    val onSeekEndState by rememberUpdatedState(onSeekEnd)
+    val onTrimRejectedState by rememberUpdatedState(onTrimRejected)
     val onLongPressState by rememberUpdatedState(onLongPressClip)
 
-    val rulerHeight = RULER_HEIGHT_DP.dp
-    val laneHeight = LANE_HEIGHT_DP.dp
-    val laneGap = LANE_GAP_DP.dp
-    val totalHeight = rulerHeight + (laneHeight + laneGap) * LANE_KINDS.size + 6.dp
+    // Restore the persisted zoom when the project is (re)opened.
+    LaunchedEffect(project.id, project.zoomPxPerSec) {
+        pps = project.zoomPxPerSec
+        onZoomChangeState(project.zoomPxPerSec)
+    }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(totalHeight),
-    ) {
-        Column(
+    // Snap guide lives briefly after the feedback fires.
+    LaunchedEffect(snapGuide) {
+        if (snapGuide != null) {
+            delay(650L)
+            snapGuide = null
+        }
+    }
+
+    val rulerHeight = RULER_HEIGHT_DP.dp
+    val trackHeight = TRACK_HEIGHT_DP.dp
+    val trackGap = TRACK_GAP_DP.dp
+    val viewportHeight = rulerHeight + (trackHeight + trackGap) * project.tracks.size + 4.dp
+
+    Column(modifier.fillMaxWidth()) {
+        Row(
             modifier = Modifier
-                .width(30.dp)
-                .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(laneGap),
+                .fillMaxWidth()
+                .height(viewportHeight),
         ) {
-            Box(Modifier.height(rulerHeight))
-            LANE_KINDS.forEach { kind ->
-                Box(
-                    modifier = Modifier.height(laneHeight),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Text(
-                        text = laneLabel(kind),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = when (kind) {
-                            TrackKind.VIDEO -> Palette.Accent2
-                            TrackKind.TEXT -> Palette.Accent
-                            else -> Palette.Audio
-                        },
-                    )
-                }
+            TrackHeaders(
+                tracks = project.tracks,
+                headerWidth = HEADER_WIDTH_DP.dp,
+                trackHeight = trackHeight,
+                trackGap = trackGap,
+                rulerHeight = rulerHeight,
+                densityPx = densityPx,
+                haptics = haptics,
+                onToggleMute = onToggleMute,
+                onToggleVisible = onToggleVisible,
+                onToggleLock = onToggleLock,
+                onReorder = onTrackReorder,
+            )
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Palette.SurfaceHi.copy(alpha = 0.45f))
+                    .pointerInput(Unit) {
+                        timelineGestures(
+                            ppsProvider = { pps },
+                            setPps = {
+                                pps = it
+                                onZoomChangeState(it)
+                            },
+                            offsetProvider = { offsetSec },
+                            setOffset = { offsetSec = it },
+                            projectProvider = { projectState },
+                            selectedClipId = { selectedState },
+                            playheadProvider = { playheadState },
+                            snapEnabled = { projectState.snapEnabled },
+                            thresholdPx = thresholdPx,
+                            onSelect = { onSelectState(it) },
+                            onSeek = { onSeekState(it) },
+                            onSeekStart = { onSeekStartState() },
+                            onSeekEnd = { onSeekEndState() },
+                            onEditClip = { onEditClipState(it) },
+                            onTrimPreview = { trimPreview = it },
+                            onTrimRejected = { onTrimRejectedState() },
+                            onLongPressClip = { onLongPressState(it) },
+                            onPanEnd = { velocityPx ->
+                                // Fling settles with animateScrollBy, bounded to 0..duration+2s.
+                                val pps = pps
+                                val maxOffset = TimelineZoom.maxOffsetSec(projectState.durationMs())
+                                val target = (offsetSec - velocityPx / pps).coerceIn(0f, maxOffset)
+                                flingJob?.cancel()
+                                flingJob = scope.launch {
+                                    // The host clamps every step to 0..duration+2s.
+                                    flingState.animateScrollBy((offsetSec - target) * pps)
+                                }
+                            },
+                            onSnap = { result ->
+                                snapGuide = result
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                            onClearSnap = { snapGuide = null },
+                            onZoomLabel = { zoomLabel = it },
+                        )
+                    },
+            ) {
+                drawStrip(
+                    project = project,
+                    playheadMs = playheadMs,
+                    selectedClipId = selectedClipId,
+                    pps = pps,
+                    offsetSec = offsetSec,
+                    snapGuide = snapGuide,
+                    densityPx = densityPx,
+                )
             }
         }
-        Canvas(
+        Row(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(8.dp))
-                .background(Palette.SurfaceHi.copy(alpha = 0.45f))
-                .pointerInput(Unit) {
-                    timelineGestures(
-                        ppsProvider = { pps },
-                        setPps = { pps = it },
-                        offsetProvider = { offsetSec },
-                        setOffset = { offsetSec = it },
-                        currentProject = { currentProject },
-                        selectedClipId = { currentSelected },
-                        onSelect = { onSelectState(it) },
-                        onSeek = { onSeekState(it) },
-                        onEditClip = { onEditState(it) },
-                        onLongPressClip = { onLongPressState(it) },
-                        onZoomLabel = { zoomLabel = it },
-                    )
-                },
+                .fillMaxWidth()
+                .padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val density = this.density
-            val rulerPx = RULER_HEIGHT_DP * density
-            val lanePx = LANE_HEIGHT_DP * density
-            val gapPx = LANE_GAP_DP * density
-            val width = size.width
-            val height = size.height
-            if (width <= 0f || height <= 0f) return@Canvas
-
-            val second = pps * 1f
-            val projectDuration = project.durationMs().coerceAtLeast(1L)
-            val endSec = (offsetSec + width / pps).coerceAtMost(projectDuration / 1000f + 1f)
-
-            // Ruler ticks and labels.
-            val step = when {
-                pps >= 240f -> 0.5f
-                pps >= 90f -> 1f
-                pps >= 45f -> 2f
-                else -> 5f
-            }
-            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFF93A4BE.toInt()
-                textSize = 10.sp.toPx()
-            }
-            drawRect(
-                color = Palette.SurfaceHi.copy(alpha = 0.35f),
-                topLeft = Offset.Zero,
-                size = Size(width, rulerPx),
+            SnapChip(active = project.snapEnabled, onClick = onToggleSnap)
+            Text(
+                text = if (zoomLabel.isEmpty()) "双指缩放时间轴" else zoomLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted.copy(alpha = if (zoomLabel.isEmpty()) 0.7f else 1f),
             )
-            var tick = (offsetSec / step).toInt() * step
-            while (tick <= endSec) {
-                val x = (tick - offsetSec) * pps
-                if (x >= 0f && x <= width) {
-                    val major = abs(tick % 5f) < 0.001f
-                    drawLine(
-                        color = Palette.Muted.copy(alpha = if (major) 0.6f else 0.3f),
-                        start = Offset(x, if (major) 2f else rulerPx * 0.5f),
-                        end = Offset(x, rulerPx),
-                        strokeWidth = 1f,
-                    )
-                    if (major && second > 0f) {
-                        val text = formatTimelineTime((tick * 1000).toLong())
-                        drawContext.canvas.nativeCanvas.drawText(text, x + 3f, rulerPx - 5f, labelPaint)
-                    }
+        }
+        trimPreview?.let { preview ->
+            val clip = project.tracks.flatMap { it.clips }.firstOrNull { it.id == preview.clipId }
+            TrimThumbnail(
+                clip = clip,
+                atMs = preview.sourceMs,
+                loader = thumbnailLoader,
+                modifier = Modifier.padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp),
+            )
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStrip(
+    project: Project,
+    playheadMs: Long,
+    selectedClipId: String?,
+    pps: Float,
+    offsetSec: Float,
+    snapGuide: SnapResult?,
+    densityPx: Float,
+) {
+    val rulerPx = RULER_HEIGHT_DP * densityPx
+    val lanePx = TRACK_HEIGHT_DP * densityPx
+    val gapPx = TRACK_GAP_DP * densityPx
+    val width = size.width
+    val height = size.height
+    if (width <= 0f || height <= 0f) return
+
+    val durationMs = project.durationMs().coerceAtLeast(1L)
+    val endSec = (offsetSec + width / pps).coerceAtMost(durationMs / 1000f + 2f)
+
+    // Ruler ticks and labels.
+    val step = when {
+        pps >= 320f -> 0.25f
+        pps >= 160f -> 0.5f
+        pps >= 80f -> 1f
+        pps >= 40f -> 2f
+        else -> 5f
+    }
+    val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF93A4BE.toInt()
+        textSize = 10.sp.toPx()
+    }
+    drawRect(
+        color = Palette.SurfaceHi.copy(alpha = 0.35f),
+        topLeft = Offset.Zero,
+        size = Size(width, rulerPx),
+    )
+    var tick = (offsetSec / step).toInt() * step
+    while (tick <= endSec) {
+        val x = (tick - offsetSec) * pps
+        if (x >= 0f && x <= width) {
+            val major = abs(tick % 5f) < 0.001f
+            drawLine(
+                color = Palette.Muted.copy(alpha = if (major) 0.6f else 0.3f),
+                start = Offset(x, if (major) 2f else rulerPx * 0.5f),
+                end = Offset(x, rulerPx),
+                strokeWidth = 1f,
+            )
+            if (major) {
+                val text = formatTimelineTime((tick * 1000).roundToLong())
+                drawContext.canvas.nativeCanvas.drawText(text, x + 3f, rulerPx - 5f, labelPaint)
+            }
+        }
+        tick += step
+    }
+
+    project.tracks.forEachIndexed { index, track ->
+        val top = rulerPx + index * (lanePx + gapPx)
+        val laneColor = laneColor(track.kind)
+        drawRoundRect(
+            color = Palette.Surface.copy(alpha = 0.28f),
+            topLeft = Offset(0f, top),
+            size = Size(width, lanePx),
+            cornerRadius = CornerRadius(6f * densityPx),
+        )
+        val trackAlpha = if (track.visible) 1f else 0.35f
+        track.clips.sortedBy { it.timelineStartMs }.forEach { clip ->
+            val durationSec = clip.durationMs() / 1000f
+            if (durationSec <= 0f) return@forEach
+            val left = (clip.timelineStartMs / 1000f - offsetSec) * pps
+            val right = (clip.timelineStartMs / 1000f + durationSec - offsetSec) * pps
+            if (right < 0f || left > width) return@forEach
+            val x = left.coerceAtLeast(0f)
+            val clipWidth = (right.coerceAtMost(width) - x).coerceAtLeast(3f)
+            val inset = 3f * densityPx
+            val clipTop = top + inset
+            val clipHeight = lanePx - inset * 2f
+            val selected = clip.id == selectedClipId
+            drawRoundRect(
+                color = laneColor.copy(alpha = (if (selected) 0.55f else 0.30f) * trackAlpha),
+                topLeft = Offset(x, clipTop),
+                size = Size(clipWidth, clipHeight),
+                cornerRadius = CornerRadius(6f * densityPx),
+            )
+            drawRoundRect(
+                color = laneColor.copy(alpha = 0.9f * trackAlpha),
+                topLeft = Offset(x, clipTop),
+                size = Size(clipWidth, clipHeight),
+                cornerRadius = CornerRadius(6f * densityPx),
+                style = Stroke(width = (if (selected) 2f else 1f) * densityPx),
+            )
+            if (clipWidth > 26f * densityPx) {
+                val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0xFFECF4FF.toInt()
+                    textSize = 10.sp.toPx()
                 }
-                tick += step
-            }
-
-            // Lane backgrounds.
-            LANE_KINDS.forEachIndexed { index, _ ->
-                val top = rulerPx + index * (lanePx + gapPx)
-                drawRoundRect(
-                    color = Palette.Surface.copy(alpha = 0.28f),
-                    topLeft = Offset(0f, top),
-                    size = Size(width, lanePx),
-                    cornerRadius = CornerRadius(6f * density),
+                drawContext.canvas.nativeCanvas.save()
+                drawContext.canvas.nativeCanvas.clipRect(
+                    x + 4f * densityPx,
+                    clipTop,
+                    x + clipWidth - 4f * densityPx,
+                    clipTop + clipHeight,
                 )
-            }
-
-            // Clips.
-            LANE_KINDS.forEachIndexed { laneIndex, kind ->
-                val laneTop = rulerPx + laneIndex * (lanePx + gapPx)
-                val laneBottom = laneTop + lanePx
-                project.clipsOf(kind).forEach { clip ->
-                    val startSec = clip.timelineStartMs / 1000f
-                    val durationSec = clip.durationMs() / 1000f
-                    if (durationSec <= 0f) return@forEach
-                    val left = (startSec - offsetSec) * pps
-                    val right = (startSec + durationSec - offsetSec) * pps
-                    if (right < 0f || left > width) return@forEach
-                    val x = left.coerceAtLeast(0f)
-                    val clipWidth = (right.coerceAtMost(width) - x).coerceAtLeast(3f)
-                    val inset = 3f * density
-                    val top = laneTop + inset
-                    val clipHeight = lanePx - inset * 2f
-                    val selected = clip.id == selectedClipId
-                    drawRoundRect(
-                        color = laneColor(kind).copy(alpha = if (selected) 0.55f else 0.30f),
-                        topLeft = Offset(x, top),
-                        size = Size(clipWidth, clipHeight),
-                        cornerRadius = CornerRadius(6f * density),
-                    )
-                    drawRoundRect(
-                        color = laneColor(kind).copy(alpha = 0.9f),
-                        topLeft = Offset(x, top),
-                        size = Size(clipWidth, clipHeight),
-                        cornerRadius = CornerRadius(6f * density),
-                        style = Stroke(width = (if (selected) 2f else 1f) * density),
-                    )
-                    if (clipWidth > 26f * density) {
-                        val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = 0xFFECF4FF.toInt()
-                            textSize = 10.sp.toPx()
-                        }
-                        val label = when {
-                            clip.text != null -> clip.text.text.ifBlank { "文字" }
-                            clip.stickerPath != null -> "贴纸"
-                            else -> clip.sourcePath.substringAfterLast('/')
-                        }
-                        drawContext.canvas.nativeCanvas.save()
-                        drawContext.canvas.nativeCanvas.clipRect(
-                            x + 4f * density,
-                            top,
-                            x + clipWidth - 4f * density,
-                            top + clipHeight,
-                        )
-                        drawContext.canvas.nativeCanvas.drawText(
-                            label,
-                            x + 6f * density,
-                            top + clipHeight * 0.62f,
-                            clipPaint,
-                        )
-                        drawContext.canvas.nativeCanvas.restore()
-                    }
-                    if (selected) {
-                        val handleW = 3f * density
-                        drawRect(
-                            color = Palette.Accent,
-                            topLeft = Offset(x, top + clipHeight * 0.2f),
-                            size = Size(handleW, clipHeight * 0.6f),
-                        )
-                        drawRect(
-                            color = Palette.Accent,
-                            topLeft = Offset(x + clipWidth - handleW, top + clipHeight * 0.2f),
-                            size = Size(handleW, clipHeight * 0.6f),
-                        )
-                    }
-                }
-                if (laneBottom > height) return@forEachIndexed
-            }
-
-            // Playhead line across ruler and lanes.
-            val playheadX = (playheadMs / 1000f - offsetSec) * pps
-            if (playheadX in 0f..width) {
-                drawLine(
-                    color = Palette.Accent,
-                    start = Offset(playheadX, 0f),
-                    end = Offset(playheadX, height),
-                    strokeWidth = 1.5f * density,
+                drawContext.canvas.nativeCanvas.drawText(
+                    clipLabel(clip),
+                    x + 6f * densityPx,
+                    clipTop + clipHeight * 0.62f,
+                    clipPaint,
                 )
-                drawCircle(
+                drawContext.canvas.nativeCanvas.restore()
+            }
+            // Trim handles only on wide enough clips (spec §4.1 / issue #2).
+            if (selected && clipWidth >= MIN_CLIP_WIDTH_DP * densityPx && !track.locked) {
+                val handleW = 3f * densityPx
+                drawRect(
                     color = Palette.Accent,
-                    radius = 4f * density,
-                    center = Offset(playheadX, 4f * density),
+                    topLeft = Offset(x, clipTop + clipHeight * 0.2f),
+                    size = Size(handleW, clipHeight * 0.6f),
+                )
+                drawRect(
+                    color = Palette.Accent,
+                    topLeft = Offset(x + clipWidth - handleW, clipTop + clipHeight * 0.2f),
+                    size = Size(handleW, clipHeight * 0.6f),
                 )
             }
         }
     }
 
-    Text(
-        text = if (zoomLabel.isEmpty()) "双指缩放时间轴" else zoomLabel,
-        style = MaterialTheme.typography.labelSmall,
-        color = Palette.Muted.copy(alpha = if (zoomLabel.isEmpty()) 0.7f else 1f),
+    snapGuide?.let { guide ->
+        val x = (guide.timeMs / 1000f - offsetSec) * pps
+        if (x in 0f..width) {
+            drawLine(
+                color = when (guide.kind) {
+                    SnapKind.PLAYHEAD -> Palette.Accent
+                    SnapKind.CLIP_EDGE -> Palette.Accent2
+                    SnapKind.WHOLE_SECOND -> Palette.Audio
+                    SnapKind.BEAT -> Palette.Vault
+                },
+                start = Offset(x, rulerPx),
+                end = Offset(x, height),
+                strokeWidth = 1f * densityPx,
+            )
+        }
+    }
+
+    val playheadX = (playheadMs / 1000f - offsetSec) * pps
+    if (playheadX in 0f..width) {
+        drawLine(
+            color = Palette.Accent,
+            start = Offset(playheadX, 0f),
+            end = Offset(playheadX, height),
+            strokeWidth = 1.5f * densityPx,
+        )
+        drawCircle(
+            color = Palette.Accent,
+            radius = 4f * densityPx,
+            center = Offset(playheadX, 4f * densityPx),
+        )
+    }
+}
+
+/** Header column: one row per track, drag a row vertically to reorder. */
+@Composable
+private fun TrackHeaders(
+    tracks: List<Track>,
+    headerWidth: androidx.compose.ui.unit.Dp,
+    trackHeight: androidx.compose.ui.unit.Dp,
+    trackGap: androidx.compose.ui.unit.Dp,
+    rulerHeight: androidx.compose.ui.unit.Dp,
+    densityPx: Float,
+    haptics: HapticFeedback,
+    onToggleMute: (Track) -> Unit,
+    onToggleVisible: (Track) -> Unit,
+    onToggleLock: (Track) -> Unit,
+    onReorder: (List<String>) -> Unit,
+) {
+    val tracksState by rememberUpdatedState(tracks)
+    val cellHeightPx = trackHeight.value * densityPx
+    Column(Modifier.width(headerWidth).fillMaxHeight()) {
+        Spacer(Modifier.height(rulerHeight))
+        tracks.forEachIndexed { index, track ->
+            TrackHeaderCell(
+                track = track,
+                // Number tracks within their own kind (V1/V2, 文字 1, …).
+                index = tracks.take(index + 1).count { it.kind == track.kind } - 1,
+                onToggleMute = { onToggleMute(track) },
+                onToggleVisible = { onToggleVisible(track) },
+                onToggleLock = { onToggleLock(track) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(trackHeight)
+                    .padding(bottom = trackGap)
+                    .pointerInput(track.id) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            var totalDy = 0f
+                            var dragged = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.pressed } ?: break
+                                totalDy = change.position.y - down.position.y
+                                if (!dragged && abs(totalDy) > viewConfiguration.touchSlop) {
+                                    dragged = true
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                if (dragged) event.changes.forEach { it.consume() }
+                            }
+                            if (!dragged) return@awaitEachGesture
+                            val current = tracksState
+                            val from = current.indexOfFirst { it.id == track.id }
+                            if (from < 0) return@awaitEachGesture
+                            val target = (from + (totalDy / cellHeightPx).roundToLong().toInt())
+                                .coerceIn(0, current.size - 1)
+                            if (target == from) return@awaitEachGesture
+                            val ids = current.map { it.id }.toMutableList()
+                            val moved = ids.removeAt(from)
+                            ids.add(target, moved)
+                            onReorder(ids)
+                        }
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrackHeaderCell(
+    track: Track,
+    index: Int,
+    onToggleMute: () -> Unit,
+    onToggleVisible: () -> Unit,
+    onToggleLock: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Palette.Surface.copy(alpha = 0.45f))
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = trackIcon(track.kind),
+            style = MaterialTheme.typography.labelSmall,
+            color = laneColor(track.kind),
+        )
+        Spacer(Modifier.width(3.dp))
+        Text(
+            text = track.name ?: defaultTrackName(track.kind, index),
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Ink,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
+        HeaderToggle(
+            label = "M",
+            active = track.muted,
+            description = if (track.muted) "取消静音" else "静音",
+            onClick = onToggleMute,
+        )
+        HeaderToggle(
+            label = if (track.visible) "👁" else "—",
+            active = !track.visible,
+            description = if (track.visible) "隐藏轨道" else "显示轨道",
+            onClick = onToggleVisible,
+        )
+        HeaderToggle(
+            label = if (track.locked) "🔒" else "🔓",
+            active = track.locked,
+            description = if (track.locked) "解锁轨道" else "锁定轨道",
+            onClick = onToggleLock,
+        )
+    }
+}
+
+@Composable
+private fun HeaderToggle(label: String, active: Boolean, description: String, onClick: () -> Unit) {
+    Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 32.dp, top = 2.dp),
-    )
+            .size(24.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClickLabel = description, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) Palette.Accent else Palette.Muted,
+        )
+    }
 }
 
-private fun laneLabel(kind: TrackKind): String = when (kind) {
-    TrackKind.VIDEO -> "视频"
-    TrackKind.TEXT -> "文字"
-    TrackKind.STICKER -> "贴纸"
-    TrackKind.AUDIO -> "音频"
+@Composable
+private fun SnapChip(active: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = "磁吸",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) Palette.Accent else Palette.Muted,
+        )
+    }
 }
 
-private fun laneColor(kind: TrackKind): Color = when (kind) {
+@Composable
+private fun TrimThumbnail(
+    clip: Clip?,
+    atMs: Long,
+    loader: ThumbnailLoader?,
+    modifier: Modifier = Modifier,
+) {
+    val path = clip?.sourcePath.orEmpty()
+    if (clip == null || path.isBlank() || loader == null || isImagePath(path)) return
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(path, atMs) {
+        bitmap = null
+        delay(THUMB_DEBOUNCE_MS)
+        bitmap = withTimeoutOrNull(1_500L) { loader(path, atMs) }
+    }
+    bitmap?.let { frame ->
+        androidx.compose.foundation.Image(
+            bitmap = frame.asImageBitmap(),
+            contentDescription = "裁剪帧预览",
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(TRIM_THUMB_WIDTH_DP.dp, TRIM_THUMB_HEIGHT_DP.dp)
+                .clip(RoundedCornerShape(8.dp)),
+        )
+    }
+}
+
+private fun isImagePath(path: String): Boolean =
+    path.substringAfterLast('.', "").lowercase() in
+        setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")
+
+private fun clipLabel(clip: Clip): String = when {
+    clip.text != null -> clip.text.text.ifBlank { "文字" }
+    clip.stickerPath != null -> "贴纸"
+    else -> clip.sourcePath.substringAfterLast('/')
+}
+
+internal fun trackIcon(kind: TrackKind): String = when (kind) {
+    TrackKind.VIDEO -> "V"
+    TrackKind.AUDIO -> "A"
+    TrackKind.TEXT -> "T"
+    TrackKind.STICKER -> "S"
+}
+
+internal fun defaultTrackName(kind: TrackKind, index: Int): String = when (kind) {
+    TrackKind.VIDEO -> "V${index + 1}"
+    TrackKind.AUDIO -> "A${index + 1}"
+    TrackKind.TEXT -> "文字 ${index + 1}"
+    TrackKind.STICKER -> "贴纸 ${index + 1}"
+}
+
+internal fun laneColor(kind: TrackKind): Color = when (kind) {
     TrackKind.VIDEO -> Palette.Accent2
+    TrackKind.AUDIO -> Palette.Vault
     TrackKind.TEXT -> Palette.Accent
     TrackKind.STICKER -> Palette.Audio
-    TrackKind.AUDIO -> Palette.Vault
 }
 
-/** Pixel hit zone inside one clip block. */
 private enum class Zone { LEFT, MIDDLE, RIGHT }
 
 /**
- * All timeline gestures in one pointer scope so pinch-zoom, drag and
- * long-press cannot fight over the same event stream. State and callbacks are
- * read through lambdas so the gesture survives recomposition mid-drag.
+ * All timeline gestures in one pointer scope so pinch-zoom, pan, drag, trim,
+ * scrub and long-press cannot fight over the same event stream. State and
+ * callbacks are read through lambdas so the gesture survives recomposition.
  */
 private suspend fun PointerInputScope.timelineGestures(
     ppsProvider: () -> Float,
     setPps: (Float) -> Unit,
     offsetProvider: () -> Float,
     setOffset: (Float) -> Unit,
-    currentProject: () -> Project,
+    projectProvider: () -> Project,
     selectedClipId: () -> String?,
+    playheadProvider: () -> Long,
+    snapEnabled: () -> Boolean,
+    thresholdPx: Float,
     onSelect: (Clip?) -> Unit,
     onSeek: (Long) -> Unit,
+    onSeekStart: () -> Unit,
+    onSeekEnd: () -> Unit,
     onEditClip: (Clip) -> Unit,
+    onTrimPreview: (TrimPreview?) -> Unit,
+    onTrimRejected: () -> Unit,
     onLongPressClip: (Clip) -> Unit,
+    onSnap: (SnapResult) -> Unit,
+    onClearSnap: () -> Unit,
     onZoomLabel: (String) -> Unit,
+    onPanEnd: (Float) -> Unit,
 ) {
     val rulerPx = RULER_HEIGHT_DP.dp.toPx()
-    val lanePx = LANE_HEIGHT_DP.dp.toPx()
-    val gapPx = LANE_GAP_DP.dp.toPx()
+    val trackPx = TRACK_HEIGHT_DP.dp.toPx()
+    val gapPx = TRACK_GAP_DP.dp.toPx()
     val edgePx = 14.dp.toPx()
+    val minClipPx = MIN_CLIP_WIDTH_DP.dp.toPx()
     val slop = viewConfiguration.touchSlop
 
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         val ppsAtDown = ppsProvider()
         val offsetAtDown = offsetProvider()
+        val projectAtDown = projectProvider()
         val ruler = down.position.y < rulerPx
 
-        fun laneAt(y: Float): TrackKind? {
-            LANE_KINDS.forEachIndexed { index, kind ->
-                val top = rulerPx + index * (lanePx + gapPx)
-                if (y >= top && y < top + lanePx) return kind
-            }
-            return null
+        fun trackAt(y: Float): Track? {
+            if (y < rulerPx) return null
+            val laneIndex = ((y - rulerPx) / (trackPx + gapPx)).toInt()
+            val within = (y - rulerPx) - laneIndex * (trackPx + gapPx)
+            return projectAtDown.tracks.getOrNull(laneIndex)?.takeIf { within < trackPx }
         }
 
         fun timeAt(x: Float): Long =
             ((offsetAtDown + x / ppsAtDown) * 1000f).roundToLong().coerceAtLeast(0L)
 
-        val kind = if (ruler) null else laneAt(down.position.y)
-        val hit: Clip? = kind?.let { k ->
-            val t = timeAt(down.position.x)
-            currentProject().clipsOf(k).lastOrNull { t >= it.timelineStartMs && t < it.endMs() }
+        val track = trackAt(down.position.y)
+        val hit: Clip? = track?.let { t ->
+            val tMs = timeAt(down.position.x)
+            t.clips.lastOrNull { tMs >= it.timelineStartMs && tMs < it.endMs() }
         }
-        val zone: Zone? = if (hit != null) {
+        val locked = track?.locked == true
+        val zone: Zone? = if (hit != null && !locked) {
             val left = (hit.timelineStartMs / 1000f - offsetAtDown) * ppsAtDown
             val right = (hit.endMs() / 1000f - offsetAtDown) * ppsAtDown
             when {
+                right - left < minClipPx -> Zone.MIDDLE
                 abs(down.position.x - left) <= edgePx -> Zone.LEFT
                 abs(down.position.x - right) <= edgePx -> Zone.RIGHT
                 else -> Zone.MIDDLE
@@ -376,7 +710,7 @@ private suspend fun PointerInputScope.timelineGestures(
         } else {
             null
         }
-        var mode = when {
+        val mode = when {
             ruler -> DragMode.SEEK
             zone == Zone.LEFT -> DragMode.TRIM_LEFT
             zone == Zone.RIGHT -> DragMode.TRIM_RIGHT
@@ -388,13 +722,15 @@ private suspend fun PointerInputScope.timelineGestures(
         var totalDx = 0f
         var moved = false
         var zoomed = false
+        var seekNotified = false
+        var trimRejected = false
+        val velocityTracker = VelocityTracker()
+        velocityTracker.addPosition(down.uptimeMillis, down.position)
 
         // Race the first pointer event against the long-press timeout: a still
         // finger past the timeout means long-press, anything earlier is a tap
         // or drag. This keeps the up event for the tap path.
-        val first = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-            awaitPointerEvent()
-        }
+        val first = withTimeoutOrNull(LONG_PRESS_MS) { awaitPointerEvent() }
         if (first == null) {
             while (true) {
                 val released = awaitPointerEvent()
@@ -411,57 +747,115 @@ private suspend fun PointerInputScope.timelineGestures(
         while (true) {
             val pressed = event.changes.filter { it.pressed }
             if (pressed.isEmpty()) break
+            velocityTracker.addPosition(event.changes.first().uptimeMillis, event.changes.first().position)
+
             if (pressed.size >= 2) {
+                // Pinch: keep the time under the previous centroid fixed.
                 val zoom = event.calculateZoom()
                 val pan = event.calculatePan()
                 val centroid = event.calculateCentroid(useCurrent = false)
                 val oldPps = ppsProvider()
-                val anchorTime = offsetProvider() + centroid.x / oldPps
-                val nextPps = (oldPps * zoom).coerceIn(MIN_PPS, MAX_PPS)
-                setPps(nextPps)
-                setOffset((anchorTime - centroid.x / nextPps - pan.x / nextPps).coerceAtLeast(0f))
-                onZoomLabel("${nextPps.roundToLong()} px/秒")
-                zoomed = true
+                val nextPps = TimelineZoom.scaledPxPerSec(oldPps, zoom)
+                val anchor = TimelineZoom.anchorTime(offsetProvider(), oldPps, centroid.x)
+                val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().durationMs())
+                val nextOffset = (anchor - centroid.x / nextPps - pan.x / nextPps)
+                    .coerceIn(0f, maxOffset)
+                if (abs(nextPps - oldPps) > 0.01f) {
+                    setPps(nextPps)
+                    setOffset(nextOffset)
+                    onZoomLabel("${nextPps.roundToLong()} px/秒")
+                } else if (pan.x != 0f) {
+                    setOffset(nextOffset)
+                }
                 moved = true
+                zoomed = true
                 event.changes.forEach { it.consume() }
                 event = awaitPointerEvent()
                 continue
             }
             if (zoomed) {
+                // One finger left after a pinch: don't jump, just wait out.
+                last = pressed.first().position
                 event = awaitPointerEvent()
                 continue
             }
+
             val change = pressed.first()
             val delta = change.position - last
             last = change.position
             totalDx += delta.x
-            if (!moved && abs(totalDx) > slop) moved = true
+            if (!moved && abs(totalDx) > slop) {
+                moved = true
+                if (mode == DragMode.SEEK) {
+                    onSeekStart()
+                    seekNotified = true
+                }
+            }
             if (moved) {
                 when (mode) {
-                    DragMode.PAN -> setOffset(
-                        (offsetProvider() - delta.x / ppsProvider()).coerceAtLeast(0f),
-                    )
-                    DragMode.SEEK -> {
-                        onSeek(
-                            ((offsetProvider() * 1000f) + change.position.x / ppsProvider() * 1000f)
-                                .roundToLong().coerceAtLeast(0L),
-                        )
+                    DragMode.PAN -> {
+                        val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().durationMs())
+                        setOffset((offsetProvider() - delta.x / ppsProvider()).coerceIn(0f, maxOffset))
                     }
+                    DragMode.SEEK -> onSeek(
+                        ((offsetProvider() + change.position.x / ppsProvider()) * 1000f)
+                            .roundToLong().coerceIn(0L, projectProvider().durationMs()),
+                    )
                     DragMode.MOVE, DragMode.TRIM_LEFT, DragMode.TRIM_RIGHT -> {
                         val base = origin
-                        if (base != null) {
+                        if (base != null && projectProvider().trackOf(base.id)?.locked != true) {
+                            val maySnap = snapEnabled() &&
+                                (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT ||
+                                    mode == DragMode.TRIM_RIGHT)
+                            val snap = if (maySnap) {
+                                val edgeMs = when (mode) {
+                                    DragMode.TRIM_RIGHT -> base.endMs() + pxToMs(totalDx, ppsProvider())
+                                    DragMode.TRIM_LEFT -> base.timelineStartMs + pxToMs(totalDx, ppsProvider())
+                                    else -> base.timelineStartMs + pxToMs(totalDx, ppsProvider())
+                                }
+                                SnapEngine.snap(
+                                    timeMs = edgeMs,
+                                    project = projectProvider(),
+                                    playheadMs = playheadProvider(),
+                                    thresholdPx = thresholdPx,
+                                    pxPerSec = ppsProvider(),
+                                    enabled = true,
+                                    excludeClipId = base.id,
+                                )
+                            } else {
+                                null
+                            }
                             val updated = dragClip(
                                 clip = base,
                                 mode = mode,
                                 dxPx = totalDx,
                                 pps = ppsProvider(),
-                                project = currentProject(),
+                                snapTarget = snap,
                             )
-                            if (updated != base) {
+                            if (updated == base) {
+                                if (mode != DragMode.MOVE && !trimRejected) {
+                                    trimRejected = true
+                                    onTrimRejected()
+                                }
+                            } else {
+                                trimRejected = false
                                 origin = updated
                                 totalDx = 0f
-                                last = change.position
                                 onEditClip(updated)
+                                if (mode != DragMode.MOVE) {
+                                    onTrimPreview(
+                                        TrimPreview(
+                                            clipId = updated.id,
+                                            atMs = updated.timelineStartMs,
+                                            sourceMs = if (mode == DragMode.TRIM_LEFT) updated.inMs else updated.outMs,
+                                        ),
+                                    )
+                                }
+                                // Haptic on entering a new target, not on every
+                                // pixel of a drag that stays snapped.
+                                if (snap != null && snap != lastSnap) onSnap(snap)
+                                if (snap == null) onClearSnap()
+                                lastSnap = snap
                             }
                         }
                     }
@@ -471,17 +865,23 @@ private suspend fun PointerInputScope.timelineGestures(
             event = awaitPointerEvent()
         }
 
+        if (seekNotified) onSeekEnd()
+        lastSnap = null
+        if (mode == DragMode.PAN && moved) {
+            onPanEnd(velocityTracker.calculateVelocity().x)
+        }
+        onTrimPreview(null)
+        onClearSnap()
+
         if (!moved) {
-            if (mode == DragMode.SEEK) {
-                onSeek(
-                    ((offsetProvider() * 1000f) + down.position.x / ppsProvider() * 1000f)
-                        .roundToLong().coerceAtLeast(0L),
-                )
-            } else if (hit != null) {
-                onSelect(hit)
-                onSeek(((offsetAtDown + down.position.x / ppsAtDown) * 1000f).roundToLong())
-            } else {
-                onSelect(null)
+            when {
+                mode == DragMode.SEEK ->
+                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
+                hit != null -> onSelect(hit)
+                else -> {
+                    onSelect(null)
+                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
+                }
             }
         } else if (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT) {
             val edited = origin
@@ -491,60 +891,51 @@ private suspend fun PointerInputScope.timelineGestures(
 }
 
 /**
- * Applies one pointer delta to [clip]. Timeline positions snap to 100 ms and
- * to neighbouring clip edges; trim moves keep the opposite edge fixed.
+ * Applies one pointer delta to [clip]. [snapTarget], when present, is where the
+ * moving edge should land (computed by the gesture through [SnapEngine]);
+ * trims keep the opposite edge fixed and return [clip] unchanged when the
+ * result would be shorter than 100 ms (the UI bounces and toasts).
  */
 internal fun dragClip(
     clip: Clip,
     mode: DragMode,
     dxPx: Float,
     pps: Float,
-    project: Project,
+    snapTarget: SnapResult? = null,
 ): Clip {
-    val dtMs = (dxPx / pps * 1000).roundToLong()
-    val siblings = project.clipsOf(trackKindOf(clip, project)).filter { it.id != clip.id }
-    val snapThresholdMs = (10f / pps * 1000).roundToLong().coerceAtLeast(20L)
-    val snapPoints = buildList {
-        add(0L)
-        siblings.forEach {
-            add(it.timelineStartMs)
-            add(it.endMs())
-        }
-    }
+    val dtMs = pxToMs(dxPx, pps)
+    fun snapTime(t: Long): Long = snapTarget?.timeMs ?: t.coerceAtLeast(0L)
 
-    fun snap(t: Long): Long {
-        val rounded = snapMs(t)
-        val nearest = snapPoints.minByOrNull { abs(it - rounded) }
-        return when {
-            nearest != null && abs(nearest - rounded) <= snapThresholdMs -> nearest
-            else -> rounded
-        }
-    }
-
-    val minDuration = 100L
+    val minDuration = MIN_CLIP_DURATION_MS
+    val speed = clip.speed.coerceAtLeast(0.25f)
     return when (mode) {
-        DragMode.MOVE -> clip.copy(timelineStartMs = snap(clip.timelineStartMs + dtMs))
+        DragMode.MOVE -> {
+            val start = snapTime(clip.timelineStartMs + dtMs).coerceAtLeast(0L)
+            clip.copy(timelineStartMs = start)
+        }
         DragMode.TRIM_LEFT -> {
+            val requested = clip.timelineStartMs + dtMs
+            if (clip.endMs() - requested < minDuration) return clip
+            val newStart = snapTime(requested).coerceIn(0L, clip.endMs() - minDuration)
             if (clip.sourcePath.isBlank()) {
                 val end = clip.endMs()
-                val start = snap(clip.timelineStartMs + dtMs).coerceIn(0L, end - minDuration)
-                clip.copy(timelineStartMs = start, outMs = end - start)
+                clip.copy(timelineStartMs = newStart, outMs = end - newStart)
             } else {
-                val speed = clip.speed.coerceAtLeast(0.25f)
-                val newStart = snap(clip.timelineStartMs + dtMs)
-                    .coerceAtLeast(0L)
-                    .coerceAtMost(clip.endMs() - minDuration)
                 val deltaSource = ((newStart - clip.timelineStartMs) * speed).roundToLong()
                 val newIn = (clip.inMs + deltaSource).coerceIn(0L, clip.outMs - minDuration)
-                clip.copy(timelineStartMs = newStart, inMs = newIn)
+                val effectiveStart = clip.timelineStartMs +
+                    ((newIn - clip.inMs) / speed.toDouble()).roundToLong()
+                clip.copy(timelineStartMs = effectiveStart, inMs = newIn)
             }
         }
         DragMode.TRIM_RIGHT -> {
+            val requested = clip.endMs() + dtMs
+            if (requested - clip.timelineStartMs < minDuration) return clip
+            val newEnd = snapTime(requested).coerceAtLeast(clip.timelineStartMs + minDuration)
             if (clip.sourcePath.isBlank()) {
-                clip.copy(outMs = (clip.outMs + dtMs).coerceAtLeast(clip.inMs + minDuration))
+                clip.copy(outMs = clip.inMs + (newEnd - clip.timelineStartMs))
             } else {
-                val speed = clip.speed.coerceAtLeast(0.25f)
-                val deltaSource = (dtMs * speed).roundToLong()
+                val deltaSource = ((newEnd - clip.endMs()) * speed).roundToLong()
                 clip.copy(outMs = (clip.outMs + deltaSource).coerceAtLeast(clip.inMs + minDuration))
             }
         }
@@ -552,10 +943,9 @@ internal fun dragClip(
     }
 }
 
-private fun trackKindOf(clip: Clip, project: Project): TrackKind =
-    project.tracks.firstOrNull { track -> track.clips.any { it.id == clip.id } }?.kind
-        ?: when {
-            clip.text != null -> TrackKind.TEXT
-            clip.stickerPath != null -> TrackKind.STICKER
-            else -> TrackKind.VIDEO
-        }
+/** Converts a horizontal pixel delta to timeline milliseconds. */
+internal fun pxToMs(dxPx: Float, pps: Float): Long =
+    (dxPx / pps.coerceAtLeast(1f) * 1000f).roundToLong()
+
+/** Most recent snap outcome for the current drag, used to avoid haptic spam. */
+private var lastSnap: SnapResult? = null

@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -56,7 +57,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -77,6 +80,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -161,6 +165,11 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     val vaultUi = remember { com.mymd.app.data.VaultUiPrefs(context) }
     val vaultHidden by vaultUi.hidden.collectAsState()
     val vaultVisible = !vaultHidden
+    var vaultPickItem by remember { mutableStateOf<MediaItem?>(null) }
+    var vaultPickKeys by remember { mutableStateOf<List<com.mymd.app.model.VaultKey>>(emptyList()) }
+    var vaultAskPasswordFor by remember { mutableStateOf<com.mymd.app.model.VaultKey?>(null) }
+    var vaultPassword by remember { mutableStateOf("") }
+    var vaultPasswordError by remember { mutableStateOf(false) }
     var tool by remember { mutableStateOf<Tool?>(null) }
 
     suspend fun refresh() {
@@ -481,6 +490,116 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         )
     }
 
+    vaultPickItem?.let { target ->
+        AlertDialog(
+            onDismissRequest = { vaultPickItem = null; vaultPickKeys = emptyList() },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("存入哪个保险箱") },
+            text = {
+                Column {
+                    Text("每个密钥对应一套独立的保险箱。", style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    vaultPickKeys.forEach { key ->
+                        Text(
+                            text = key.label + if (key.id == vaultStore.activeKeyId()) "（当前）" else "",
+                            color = Palette.Accent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val chosen = key
+                                    vaultPickItem = null
+                                    vaultPickKeys = emptyList()
+                                    if (chosen.id == vaultStore.activeKeyId() && vaultStore.session != null) {
+                                        scope.launch {
+                                            if (storeToVault(vaultStore, target, null)) {
+                                                runCatching { repository.delete(target) }
+                                                refresh()
+                                                snackbarHostState.showSnackbar("已加密存入「${chosen.label}」")
+                                            }
+                                        }
+                                    } else {
+                                        vaultAskPasswordFor = chosen
+                                        vaultPassword = ""
+                                        vaultPasswordError = false
+                                    }
+                                }
+                                .padding(vertical = 10.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { vaultPickItem = null; vaultPickKeys = emptyList() }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+        if (vaultPickKeys.isEmpty()) {
+            vaultPickKeys = runCatching { vaultStore.keys() }.getOrDefault(emptyList())
+        }
+    }
+
+    vaultAskPasswordFor?.let { key ->
+        val target = vaultPickItem
+        AlertDialog(
+            onDismissRequest = { vaultAskPasswordFor = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("解锁「${key.label}」") },
+            text = {
+                Column {
+                    Text("要先输入这个密钥的密码才能存进去。", style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = vaultPassword,
+                        onValueChange = { vaultPassword = it; vaultPasswordError = false },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text("密码") },
+                        isError = vaultPasswordError,
+                    )
+                    if (vaultPasswordError) {
+                        Text("密码不正确", color = Palette.Danger, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val chosen = key
+                    val pw = vaultPassword.toCharArray()
+                    val item = target
+                    vaultPassword = ""
+                    vaultAskPasswordFor = null
+                    if (item == null) return@TextButton
+                    scope.launch {
+                        val ok = runCatching {
+                            vaultStore.selectKey(chosen.id)
+                            vaultStore.unlock(pw)
+                            true
+                        }.getOrDefault(false)
+                        java.util.Arrays.fill(pw, '\u0000')
+                        if (!ok) {
+                            vaultPasswordError = true
+                            vaultAskPasswordFor = chosen
+                        } else if (storeToVault(vaultStore, item, null)) {
+                            runCatching { repository.delete(item) }
+                            refresh()
+                            snackbarHostState.showSnackbar("已加密存入「${chosen.label}」")
+                        } else {
+                            snackbarHostState.showSnackbar("存入失败")
+                        }
+                    }
+                }) { Text("解锁并存入", color = Palette.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { vaultAskPasswordFor = null }) { Text("取消", color = Palette.Muted) }
+            },
+        )
+    }
+
     quickItem?.let { item ->
         QuickActionSheet(
             item = item,
@@ -505,17 +624,19 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 {
                     val target = item
                     quickItem = null
-                    scope.launch {
-                        val added = runCatching {
-                            vaultStore.add(target.file, target.isVideo, null) { }
-                        }.isSuccess
-                        if (added) {
-                            runCatching { repository.delete(target) }
-                            refresh()
-                            snackbarHostState.showSnackbar("已加密存入保险箱")
-                        } else {
-                            snackbarHostState.showSnackbar("存入失败，请先在保险箱解锁")
+                    val keys = runCatching { vaultStore.keys() }.getOrDefault(emptyList())
+                    if (keys.size <= 1) {
+                        scope.launch {
+                            if (storeToVault(vaultStore, target, null)) {
+                                runCatching { repository.delete(target) }
+                                refresh()
+                                snackbarHostState.showSnackbar("已加密存入保险箱")
+                            } else {
+                                snackbarHostState.showSnackbar("需要先在保险箱里解锁一次")
+                            }
                         }
+                    } else {
+                        vaultPickItem = target
                     }
                 }
             } else null,
@@ -1369,3 +1490,13 @@ private fun PickerRow(item: MediaItem, onClick: () -> Unit) {
         )
     }
 }
+
+
+/** Encrypts [item] into the currently unlocked vault; false when locked. */
+private suspend fun storeToVault(
+    store: com.mymd.app.data.VaultStore,
+    item: MediaItem,
+    folderId: String?,
+): Boolean = runCatching {
+    store.add(item.file, item.isVideo, folderId) { }
+}.isSuccess

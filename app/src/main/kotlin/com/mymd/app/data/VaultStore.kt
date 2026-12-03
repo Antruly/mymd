@@ -236,12 +236,14 @@ class VaultStore(private val context: Context) {
     /**
      * Encrypts [source] into a new blob and appends it to the index. The
      * alias is derived from the index so it never exposes the source name
-     * and never collides with an existing alias.
+     * and never collides with an existing alias. [displayName] only goes
+     * into the encrypted metadata; it is what restore-to-library uses.
      */
     suspend fun add(
         source: File,
         isVideo: Boolean,
         folderId: String? = null,
+        displayName: String? = null,
         onProgress: (Float) -> Unit,
     ): VaultEntry = withContext(Dispatchers.IO) {
         val currentSession = sessionState ?: throw IllegalStateException("vault is locked")
@@ -256,7 +258,7 @@ class VaultStore(private val context: Context) {
             val folder = folderId?.takeIf { id -> index.folders.any { it.id == id } }
             val blob = newBlobFile(master)
             val meta = Meta(
-                name = source.name,
+                name = displayName?.takeIf { it.isNotBlank() } ?: source.name,
                 mime = mimeFor(source.name, isVideo),
                 addedAt = addedAt,
             )
@@ -311,6 +313,66 @@ class VaultStore(private val context: Context) {
             blobFor(entry).delete()
         }
         Unit
+    }
+
+    /**
+     * Decrypts [entry] into [target] without touching the index. The caller
+     * owns [target] and must delete it; a failed decrypt removes it here.
+     * Requires an unlocked session.
+     */
+    suspend fun decryptTo(
+        entry: VaultEntry,
+        target: File,
+        onProgress: ((Float) -> Unit)? = null,
+    ) = withContext(Dispatchers.IO) {
+        val currentSession = sessionState ?: throw IllegalStateException("vault is locked")
+        AppDirs.ensure()
+        target.parentFile?.mkdirs()
+        val reader = VaultReader(blobFor(entry), currentSession.kek.copyOf())
+        var complete = false
+        try {
+            val total = reader.plainSize.coerceAtLeast(1L)
+            FileOutputStream(target).buffered().use { out ->
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                var position = 0L
+                while (position < reader.plainSize) {
+                    val wanted = minOf(COPY_BUFFER_SIZE.toLong(), reader.plainSize - position).toInt()
+                    val read = reader.read(position, buffer, 0, wanted)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    position += read
+                    onProgress?.invoke((position.toFloat() / total).coerceIn(0f, 1f))
+                }
+                out.flush()
+            }
+            complete = true
+            onProgress?.invoke(1f)
+        } finally {
+            reader.close()
+            if (!complete) target.delete()
+        }
+        Unit
+    }
+
+    /**
+     * Decrypts [entry] back into `media/videos` or `media/photos` under its
+     * original (sanitized, de-duplicated) name, then removes the blob and the
+     * index entry. On any failure the blob is kept and the partial plaintext
+     * file is deleted. Returns the restored file.
+     */
+    suspend fun moveOut(entry: VaultEntry): File = withContext(Dispatchers.IO) {
+        val meta = readMeta(entry)
+        val dir = if (entry.isVideo) AppDirs.videos else AppDirs.photos
+        AppDirs.ensure()
+        val target = uniqueFile(dir, safeExportName(meta.name, entry.isVideo))
+        try {
+            decryptTo(entry, target)
+            deleteEntry(entry)
+        } catch (t: Throwable) {
+            target.delete()
+            throw t
+        }
+        target
     }
 
     // ---- folders ---------------------------------------------------------
@@ -882,6 +944,43 @@ class VaultStore(private val context: Context) {
         }
     }
 
+    /**
+     * Original name from the encrypted metadata, sanitized for the media
+     * directory. Falls back to a generic name when the metadata is empty or
+     * has no usable extension.
+     */
+    private fun safeExportName(rawName: String, isVideo: Boolean): String {
+        val fallbackExt = if (isVideo) "mp4" else "jpg"
+        val cleaned = rawName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("""[\u0000-\u001F<>:"/\\|?*]"""), "_")
+            .trim()
+            .trimStart('.')
+        val base = cleaned.ifEmpty { "MyMD-${System.currentTimeMillis()}.$fallbackExt" }
+        val dot = base.lastIndexOf('.')
+        val extension = if (dot > 0) base.substring(dot + 1) else ""
+        return if (extension.isNotEmpty() && extension.length <= 8) {
+            base
+        } else {
+            "$base.$fallbackExt"
+        }
+    }
+
+    /** First free name in [dir], deduping as `stem (1).ext`, `stem (2).ext`, ... */
+    private fun uniqueFile(dir: File, name: String): File {
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val extension = if (dot > 0) name.substring(dot) else ""
+        var candidate = File(dir, name)
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$stem ($counter)$extension")
+            counter++
+        }
+        return candidate
+    }
+
     private fun randomHex(byteCount: Int): String {
         val bytes = ByteArray(byteCount)
         secureRandom.nextBytes(bytes)
@@ -966,6 +1065,7 @@ class VaultStore(private val context: Context) {
         private const val INDEX_VERSION = 1
         private const val INDEX_AAD = "MYMD-INDEX"
         private const val MIGRATED_BLOB_TAG = "blob:"
+        private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val LEGACY_CANARY_NAME = "canary"
         private const val LEGACY_INDEX_NAME = "index.json"
         private const val LEGACY_INDEX_TMP = "index.json.tmp"

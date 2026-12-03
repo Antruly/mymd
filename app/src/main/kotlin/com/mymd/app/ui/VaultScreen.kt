@@ -1,18 +1,23 @@
 package com.mymd.app.ui
 
-import android.content.ContentValues
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,11 +29,17 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
@@ -37,14 +48,28 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +78,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,6 +95,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -79,23 +108,32 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
 import com.mymd.app.crypto.WrongCredentialsException
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.VaultBackup
 import com.mymd.app.data.VaultStore
+import com.mymd.app.model.MediaItem
 import com.mymd.app.model.VaultEntry
-import com.mymd.app.ui.components.ExportDialog
-import com.mymd.app.ui.components.ExportState
+import com.mymd.app.model.VaultFolder
+import com.mymd.app.ui.components.AccentFab
+import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -104,10 +142,16 @@ import java.util.Arrays
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.roundToInt
 
-private const val KEY_EXPORT_MIME = "application/octet-stream"
+private const val KEY_EXPORT_MIME = "text/plain"
+private const val BACKUP_MIME = "application/zip"
 private const val MIN_PASSWORD_LENGTH = 6
 private const val FAIL_LOCK_MILLIS = 5_000L
+private const val THUMB_MAX_PX = 256
+private const val THUMB_CACHE_SIZE = 24
+private const val THUMB_MAX_BYTES = 64L * 1024L * 1024L
 
 /** `MyMD-密钥-<yyyyMMdd-HHmmss>.mymdkey`; never includes key material. */
 internal fun keyExportFileName(): String {
@@ -115,66 +159,36 @@ internal fun keyExportFileName(): String {
     return "MyMD-密钥-$stamp.mymdkey"
 }
 
-/**
- * Writes [text] into `Downloads/` through MediaStore (API 29+). Returns the
- * file name on success, null when the platform is older or anything fails,
- * in which case the caller falls back to the SAF picker.
- */
-internal fun writeKeyToDownloads(context: Context, text: String): String? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-    val name = keyExportFileName()
-    val resolver = context.contentResolver
-    val values = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-        put(MediaStore.MediaColumns.MIME_TYPE, KEY_EXPORT_MIME)
-        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-        put(MediaStore.MediaColumns.IS_PENDING, 1)
-    }
-    val uri = try {
-        resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-    } catch (t: Throwable) {
-        null
-    } ?: return null
-    return try {
-        val stream = resolver.openOutputStream(uri)
-            ?: throw IllegalStateException("no output stream")
-        stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-        resolver.update(
-            uri,
-            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-            null,
-            null,
-        )
-        name
-    } catch (t: Throwable) {
-        runCatching { resolver.delete(uri, null, null) }
-        null
-    }
+/** `MyMD-备份-<yyyyMMdd-HHmmss>.zip`; contents are ciphertext only. */
+internal fun backupFileName(): String {
+    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+    return "MyMD-备份-$stamp.zip"
 }
 
 /**
- * Shared key-export entry point: MediaStore Downloads on API 29+, SAF
- * `CreateDocument` on older devices or on failure. [onExported] fires only
- * after the text actually reached a file.
+ * Key export dialog shared by the vault and settings screens. Offers
+ * `保存到文件…` through SAF `CreateDocument` and `分享` through an
+ * `ACTION_SEND` chooser carrying the key text. The key text is never logged
+ * and never written outside the URI the user picks.
  */
 @Composable
-internal fun rememberKeyExporter(
-    store: VaultStore,
+internal fun KeyExportDialog(
+    text: String,
     snackbarHostState: SnackbarHostState,
+    onDismiss: () -> Unit,
     onExported: () -> Unit = {},
-    onSafPicker: (Boolean) -> Unit = {},
-): (overrideText: String?) -> Unit {
+    onPickerActive: (Boolean) -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pendingText by remember { mutableStateOf<String?>(null) }
+    var pendingSave by remember { mutableStateOf(false) }
 
     val createDocument = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(KEY_EXPORT_MIME),
     ) { uri ->
-        onSafPicker(false)
-        val text = pendingText
-        pendingText = null
-        if (uri == null || text == null) return@rememberLauncherForActivityResult
+        pendingSave = false
+        onPickerActive(false)
+        if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
@@ -186,36 +200,101 @@ internal fun rememberKeyExporter(
             }
             if (ok) {
                 onExported()
-                snackbarHostState.showSnackbar("已导出密钥")
+                onDismiss()
+                snackbarHostState.showSnackbar("密钥已保存")
             } else {
                 snackbarHostState.showSnackbar("导出失败")
             }
         }
     }
 
-    return { overrideText ->
-        val text = overrideText ?: store.exportKeyText()
-        if (text == null) {
-            scope.launch { snackbarHostState.showSnackbar("未加载密钥") }
-        } else {
-            scope.launch {
-                val written = withContext(Dispatchers.IO) { writeKeyToDownloads(context, text) }
-                if (written != null) {
-                    onExported()
-                    snackbarHostState.showSnackbar("已导出到 下载/$written")
-                } else {
-                    pendingText = text
-                    onSafPicker(true)
-                    createDocument.launch(keyExportFileName())
+    fun shareKey() {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = KEY_EXPORT_MIME
+            putExtra(Intent.EXTRA_TEXT, text)
+            putExtra(Intent.EXTRA_SUBJECT, "MyMD 密钥")
+        }
+        val chooser = Intent.createChooser(send, "分享密钥")
+        onPickerActive(true)
+        val launched = runCatching { context.startActivity(chooser) }.isSuccess
+        if (!launched) {
+            onPickerActive(false)
+            scope.launch { snackbarHostState.showSnackbar("没有可用的分享应用") }
+            return
+        }
+        onExported()
+        onDismiss()
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = Palette.Surface,
+            border = BorderStroke(1.dp, Palette.Line),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
+            ) {
+                Text(
+                    text = "导出密钥",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Palette.Ink,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "保存为文件或分享到其它应用。密钥丢失后保险箱文件无法恢复。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.Muted,
+                )
+                Spacer(Modifier.height(18.dp))
+                Button(
+                    onClick = {
+                        if (pendingSave) return@Button
+                        pendingSave = true
+                        onPickerActive(true)
+                        createDocument.launch(keyExportFileName())
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Palette.Accent,
+                        contentColor = Palette.OnAccent,
+                    ),
+                ) {
+                    Text("保存到文件…")
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { shareKey() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, Palette.Line),
+                ) {
+                    Text("分享", color = Palette.Ink)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("取消", color = Palette.Muted)
+                    }
                 }
             }
         }
     }
 }
 
-/** Vault entry point: create / unlock / unlocked grid. Locks on dispose. */
+/** Vault entry point: create / unlock / unlocked folders and entries. Locks on dispose. */
 @Composable
-fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: MediaRepository) {
+fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     val state = LocalAppState.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -225,33 +304,61 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
     var vaultExists by remember { mutableStateOf(store.hasVault()) }
     var localKey by remember { mutableStateOf(store.localKeyAvailable()) }
     var entries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
+    var folders by remember { mutableStateOf<List<VaultFolder>>(emptyList()) }
+    var currentFolderId by remember { mutableStateOf<String?>(null) }
+    val thumbnails = remember { VaultThumbnailCache() }
 
     // One-time post-creation export dialog.
     var createKeyText by remember { mutableStateOf<String?>(null) }
     var createKeyExported by remember { mutableStateOf(false) }
+    // Key text while the export dialog is open; never persisted or logged.
+    var keyExportText by remember { mutableStateOf<String?>(null) }
 
     var pendingDelete by remember { mutableStateOf<VaultEntry?>(null) }
-    var importState by remember { mutableStateOf<ExportState?>(null) }
-    var importJob by remember { mutableStateOf<Job?>(null) }
+    var pendingMove by remember { mutableStateOf<VaultEntry?>(null) }
+    var pendingMoveOut by remember { mutableStateOf<VaultEntry?>(null) }
+    var pendingFolderDelete by remember { mutableStateOf<VaultFolder?>(null) }
+    var pendingRename by remember { mutableStateOf<VaultFolder?>(null) }
+    var createFolderOpen by remember { mutableStateOf(false) }
 
-    // A SAF picker pauses our activity; do not treat that as "left the page".
+    // Keep the original after encrypting unless the user turns this off.
+    var deleteOriginal by remember { mutableStateOf(true) }
+    var importSourceOpen by remember { mutableStateOf(false) }
+
+    var libraryPickerOpen by remember { mutableStateOf(false) }
+    var libraryItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var libraryLoading by remember { mutableStateOf(false) }
+    var librarySelection by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    var pendingBackup by remember { mutableStateOf<File?>(null) }
+    var progressState by remember { mutableStateOf<VaultProgress?>(null) }
+    var progressJob by remember { mutableStateOf<Job?>(null) }
+
+    // A SAF picker or share chooser pauses our activity; do not treat that as
+    // "left the page" while it is in front.
     var awaitingPicker by remember { mutableStateOf(false) }
 
-    val keyExporter = rememberKeyExporter(
-        store = store,
-        snackbarHostState = snackbarHostState,
-        onExported = { createKeyExported = true },
-        onSafPicker = { awaitingPicker = it },
-    )
-
     suspend fun refresh() {
-        entries = runCatching { store.entries() }.getOrDefault(emptyList())
+        val loadedFolders = runCatching { store.folders() }.getOrDefault(emptyList())
+        val loadedEntries = runCatching { store.entries() }.getOrDefault(emptyList())
+        folders = loadedFolders
+        entries = loadedEntries
+        val open = currentFolderId
+        if (open != null && loadedFolders.none { it.id == open }) currentFolderId = null
         vaultExists = store.hasVault()
         localKey = store.localKeyAvailable()
     }
 
     LaunchedEffect(unlocked) {
-        if (unlocked) refresh()
+        if (unlocked) {
+            refresh()
+        } else {
+            entries = emptyList()
+            folders = emptyList()
+            currentFolderId = null
+            librarySelection = emptySet()
+            thumbnails.clear()
+        }
     }
 
     // Leaving the page locks the vault, except when moving straight into the
@@ -259,24 +366,54 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
     // settings, home, app close) zeroes the session and in-memory key.
     DisposableEffect(Unit) {
         onDispose {
+            thumbnails.clear()
             if (state.screen !is Screen.VaultPlayer) store.lock()
         }
     }
 
     // Backgrounding the page (home button, recents) locks it too, unless a
-    // system file picker is what pushed us out.
+    // system file picker or share chooser is what pushed us out. Coming back
+    // clears that exemption so the next background locks as usual.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP &&
-                !awaitingPicker &&
-                state.screen !is Screen.VaultPlayer
-            ) {
-                store.lock()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (!awaitingPicker && state.screen !is Screen.VaultPlayer) store.lock()
+                }
+                Lifecycle.Event.ON_RESUME -> awaitingPicker = false
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    suspend fun applyImportOutcome(outcome: ImportOutcome) {
+        if (outcome.added > 0) refresh()
+        snackbarHostState.showSnackbar(importMessage(outcome))
+    }
+
+    fun launchProgress(
+        initialLabel: String,
+        title: String,
+        work: suspend () -> Unit,
+    ) {
+        if (progressJob != null) return
+        val job = scope.launch {
+            progressState = VaultProgress(title, 0f, initialLabel)
+            try {
+                withContext(Dispatchers.IO) { work() }
+            } catch (e: CancellationException) {
+                // The user closed the dialog; the work stops at the next check.
+            } catch (t: Throwable) {
+                snackbarHostState.showSnackbar("操作失败，请重试")
+            } finally {
+                progressState = null
+                progressJob = null
+            }
+        }
+        progressJob = job
     }
 
     // SAF: replace / import a `.mymdkey` text file.
@@ -304,27 +441,195 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
     ) { uris ->
         awaitingPicker = false
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val job = scope.launch {
-            importState = ExportState(running = true, fraction = 0f, label = "正在加密 0/${uris.size}")
-            val outcome = withContext(Dispatchers.IO) {
-                encryptImports(context, uris, store) { done, total, fraction ->
-                    importState = ExportState(
-                        running = true,
-                        fraction = fraction,
-                        label = "正在加密 $done/$total",
-                    )
-                }
+        val folderId = currentFolderId
+        val removeSources = deleteOriginal
+        launchProgress("正在加密 0/${uris.size}", "正在加密") {
+            val outcome = importFromUris(
+                context = context,
+                uris = uris,
+                store = store,
+                folderId = folderId,
+                deleteOriginal = removeSources,
+                onProgress = { done, total, fraction ->
+                    progressState = VaultProgress("正在加密", fraction, "正在加密 $done/$total")
+                },
+            )
+            withContext(Dispatchers.Main) { applyImportOutcome(outcome) }
+        }
+    }
+
+    val backupSaveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(BACKUP_MIME),
+    ) { uri ->
+        awaitingPicker = false
+        val file = pendingBackup
+        if (uri == null || file == null) return@rememberLauncherForActivityResult
+        launchProgress("正在保存备份", "正在保存备份") {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = context.contentResolver.openOutputStream(uri)
+                        ?: return@runCatching false
+                    out.use { target ->
+                        file.inputStream().use { source -> source.copyTo(target) }
+                    }
+                    true
+                }.getOrDefault(false)
             }
-            importState = null
-            importJob = null
-            if (outcome.added > 0) refresh()
-            when {
-                outcome.error != null -> snackbarHostState.showSnackbar(outcome.error)
-                outcome.added > 0 -> snackbarHostState.showSnackbar("已加密 ${outcome.added} 个文件")
-                else -> snackbarHostState.showSnackbar("没有可加密的文件")
+            file.delete()
+            pendingBackup = null
+            withContext(Dispatchers.Main) {
+                snackbarHostState.showSnackbar(if (ok) "备份已保存" else "保存失败")
             }
         }
-        importJob = job
+    }
+
+    val backupShareLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        awaitingPicker = false
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        awaitingPicker = false
+        if (uri == null) return@rememberLauncherForActivityResult
+        launchProgress("正在导入备份", "正在导入备份") {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    AppDirs.ensure()
+                    val temp = File(
+                        AppDirs.work,
+                        "backup-import-${UUID.randomUUID().toString().replace("-", "")}.zip",
+                    )
+                    try {
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: throw IllegalStateException("unreadable backup")
+                        input.use { source ->
+                            temp.outputStream().use { target -> source.copyTo(target) }
+                        }
+                        VaultBackup(store).import(temp) { value ->
+                            progressState = VaultProgress(
+                                "正在导入备份",
+                                value.coerceIn(0f, 1f),
+                                "正在合并备份",
+                            )
+                        }
+                    } finally {
+                        temp.delete()
+                    }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                refresh()
+                outcome.onSuccess { added ->
+                    snackbarHostState.showSnackbar("已合并 $added 个条目")
+                }.onFailure { error ->
+                    if (error !is CancellationException) {
+                        val message = if (error is WrongCredentialsException) {
+                            VaultStore.MSG_BACKUP_KEY_MISMATCH
+                        } else {
+                            VaultStore.MSG_INVALID_BACKUP
+                        }
+                        snackbarHostState.showSnackbar(message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun startBackup() {
+        if (progressJob != null) return
+        val job = scope.launch {
+            progressState = VaultProgress("正在备份", 0f, "正在打包密文")
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    AppDirs.ensure()
+                    // Drop stale archives from earlier attempts before writing.
+                    AppDirs.work.listFiles()
+                        ?.filter { it.name.startsWith("MyMD-备份-") && it.name.endsWith(".zip") }
+                        ?.forEach { it.delete() }
+                    val target = File(AppDirs.work, backupFileName())
+                    VaultBackup(store).export(target) { value ->
+                        progressState = VaultProgress("正在备份", value, "正在打包密文")
+                    }
+                    target
+                }
+            }
+            progressState = null
+            progressJob = null
+            outcome.onSuccess { pendingBackup = it }
+                .onFailure { error ->
+                    if (error !is CancellationException) {
+                        snackbarHostState.showSnackbar("备份失败")
+                    }
+                }
+        }
+        progressJob = job
+    }
+
+    fun shareBackup(file: File) {
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull()
+        if (uri == null) {
+            scope.launch { snackbarHostState.showSnackbar("分享失败") }
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = BACKUP_MIME
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "MyMD 备份")
+            clipData = ClipData.newRawUri("MyMD backup", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "分享备份").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        pendingBackup = null
+        awaitingPicker = true
+        val launched = runCatching { backupShareLauncher.launch(chooser) }.isSuccess
+        if (!launched) {
+            awaitingPicker = false
+            scope.launch { snackbarHostState.showSnackbar("分享失败") }
+        }
+    }
+
+    fun moveOut(entry: VaultEntry) {
+        if (progressJob != null) return
+        val job = scope.launch {
+            progressState = VaultProgress("正在移出保险箱", 0f, "正在解密并移出")
+            val outcome = withContext(Dispatchers.IO) { runCatching { store.moveOut(entry) } }
+            progressState = null
+            progressJob = null
+            outcome.onSuccess { file ->
+                refresh()
+                val folder = if (entry.isVideo) "视频" else "照片"
+                snackbarHostState.showSnackbar("已移出到 $folder：${file.name}")
+            }.onFailure { error ->
+                if (error !is CancellationException) {
+                    snackbarHostState.showSnackbar("移出失败")
+                }
+            }
+        }
+        progressJob = job
+    }
+
+    fun openLibraryPicker() {
+        librarySelection = emptySet()
+        libraryPickerOpen = true
+        if (libraryLoading) return
+        scope.launch {
+            libraryLoading = true
+            libraryItems = withContext(Dispatchers.IO) {
+                repository.listVideos() + repository.listPhotos()
+            }
+            libraryLoading = false
+        }
+    }
+
+    BackHandler(enabled = unlocked && currentFolderId != null) {
+        currentFolderId = null
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -404,14 +709,36 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
                     },
                 )
                 else -> UnlockedVaultContent(
+                    store = store,
+                    folders = folders,
                     entries = entries,
-                    onImport = {
+                    currentFolderId = currentFolderId,
+                    thumbnails = thumbnails,
+                    onRoot = { currentFolderId = null },
+                    onOpenFolder = { currentFolderId = it.id },
+                    onRenameFolder = { pendingRename = it },
+                    onDeleteFolder = { pendingFolderDelete = it },
+                    onCreateFolder = { createFolderOpen = true },
+                    onImport = { importSourceOpen = true },
+                    onBackup = { startBackup() },
+                    onImportBackup = {
                         awaitingPicker = true
-                        importLauncher.launch(arrayOf("video/*", "image/*"))
+                        backupImportLauncher.launch(
+                            arrayOf("application/zip", "application/octet-stream"),
+                        )
                     },
-                    onExportKey = { keyExporter(null) },
-                    onOpen = { entry -> state.go(Screen.VaultPlayer(entry)) },
-                    onDelete = { entry -> pendingDelete = entry },
+                    onExportKey = {
+                        val text = store.exportKeyText()
+                        if (text == null) {
+                            scope.launch { snackbarHostState.showSnackbar("未加载密钥") }
+                        } else {
+                            keyExportText = text
+                        }
+                    },
+                    onOpenEntry = { entry -> state.go(Screen.VaultPlayer(entry)) },
+                    onMoveEntry = { pendingMove = it },
+                    onMoveOutEntry = { pendingMoveOut = it },
+                    onDeleteEntry = { pendingDelete = it },
                 )
             }
         }
@@ -434,8 +761,80 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
     createKeyText?.let { text ->
         CreateKeyDialog(
             exported = createKeyExported,
-            onExport = { keyExporter(text) },
+            onExport = { keyExportText = text },
             onDismiss = { if (createKeyExported) createKeyText = null },
+        )
+    }
+
+    keyExportText?.let { text ->
+        KeyExportDialog(
+            text = text,
+            snackbarHostState = snackbarHostState,
+            onDismiss = { keyExportText = null },
+            onExported = { createKeyExported = true },
+            onPickerActive = { awaitingPicker = it },
+        )
+    }
+
+    if (createFolderOpen) {
+        FolderNameDialog(
+            title = "新建文件夹",
+            confirmLabel = "创建",
+            onDismiss = { createFolderOpen = false },
+            onConfirm = { name ->
+                createFolderOpen = false
+                scope.launch {
+                    runCatching { store.createFolder(name) }
+                        .onFailure { snackbarHostState.showSnackbar("创建失败") }
+                    refresh()
+                }
+            },
+        )
+    }
+
+    pendingRename?.let { folder ->
+        FolderNameDialog(
+            title = "重命名文件夹",
+            confirmLabel = "保存",
+            initial = folder.name,
+            onDismiss = { pendingRename = null },
+            onConfirm = { name ->
+                pendingRename = null
+                scope.launch {
+                    runCatching { store.renameFolder(folder.id, name) }
+                        .onFailure { snackbarHostState.showSnackbar("重命名失败") }
+                    refresh()
+                }
+            },
+        )
+    }
+
+    pendingFolderDelete?.let { folder ->
+        val count = entries.count { it.folderId == folder.id }
+        AlertDialog(
+            onDismissRequest = { pendingFolderDelete = null },
+            containerColor = Palette.Surface,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("删除文件夹") },
+            text = { Text("将删除文件夹「${folder.name}」及其中 $count 个条目，无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingFolderDelete = null
+                    scope.launch {
+                        runCatching { store.deleteFolder(folder.id, deleteContents = true) }
+                            .onFailure { snackbarHostState.showSnackbar("删除失败") }
+                        refresh()
+                    }
+                }) {
+                    Text("删除", color = Palette.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingFolderDelete = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
         )
     }
 
@@ -467,13 +866,140 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
         )
     }
 
-    importState?.let { current ->
-        ExportDialog(
+    pendingMove?.let { target ->
+        MoveEntryDialog(
+            entry = target,
+            folders = folders,
+            onDismiss = { pendingMove = null },
+            onMove = { folderId ->
+                pendingMove = null
+                scope.launch {
+                    runCatching { store.moveEntry(target, folderId) }
+                        .onFailure { snackbarHostState.showSnackbar("移动失败") }
+                    refresh()
+                }
+            },
+        )
+    }
+
+    pendingMoveOut?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingMoveOut = null },
+            containerColor = Palette.Surface,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("移出保险箱") },
+            text = {
+                Text(
+                    "将解密「${target.alias}」到${if (target.isVideo) "视频" else "照片"}文件夹，" +
+                        "并从保险箱删除密文。失败时密文会保留。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingMoveOut = null
+                    moveOut(target)
+                }) {
+                    Text("移出", color = Palette.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMoveOut = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
+    pendingBackup?.let { file ->
+        BackupReadyDialog(
+            fileName = file.name,
+            onSave = {
+                awaitingPicker = true
+                backupSaveLauncher.launch(backupFileName())
+            },
+            onShare = { shareBackup(file) },
+            onDismiss = {
+                file.delete()
+                pendingBackup = null
+            },
+        )
+    }
+
+    if (importSourceOpen) {
+        ImportSourceSheet(
+            deleteOriginal = deleteOriginal,
+            onToggleDeleteOriginal = { deleteOriginal = it },
+            onFiles = {
+                importSourceOpen = false
+                awaitingPicker = true
+                importLauncher.launch(arrayOf("video/*", "image/*"))
+            },
+            onLibrary = {
+                importSourceOpen = false
+                openLibraryPicker()
+            },
+            onDismiss = { importSourceOpen = false },
+        )
+    }
+
+    if (libraryPickerOpen) {
+        LibraryPickerDialog(
+            items = libraryItems,
+            loading = libraryLoading,
+            selected = librarySelection,
+            deleteOriginal = deleteOriginal,
+            onToggleDeleteOriginal = { deleteOriginal = it },
+            onToggleItem = { item ->
+                val key = item.file.absolutePath
+                librarySelection = if (key in librarySelection) {
+                    librarySelection - key
+                } else {
+                    librarySelection + key
+                }
+            },
+            onSelectAll = {
+                librarySelection = if (librarySelection.size == libraryItems.size) {
+                    emptySet()
+                } else {
+                    libraryItems.map { it.file.absolutePath }.toSet()
+                }
+            },
+            onDismiss = {
+                libraryPickerOpen = false
+                librarySelection = emptySet()
+            },
+            onConfirm = {
+                val chosen = libraryItems.filter { it.file.absolutePath in librarySelection }
+                libraryPickerOpen = false
+                librarySelection = emptySet()
+                if (chosen.isEmpty()) return@LibraryPickerDialog
+                val folderId = currentFolderId
+                val removeSources = deleteOriginal
+                launchProgress("正在加密 0/${chosen.size}", "正在加密") {
+                    val outcome = importFromLibrary(
+                        items = chosen,
+                        store = store,
+                        repository = repository,
+                        folderId = folderId,
+                        deleteOriginal = removeSources,
+                        onProgress = { done, total, fraction ->
+                            progressState = VaultProgress("正在加密", fraction, "正在加密 $done/$total")
+                        },
+                    )
+                    withContext(Dispatchers.Main) { applyImportOutcome(outcome) }
+                }
+            },
+        )
+    }
+
+    progressState?.let { current ->
+        VaultProgressDialog(
             state = current,
             onCancel = {
-                importJob?.cancel()
-                importJob = null
-                importState = null
+                progressJob?.cancel()
+                progressJob = null
+                progressState = null
             },
         )
     }
@@ -713,7 +1239,7 @@ private fun LockedVaultContent(
             Switch(
                 checked = autoLoad,
                 onCheckedChange = onToggleAutoLoad,
-                colors = androidx.compose.material3.SwitchDefaults.colors(
+                colors = SwitchDefaults.colors(
                     checkedThumbColor = Palette.OnAccent,
                     checkedTrackColor = Palette.Accent,
                     uncheckedThumbColor = Palette.Muted,
@@ -794,152 +1320,1056 @@ private fun LockedVaultContent(
 
 @Composable
 private fun UnlockedVaultContent(
+    store: VaultStore,
+    folders: List<VaultFolder>,
     entries: List<VaultEntry>,
+    currentFolderId: String?,
+    thumbnails: VaultThumbnailCache,
+    onRoot: () -> Unit,
+    onOpenFolder: (VaultFolder) -> Unit,
+    onRenameFolder: (VaultFolder) -> Unit,
+    onDeleteFolder: (VaultFolder) -> Unit,
+    onCreateFolder: () -> Unit,
     onImport: () -> Unit,
+    onBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onExportKey: () -> Unit,
-    onOpen: (VaultEntry) -> Unit,
-    onDelete: (VaultEntry) -> Unit,
+    onOpenEntry: (VaultEntry) -> Unit,
+    onMoveEntry: (VaultEntry) -> Unit,
+    onMoveOutEntry: (VaultEntry) -> Unit,
+    onDeleteEntry: (VaultEntry) -> Unit,
 ) {
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Button(
-                onClick = onImport,
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Palette.Accent,
-                    contentColor = Palette.OnAccent,
-                ),
-            ) {
-                Text("加密导入")
+    val visibleFolders = if (currentFolderId == null) folders else emptyList()
+    val visibleEntries = entries
+        .filter { it.folderId == currentFolderId }
+        .sortedByDescending { it.addedAt }
+    val currentFolder = folders.firstOrNull { it.id == currentFolderId }
+    val isEmpty = visibleFolders.isEmpty() && visibleEntries.isEmpty()
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            VaultActionBar(
+                showFolderAction = currentFolderId == null,
+                onCreateFolder = onCreateFolder,
+                onBackup = onBackup,
+                onImportBackup = onImportBackup,
+                onExportKey = onExportKey,
+            )
+            if (currentFolder != null) {
+                VaultBreadcrumb(name = currentFolder.name, onRoot = onRoot)
             }
-            OutlinedButton(
-                onClick = onExportKey,
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, Palette.Line),
-            ) {
-                Text("导出密钥", color = Palette.Ink)
+            if (isEmpty) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = null,
+                        tint = Palette.Vault.copy(alpha = 0.6f),
+                        modifier = Modifier.size(44.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = if (currentFolderId == null) "保险箱还是空的" else "这个文件夹还是空的",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Palette.Ink,
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 2.dp,
+                        bottom = 120.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (visibleFolders.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            SectionLabel("文件夹")
+                        }
+                        items(visibleFolders, key = { "f:${it.id}" }) { folder ->
+                            FolderCard(
+                                folder = folder,
+                                count = entries.count { it.folderId == folder.id },
+                                onClick = { onOpenFolder(folder) },
+                                onRename = { onRenameFolder(folder) },
+                                onDelete = { onDeleteFolder(folder) },
+                            )
+                        }
+                        if (visibleEntries.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                SectionLabel("条目")
+                            }
+                        }
+                    }
+                    items(visibleEntries, key = { "e:${it.blobName}" }) { entry ->
+                        VaultCard(
+                            entry = entry,
+                            store = store,
+                            thumbnails = thumbnails,
+                            onClick = { onOpenEntry(entry) },
+                            onMove = { onMoveEntry(entry) },
+                            onMoveOut = { onMoveOutEntry(entry) },
+                            onDelete = { onDeleteEntry(entry) },
+                        )
+                    }
+                }
             }
         }
-        Spacer(Modifier.height(8.dp))
 
-        if (entries.isEmpty()) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = null,
-                    tint = Palette.Vault.copy(alpha = 0.6f),
-                    modifier = Modifier.size(44.dp),
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "保险箱还是空的",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = Palette.Ink,
-                )
+        AccentFab(
+            text = "加密导入",
+            icon = Icons.Filled.Add,
+            onClick = onImport,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        )
+    }
+}
+
+@Composable
+private fun VaultActionBar(
+    showFolderAction: Boolean,
+    onCreateFolder: () -> Unit,
+    onBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    onExportKey: () -> Unit,
+) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (showFolderAction) {
+            item {
+                ActionTile("新建文件夹", Icons.Filled.CreateNewFolder, onCreateFolder)
             }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .navigationBarsPadding(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+        }
+        item { ActionTile("备份", Icons.Filled.Backup, onBackup) }
+        item { ActionTile("导入备份", Icons.Filled.Restore, onImportBackup) }
+        item { ActionTile("导出密钥", Icons.Filled.Key, onExportKey) }
+    }
+}
+
+@Composable
+private fun ActionTile(label: String, icon: ImageVector, onClick: () -> Unit) {
+    GlassCard(
+        corner = 16.dp,
+        modifier = Modifier
+            .width(104.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Palette.Accent,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultBreadcrumb(name: String, onRoot: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(
+            onClick = onRoot,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+        ) {
+            Text("保险箱", color = Palette.Accent, style = MaterialTheme.typography.bodyMedium)
+        }
+        Text(
+            text = "/",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Text(
+            text = name,
+            color = Palette.Ink,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        color = Palette.Muted,
+        modifier = Modifier.padding(start = 2.dp, top = 4.dp, bottom = 2.dp),
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FolderCard(
+    folder: VaultFolder,
+    count: Int,
+    onClick: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuOpen by remember(folder.id) { mutableStateOf(false) }
+    Box {
+        GlassCard(
+            corner = 18.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true }),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                items(entries, key = { it.blobName }) { entry ->
-                    VaultCard(
-                        entry = entry,
-                        onClick = { onOpen(entry) },
-                        onLongClick = { onDelete(entry) },
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Palette.Vault.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Folder,
+                        contentDescription = null,
+                        tint = Palette.Vault,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = folder.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Palette.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "$count 个",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted,
+                    )
+                }
+                IconButton(
+                    onClick = { menuOpen = true },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "文件夹菜单",
+                        tint = Palette.Muted,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
+        }
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text("重命名", color = Palette.Ink) },
+                onClick = {
+                    menuOpen = false
+                    onRename()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("删除文件夹", color = Palette.Danger) },
+                onClick = {
+                    menuOpen = false
+                    onDelete()
+                },
+            )
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun VaultCard(entry: VaultEntry, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun VaultCard(
+    entry: VaultEntry,
+    store: VaultStore,
+    thumbnails: VaultThumbnailCache,
+    onClick: () -> Unit,
+    onMove: () -> Unit,
+    onMoveOut: () -> Unit,
+    onDelete: () -> Unit,
+    onTrim: (() -> Unit)? = null,
+    onMosaic: (() -> Unit)? = null,
+    onExtractAudio: (() -> Unit)? = null,
+    onExtractSilentVideo: (() -> Unit)? = null,
+) {
     val tint = if (entry.isVideo) Palette.Video else Palette.Photo
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(Palette.Surface)
-            .border(1.dp, Palette.Line, RoundedCornerShape(12.dp))
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            ),
-    ) {
-        Box(
+    var menuOpen by remember(entry.blobName) { mutableStateOf(false) }
+    var thumbnail by remember(entry.blobName) {
+        mutableStateOf(thumbnails.get(entry.blobName))
+    }
+
+    // Load only while this card is on screen. The cache holds at most 24.
+    LaunchedEffect(entry.blobName) {
+        if (thumbnail != null) return@LaunchedEffect
+        val loaded = loadVaultThumbnail(store, entry)
+        if (loaded != null) {
+            thumbnails.put(entry.blobName, loaded)
+            thumbnail = loaded
+        }
+    }
+
+    Box {
+        GlassCard(
+            corner = 18.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .background(tint.copy(alpha = 0.12f)),
-            contentAlignment = Alignment.Center,
+                .clip(RoundedCornerShape(18.dp))
+                .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true }),
         ) {
-            Icon(
-                imageVector = Icons.Filled.Lock,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(30.dp),
-            )
-            if (entry.isVideo && entry.durationMs > 0L) {
-                Text(
-                    text = formatDuration(entry.durationMs),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Ink,
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(tint.copy(alpha = 0.12f)),
+            ) {
+                val decoded = thumbnail
+                if (decoded != null) {
+                    Image(
+                        bitmap = decoded.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(30.dp),
+                    )
+                }
+                if (entry.isVideo && entry.durationMs > 0L) {
+                    Text(
+                        text = formatDuration(entry.durationMs),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Ink,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+                Box(
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.42f))
+                        .clickable { menuOpen = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "条目菜单",
+                        tint = Palette.Ink,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = Palette.Ink.copy(alpha = 0.75f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
                         .padding(6.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                        .size(14.dp),
                 )
             }
-            Icon(
-                imageVector = Icons.Filled.Lock,
-                contentDescription = null,
-                tint = Palette.Muted,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(14.dp),
-            )
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                    text = entry.alias,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = Palette.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "密文 · ${formatSize(entry.sizeBytes)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Text(
-                text = entry.alias,
-                style = MaterialTheme.typography.bodyLarge,
-                color = Palette.Ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text("播放", color = Palette.Ink) },
+                onClick = {
+                    menuOpen = false
+                    onClick()
+                },
             )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = "密文 · ${formatSize(entry.sizeBytes)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.Muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            onTrim?.let { action ->
+                DropdownMenuItem(
+                    text = { Text("剪辑", color = Palette.Ink) },
+                    onClick = {
+                        menuOpen = false
+                        action()
+                    },
+                )
+            }
+            onMosaic?.let { action ->
+                DropdownMenuItem(
+                    text = { Text("马赛克", color = Palette.Ink) },
+                    onClick = {
+                        menuOpen = false
+                        action()
+                    },
+                )
+            }
+            onExtractAudio?.let { action ->
+                DropdownMenuItem(
+                    text = { Text("提取音频", color = Palette.Ink) },
+                    onClick = {
+                        menuOpen = false
+                        action()
+                    },
+                )
+            }
+            onExtractSilentVideo?.let { action ->
+                DropdownMenuItem(
+                    text = { Text("提取无声视频", color = Palette.Ink) },
+                    onClick = {
+                        menuOpen = false
+                        action()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("移动到…", color = Palette.Ink) },
+                onClick = {
+                    menuOpen = false
+                    onMove()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("移出保险箱", color = Palette.Ink) },
+                onClick = {
+                    menuOpen = false
+                    onMoveOut()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("删除", color = Palette.Danger) },
+                onClick = {
+                    menuOpen = false
+                    onDelete()
+                },
             )
         }
     }
 }
 
 // ---- dialogs / fields ---------------------------------------------------
+
+@Composable
+private fun ImportSourceSheet(
+    deleteOriginal: Boolean,
+    onToggleDeleteOriginal: (Boolean) -> Unit,
+    onFiles: () -> Unit,
+    onLibrary: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        GlassCard(corner = 22.dp, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
+                Text(
+                    text = "加密导入",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Palette.Ink,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "选择来源，文件会加密后存入当前文件夹。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+                Spacer(Modifier.height(14.dp))
+                SourceOption(
+                    icon = Icons.Filled.FolderOpen,
+                    title = "从手机文件选择",
+                    subtitle = "系统文件选择器，可多选视频与图片",
+                    onClick = onFiles,
+                )
+                Spacer(Modifier.height(10.dp))
+                SourceOption(
+                    icon = Icons.Filled.PhotoLibrary,
+                    title = "从媒体库选择",
+                    subtitle = "MyMD 里的视频与照片",
+                    onClick = onLibrary,
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "加密后删除原文件",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.Ink,
+                        )
+                        Text(
+                            text = "原文件只在加密成功后删除",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                    }
+                    Switch(
+                        checked = deleteOriginal,
+                        onCheckedChange = onToggleDeleteOriginal,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Palette.OnAccent,
+                            checkedTrackColor = Palette.Accent,
+                            uncheckedThumbColor = Palette.Muted,
+                            uncheckedTrackColor = Palette.SurfaceHi,
+                        ),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceOption(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    GlassCard(
+        corner = 18.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Palette.Vault.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = Palette.Vault,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = Palette.Ink,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryPickerDialog(
+    items: List<MediaItem>,
+    loading: Boolean,
+    selected: Set<String>,
+    deleteOriginal: Boolean,
+    onToggleDeleteOriginal: (Boolean) -> Unit,
+    onToggleItem: (MediaItem) -> Unit,
+    onSelectAll: () -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val allSelected = items.isNotEmpty() && selected.size == items.size
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp, vertical = 48.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            GlassCard(corner = 22.dp, modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "从媒体库选择",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = Palette.Ink,
+                            )
+                            Text(
+                                text = "已选 ${selected.size} 个",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Palette.Muted,
+                            )
+                        }
+                        TextButton(onClick = onSelectAll, enabled = items.isNotEmpty()) {
+                            Text(
+                                text = if (allSelected) "取消全选" else "全选",
+                                color = Palette.Accent,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+
+                    Box(Modifier.weight(1f, fill = false)) {
+                        if (loading) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(color = Palette.Accent)
+                            }
+                        } else if (items.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "媒体库里还没有文件",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Palette.Muted,
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 340.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(items, key = { it.file.absolutePath }) { item ->
+                                    LibraryRow(
+                                        item = item,
+                                        checked = item.file.absolutePath in selected,
+                                        onToggle = { onToggleItem(item) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "加密后删除原文件",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Palette.Ink,
+                            )
+                            Text(
+                                text = "原文件只在加密成功后删除",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Palette.Muted,
+                            )
+                        }
+                        Switch(
+                            checked = deleteOriginal,
+                            onCheckedChange = onToggleDeleteOriginal,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Palette.OnAccent,
+                                checkedTrackColor = Palette.Accent,
+                                uncheckedThumbColor = Palette.Muted,
+                                uncheckedTrackColor = Palette.SurfaceHi,
+                            ),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = onDismiss) {
+                            Text("取消", color = Palette.Muted)
+                        }
+                        Button(
+                            onClick = onConfirm,
+                            enabled = selected.isNotEmpty(),
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Palette.Accent,
+                                contentColor = Palette.OnAccent,
+                                disabledContainerColor = Palette.SurfaceHi,
+                                disabledContentColor = Palette.Muted,
+                            ),
+                        ) {
+                            Text("加密导入 ${selected.size}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryRow(item: MediaItem, checked: Boolean, onToggle: () -> Unit) {
+    GlassCard(
+        corner = 16.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onToggle),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Palette.SurfaceHi),
+                contentAlignment = Alignment.Center,
+            ) {
+                val request = ImageRequest.Builder(LocalContext.current)
+                    .data(item.file)
+                    .apply { if (item.isVideo) videoFrameMillis(1000) }
+                    .build()
+                AsyncImage(
+                    model = request,
+                    imageLoader = LocalMediaImageLoader.current,
+                    contentDescription = item.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append(if (item.isVideo) "视频" else "照片")
+                        append(" · ")
+                        append(formatSize(item.sizeBytes))
+                        if (item.isVideo && item.durationMs > 0L) {
+                            append(" · ")
+                            append(formatDuration(item.durationMs))
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        }
+    }
+}
+
+@Composable
+private fun MoveEntryDialog(
+    entry: VaultEntry,
+    folders: List<VaultFolder>,
+    onDismiss: () -> Unit,
+    onMove: (String?) -> Unit,
+) {
+    val targets = folders.filter { it.id != entry.folderId }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.Surface,
+        titleContentColor = Palette.Ink,
+        textContentColor = Palette.Muted,
+        title = { Text("移动到…") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (entry.folderId != null) {
+                    TextButton(
+                        onClick = { onMove(null) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                    ) {
+                        Text("保险箱根目录", color = Palette.Ink)
+                    }
+                }
+                if (targets.isEmpty()) {
+                    Text(
+                        text = if (entry.folderId == null) "还没有文件夹，先新建一个。" else "没有其它文件夹。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted,
+                    )
+                } else {
+                    targets.forEach { folder ->
+                        TextButton(
+                            onClick = { onMove(folder.id) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                        ) {
+                            Text(folder.name, color = Palette.Ink)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = Palette.Muted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun FolderNameDialog(
+    title: String,
+    confirmLabel: String,
+    initial: String = "",
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember(title) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.Surface,
+        titleContentColor = Palette.Ink,
+        textContentColor = Palette.Muted,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("文件夹名称", color = Palette.Muted) },
+                shape = RoundedCornerShape(10.dp),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(name.trim()) },
+                enabled = name.isNotBlank(),
+            ) {
+                Text(confirmLabel, color = Palette.Accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = Palette.Muted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun BackupReadyDialog(
+    fileName: String,
+    onSave: () -> Unit,
+    onShare: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        GlassCard(corner = 22.dp, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
+                Text(
+                    text = "备份已生成",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Palette.Ink,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "$fileName · 只包含密文与加密索引",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = onSave,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Palette.Accent,
+                        contentColor = Palette.OnAccent,
+                    ),
+                ) {
+                    Text("保存到文件…")
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onShare,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, Palette.Line),
+                ) {
+                    Text("分享", color = Palette.Ink)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultProgressDialog(state: VaultProgress, onCancel: () -> Unit) {
+    val fraction = state.fraction.coerceIn(0f, 1f)
+    Dialog(
+        onDismissRequest = { },
+        properties = DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = Palette.Surface,
+            border = BorderStroke(1.dp, Palette.Line),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+            ) {
+                Text(
+                    text = state.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Palette.Ink,
+                )
+                Spacer(Modifier.height(16.dp))
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = Palette.Accent,
+                    trackColor = Palette.Line,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = state.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "${(fraction * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Ink,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onCancel) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun CreateKeyDialog(exported: Boolean, onExport: () -> Unit, onDismiss: () -> Unit) {
@@ -1099,9 +2529,117 @@ private fun ErrorText(text: String) {
     )
 }
 
+// ---- thumbnails ---------------------------------------------------------
+
+/** Bounded in-memory LRU of decrypted previews; only alive while unlocked. */
+private class VaultThumbnailCache {
+    private val entries = object : LinkedHashMap<String, Bitmap>(CACHE_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
+            size > CACHE_SIZE
+    }
+
+    @Synchronized
+    fun get(key: String): Bitmap? = entries[key]
+
+    @Synchronized
+    fun put(key: String, bitmap: Bitmap) {
+        entries[key] = bitmap
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+
+    private companion object {
+        const val CACHE_SIZE = THUMB_CACHE_SIZE
+    }
+}
+
+/**
+ * Decrypts one entry into a temp file under work/, decodes a <=256 px preview
+ *, and always deletes the temp. Returns null for locked vaults, oversized
+ * entries, undecodable media, or after the vault locks mid-load.
+ */
+private suspend fun loadVaultThumbnail(store: VaultStore, entry: VaultEntry): Bitmap? =
+    withContext(Dispatchers.IO) {
+        if (entry.sizeBytes > THUMB_MAX_BYTES || store.session == null) {
+            return@withContext null
+        }
+        val temp = File(
+            AppDirs.work,
+            "thumb-${UUID.randomUUID().toString().replace("-", "")}",
+        )
+        try {
+            store.decryptTo(entry, temp)
+            if (store.session == null) return@withContext null
+            if (entry.isVideo) decodeVideoThumb(temp) else decodeImageThumb(temp)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            null
+        } finally {
+            temp.delete()
+        }
+    }
+
+private fun decodeImageThumb(file: File): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    val longest = max(bounds.outWidth, bounds.outHeight)
+    while (longest / sample > THUMB_MAX_PX) sample *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val decoded = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+    return scaleDown(decoded, THUMB_MAX_PX)
+}
+
+private fun decodeVideoThumb(file: File): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(file.absolutePath)
+        val frame = retriever.getFrameAtTime(1_000_000L) ?: return null
+        scaleDown(frame, THUMB_MAX_PX)
+    } catch (t: Throwable) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+private fun scaleDown(bitmap: Bitmap, maxPx: Int): Bitmap {
+    val longest = max(bitmap.width, bitmap.height)
+    if (longest <= maxPx) return bitmap
+    val scale = maxPx.toFloat() / longest
+    val width = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+    val height = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+    val scaled = Bitmap.createScaledBitmap(bitmap, width, height, true)
+    if (scaled !== bitmap) bitmap.recycle()
+    return scaled
+}
+
 // ---- helpers ------------------------------------------------------------
 
-private class ImportOutcome(val added: Int, val error: String?)
+private class VaultProgress(
+    val title: String,
+    val fraction: Float,
+    val label: String,
+)
+
+private class ImportOutcome(
+    val added: Int,
+    val error: String?,
+    val notDeleted: Int = 0,
+)
+
+private fun importMessage(outcome: ImportOutcome): String = when {
+    outcome.added > 0 && outcome.notDeleted > 0 ->
+        "已加密 ${outcome.added} 个文件，${outcome.notDeleted} 个原文件未能删除"
+    outcome.added > 0 -> "已加密 ${outcome.added} 个文件"
+    outcome.error != null -> outcome.error
+    else -> "没有可加密的文件"
+}
 
 /** Reads a SAF document as UTF-8 text, or null if it cannot be read. */
 private fun readTextDocument(context: Context, uri: Uri): String? = runCatching {
@@ -1123,23 +2661,42 @@ private fun displayNameOf(context: Context, uri: Uri): String? = runCatching {
         }
 }.getOrNull()?.takeIf { it.isNotBlank() }
 
+/** Best-effort delete of the picked document after a successful encrypt. */
+private fun deleteSafDocument(context: Context, uri: Uri): Boolean = runCatching {
+    DocumentsContract.deleteDocument(context.contentResolver, uri)
+}.getOrDefault(false)
+
+private val VIDEO_EXTENSIONS = setOf(
+    "mp4", "mkv", "mov", "webm", "m4v", "avi", "3gp", "ts",
+)
+
+private fun isVideoName(name: String?): Boolean =
+    name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) in VIDEO_EXTENSIONS
+
 /**
  * Copies each SAF URI into a scratch file under [AppDirs.work], encrypts it,
- * then deletes the scratch. Runs on IO. Reports `done`/`total` plus an overall
- * fraction for the progress dialog. Source names never reach the index.
+ * then deletes the scratch and — only after the entry is committed — the
+ * source document when requested. Runs on IO. Source names reach only the
+ * encrypted metadata, never the index or logs.
  */
-private suspend fun encryptImports(
+private suspend fun importFromUris(
     context: Context,
     uris: List<Uri>,
     store: VaultStore,
+    folderId: String?,
+    deleteOriginal: Boolean,
     onProgress: (done: Int, total: Int, fraction: Float) -> Unit,
 ): ImportOutcome {
+    AppDirs.ensure()
     var added = 0
     var lastError: String? = null
+    var notDeleted = 0
     for ((index, uri) in uris.withIndex()) {
+        currentCoroutineContext().ensureActive()
         val mime = context.contentResolver.getType(uri).orEmpty()
-        val isVideo = mime.startsWith("video/")
         val originalName = displayNameOf(context, uri)
+        val isVideo = mime.startsWith("video/") ||
+            (mime.isEmpty() && isVideoName(originalName))
         val extension = originalName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() && it.length <= 8 }
             ?: if (isVideo) "mp4" else "jpg"
@@ -1155,11 +2712,21 @@ private suspend fun encryptImports(
                 input.use { source ->
                     scratch.outputStream().use { output -> source.copyTo(output) }
                 }
-                store.add(scratch, isVideo, onProgress = { value ->
-                    val fraction = (index + value.coerceIn(0f, 1f)) / uris.size.toFloat()
-                    onProgress(index + 1, uris.size, fraction)
-                })
+                store.add(
+                    source = scratch,
+                    isVideo = isVideo,
+                    folderId = folderId,
+                    displayName = originalName,
+                    onProgress = { value ->
+                        val fraction =
+                            (index + value.coerceIn(0f, 1f)) / uris.size.toFloat()
+                        onProgress(index + 1, uris.size, fraction)
+                    },
+                )
                 added += 1
+                if (deleteOriginal && !deleteSafDocument(context, uri)) {
+                    notDeleted += 1
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -1168,6 +2735,50 @@ private suspend fun encryptImports(
         } finally {
             scratch.delete()
         }
+        onProgress(index + 1, uris.size, (index + 1f) / uris.size.toFloat())
     }
-    return ImportOutcome(added, lastError)
+    return ImportOutcome(added, lastError, notDeleted)
+}
+
+/**
+ * Encrypts items that already live in the app's media dirs, then deletes the
+ * plaintext with [MediaRepository.delete] only after each entry is committed.
+ */
+private suspend fun importFromLibrary(
+    items: List<MediaItem>,
+    store: VaultStore,
+    repository: MediaRepository,
+    folderId: String?,
+    deleteOriginal: Boolean,
+    onProgress: (done: Int, total: Int, fraction: Float) -> Unit,
+): ImportOutcome {
+    var added = 0
+    var lastError: String? = null
+    var notDeleted = 0
+    for ((index, item) in items.withIndex()) {
+        currentCoroutineContext().ensureActive()
+        try {
+            store.add(
+                source = item.file,
+                isVideo = item.isVideo,
+                folderId = folderId,
+                displayName = item.name,
+                onProgress = { value ->
+                    val fraction =
+                        (index + value.coerceIn(0f, 1f)) / items.size.toFloat()
+                    onProgress(index + 1, items.size, fraction)
+                },
+            )
+            added += 1
+            if (deleteOriginal && !runCatching { repository.delete(item) }.isSuccess) {
+                notDeleted += 1
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            lastError = "加密失败，请重试"
+        }
+        onProgress(index + 1, items.size, (index + 1f) / items.size.toFloat())
+    }
+    return ImportOutcome(added, lastError, notDeleted)
 }

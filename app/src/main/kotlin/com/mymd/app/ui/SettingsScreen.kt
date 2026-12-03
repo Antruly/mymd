@@ -86,6 +86,7 @@ fun SettingsScreen(store: VaultStore) {
 
     var taps by remember { mutableIntStateOf(0) }
     var firstTapAt by remember { mutableLongStateOf(0L) }
+    var keyExportText by remember { mutableStateOf<String?>(null) }
 
 
     fun openVault() {
@@ -181,6 +182,19 @@ fun SettingsScreen(store: VaultStore) {
                 )
                 Spacer(Modifier.height(4.dp))
                 SettingRow(
+                    icon = Icons.Filled.Key,
+                    title = "导出密钥",
+                    value = "保存为文件或分享到其它应用",
+                    onClick = {
+                        val text = store.exportKeyText()
+                        if (text == null) {
+                            scope.launch { snackbarHostState.showSnackbar("未加载密钥") }
+                        } else {
+                            keyExportText = text
+                        }
+                    },
+                )
+                SettingRow(
                     icon = Icons.Filled.Info,
                     title = "版本",
                     value = APP_VERSION,
@@ -204,6 +218,13 @@ fun SettingsScreen(store: VaultStore) {
         }
     }
 
+    keyExportText?.let { text ->
+        KeyExportDialog(
+            text = text,
+            snackbarHostState = snackbarHostState,
+            onDismiss = { keyExportText = null },
+        )
+    }
 }
 
 /** One settings line; supports tap and long-press, with an optional trailing slot. */

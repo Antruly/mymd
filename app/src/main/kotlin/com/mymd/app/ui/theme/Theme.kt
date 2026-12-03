@@ -14,20 +14,25 @@ import androidx.compose.ui.unit.sp
 
 /** SPEC §6 palette, shared with the launcher icon. */
 object Palette {
-    val Canvas = Color(0xFF0B1220)
-    val Surface = Color(0xFF15223A)
+    val Canvas = Color(0xFF060A12)
+    val CanvasDeep = Color(0xFF080D18)
+    val Surface = Color(0xFF16233A)
     val SurfaceHi = Color(0xFF1C2C49)
-    val Line = Color(0xFF2F4260)
+    val Line = Color(0x16FFFFFF)
     val Ink = Color(0xFFECF4FF)
-    val Muted = Color(0xFFA8B6CC)
+    val Muted = Color(0xFF93A4BE)
     val Accent = Color(0xFF3BE8C8)
-    val OnAccent = Color(0xFF04241F)
+    val Accent2 = Color(0xFF1FBFA6)
+    val Blue = Color(0xFF7EA6FF)
+    val Warm = Color(0xFFFFC178)
+    val Violet = Color(0xFFC2A7FF)
+    val OnAccent = Color(0xFF03241F)
     val Danger = Color(0xFFFF8F87)
 
     val Video = Accent
-    val Photo = Color(0xFF7FB2FF)
-    val Audio = Color(0xFFF5B971)
-    val Vault = Color(0xFFC9A2FF)
+    val Photo = Blue
+    val Audio = Warm
+    val Vault = Violet
 }
 
 private val MyMDColors = darkColorScheme(
@@ -48,32 +53,58 @@ private val MyMDColors = darkColorScheme(
     onPrimary = Palette.OnAccent,
     primaryContainer = Palette.SurfaceHi,
     onPrimaryContainer = Palette.Ink,
-    secondary = Palette.Muted,
+    secondary = Palette.Blue,
     onSecondary = Palette.Canvas,
     secondaryContainer = Palette.SurfaceHi,
     onSecondaryContainer = Palette.Ink,
-    tertiary = Palette.Vault,
+    tertiary = Palette.Violet,
     onTertiary = Palette.Canvas,
     error = Palette.Danger,
     onError = Palette.Canvas,
     scrim = Color.Black,
 )
 
+/** 22dp big card, 18dp medium card, 16dp row card, 14dp icon block / thumbnail. */
 private val MyMDShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    extraSmall = RoundedCornerShape(14.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(22.dp),
 )
 
 private val MyMDTypography = Typography(
-    titleLarge = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Medium),
-    titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Medium),
-    bodyLarge = TextStyle(fontSize = 14.sp),
-    bodyMedium = TextStyle(fontSize = 14.sp),
-    bodySmall = TextStyle(fontSize = 12.sp),
-    labelLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+    headlineLarge = TextStyle(
+        fontSize = 27.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.5).sp,
+    ),
+    headlineMedium = TextStyle(
+        fontSize = 22.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.3).sp,
+    ),
+    titleLarge = TextStyle(
+        fontSize = 20.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.2).sp,
+    ),
+    titleMedium = TextStyle(
+        fontSize = 16.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = (-0.1).sp,
+    ),
+    titleSmall = TextStyle(
+        fontSize = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.2.sp,
+    ),
+    bodyLarge = TextStyle(fontSize = 14.sp, letterSpacing = 0.sp),
+    bodyMedium = TextStyle(fontSize = 13.sp, letterSpacing = 0.sp),
+    bodySmall = TextStyle(fontSize = 12.sp, letterSpacing = 0.1.sp),
+    labelLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+    labelMedium = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp),
+    labelSmall = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp),
 )
 
 @Composable

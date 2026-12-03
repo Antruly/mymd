@@ -33,3 +33,20 @@ fun formatDuration(ms: Long): String {
 /** "2026-12-03 14:05". */
 fun formatDate(epochMs: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(epochMs))
+
+/** "刚刚", "3 分钟前", "1 小时前", "昨天", "3 天前". */
+fun formatRelative(epochMs: Long, now: Long = System.currentTimeMillis()): String {
+    val delta = (now - epochMs).coerceAtLeast(0L)
+    val minutes = delta / 60_000L
+    val hours = delta / 3_600_000L
+    val days = delta / 86_400_000L
+    return when {
+        minutes < 1L -> "刚刚"
+        minutes < 60L -> "$minutes 分钟前"
+        hours < 24L -> "$hours 小时前"
+        days == 1L -> "昨天"
+        days < 30L -> "$days 天前"
+        days < 365L -> "${days / 30L} 个月前"
+        else -> "${days / 365L} 年前"
+    }
+}

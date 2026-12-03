@@ -14,6 +14,12 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
+        buildConfigField("String", "REPO_OWNER", "\"Antruly\"")
+        buildConfigField("String", "REPO_NAME", "\"mymd\"")
+        buildConfigField("String", "REPO_URL", "\"https://github.com/Antruly/mymd\"")
+        buildConfigField("String", "RELEASES_API", "\"https://api.github.com/repos/Antruly/mymd/releases/latest\"")
+        buildConfigField("String", "RELEASES_PAGE", "\"https://github.com/Antruly/mymd/releases\"")
+
         // arm64 for phones, x86_64 for the local emulator. ffmpeg-kit ships both.
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

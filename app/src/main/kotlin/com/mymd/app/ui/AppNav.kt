@@ -19,6 +19,7 @@ sealed interface Screen {
     data class Mosaic(val item: MediaItem) : Screen
     data object Vault : Screen
     data object Settings : Screen
+    data object About : Screen
 }
 
 /** Minimal hand-rolled back stack; no navigation library needed for this app. */

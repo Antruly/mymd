@@ -25,6 +25,7 @@ import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.VaultStore
 import com.mymd.app.ui.AppState
+import com.mymd.app.ui.AboutScreen
 import com.mymd.app.ui.FolderScreen
 import com.mymd.app.ui.HomeScreen
 import com.mymd.app.ui.LocalAppState
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
                                 themeMode = themeMode,
                                 onThemeChange = { themeMode = it },
                             )
+                            Screen.About -> AboutScreen()
                         }
                     }
                 }

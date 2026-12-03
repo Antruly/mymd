@@ -212,6 +212,12 @@ fun SettingsScreen(
                 )
                 SettingRow(
                     icon = Icons.Filled.Info,
+                    title = "关于",
+                    value = "版本、仓库与更新",
+                    onClick = { state.go(Screen.About) },
+                )
+                SettingRow(
+                    icon = Icons.Filled.Info,
                     title = "版本",
                     value = APP_VERSION,
                     onClick = { registerVersionTap() },

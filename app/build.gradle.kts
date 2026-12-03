@@ -26,12 +26,16 @@ android {
         }
     }
 
+    // The release keystore is git-ignored; CI builds without it and falls back to
+    // the standard debug signing so unit tests and debug APKs still build.
+    val mymdKeystore = file(System.getenv("MYMD_KEYSTORE") ?: "keystore/mymd-release.jks")
+
     signingConfigs {
-        create("mymd") {
+        if (mymdKeystore.exists()) create("mymd") {
             // CI writes app/keystore/mymd-release.jks from a secret and passes the
             // passwords through env vars; local builds fall back to the checked-out
             // (git-ignored) keystore so every release keeps the same signature.
-            storeFile = file(System.getenv("MYMD_KEYSTORE") ?: "keystore/mymd-release.jks")
+            storeFile = mymdKeystore
             storePassword = System.getenv("MYMD_STORE_PASSWORD") ?: "mymd-release"
             keyAlias = System.getenv("MYMD_KEY_ALIAS") ?: "mymd"
             keyPassword = System.getenv("MYMD_KEY_PASSWORD") ?: "mymd-release"
@@ -40,11 +44,11 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("mymd")
+            signingConfig = signingConfigs.findByName("mymd")
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("mymd")
+            signingConfig = signingConfigs.findByName("mymd")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

@@ -3,6 +3,7 @@ package com.mymd.app.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.webkit.MimeTypeMap
+import com.mymd.app.crypto.LocalKeyVault
 import com.mymd.app.crypto.VaultCrypto
 import com.mymd.app.crypto.VaultMeta
 import com.mymd.app.crypto.VaultReader
@@ -30,10 +31,11 @@ import java.util.Base64
 import java.util.Locale
 
 /**
- * Encrypted vault storage: master key in SharedPreferences, blobs and the
- * entry index under [AppDirs.vault]. The master key never leaves this class;
- * key text is only produced by [createVault] / [exportKeyText] for the user
- * to back up. Nothing here logs key or password material.
+ * Encrypted vault storage: master key wrapped by [LocalKeyVault] in
+ * SharedPreferences, blobs and the entry index under [AppDirs.vault]. The
+ * master key in wrapped form never leaves this class; key text is only
+ * produced by [createVault] / [exportKeyText] for the user to back up.
+ * Nothing here logs key or password material.
  */
 class VaultStore(private val context: Context) {
 
@@ -55,30 +57,62 @@ class VaultStore(private val context: Context) {
     @Volatile
     private var sessionState: Session? = null
 
+    /** Unwrapped master key kept only while unlocked; zeroed by [lock]. */
+    @Volatile
+    private var masterState: ByteArray? = null
+
     val session: Session? get() = sessionState
 
     // ---- key / vault state ----------------------------------------------
 
-    fun hasMasterKey(): Boolean = masterKeyFromPrefs() != null
+    /** True when a wrapped master key exists and the keystore can unwrap it. */
+    fun hasMasterKey(): Boolean {
+        val master = masterKeyFromPrefs() ?: return false
+        Arrays.fill(master, 0)
+        return true
+    }
+
+    /** Local auto-load is available exactly when the wrapped key is readable. */
+    fun localKeyAvailable(): Boolean = hasMasterKey()
 
     fun hasVault(): Boolean = canaryFile().isFile
+
+    /** Drops the wrapped key so the next launch needs a manual import. */
+    fun clearLocalKey() {
+        prefs.edit()
+            .remove(KEY_MASTER_WRAPPED)
+            .remove(KEY_MASTER_B64)
+            .commit()
+    }
+
+    /**
+     * Toggles the local auto-load copy. Disabling deletes the wrapped key;
+     * enabling re-wraps the in-memory master and is a no-op while locked.
+     */
+    fun setLocalKeyEnabled(enabled: Boolean) {
+        if (!enabled) {
+            clearLocalKey()
+            return
+        }
+        val master = masterState ?: return
+        storeMaster(master)
+    }
 
     /**
      * Creates a fresh vault: new master key, canary sealed with the password
      * KEK. Returns the key text for immediate export and leaves the vault
-     * unlocked with that same KEK.
+     * unlocked with that same KEK. The master is also wrapped and stored for
+     * auto-load.
      */
     fun createVault(password: CharArray): String {
         AppDirs.ensure()
         val master = VaultCrypto.newMasterKey()
         try {
-            if (!prefs.edit().putString(KEY_MASTER_B64, encode(master)).commit()) {
-                throw IOException("could not store master key")
-            }
+            storeMaster(master)
             val kek = VaultCrypto.deriveKek(master, password)
             try {
                 writeCanary(kek)
-                setSession(kek)
+                setSession(kek, master)
             } catch (t: Throwable) {
                 Arrays.fill(kek, 0)
                 throw t
@@ -90,15 +124,15 @@ class VaultStore(private val context: Context) {
     }
 
     /**
-     * Replaces the stored master key. Accepts the exported `MYMD-KEY-1:...`
-     * text or raw padded Base64 of the 32-byte key. Returns false when the
-     * text cannot be decoded. Any live session is dropped because its KEK was
-     * derived from the old key.
+     * Replaces the stored master key with the one in [text]. Accepts the
+     * exported `MYMD-KEY-1:...` text or raw padded Base64 of the 32-byte key.
+     * Returns false when the text cannot be decoded or wrapped. Any live
+     * session is dropped because its KEK was derived from the old key.
      */
     fun importKeyText(text: String): Boolean {
         val master = decodeKeyText(text) ?: return false
         try {
-            if (!prefs.edit().putString(KEY_MASTER_B64, encode(master)).commit()) return false
+            if (!storeMaster(master)) return false
             lock()
             return true
         } finally {
@@ -106,8 +140,10 @@ class VaultStore(private val context: Context) {
         }
     }
 
+    /** Key text for the export flow, or null when no key is loaded. */
     fun exportKeyText(): String? {
-        val master = masterKeyFromPrefs() ?: return null
+        val current = masterState
+        val master = current?.copyOf() ?: masterKeyFromPrefs() ?: return null
         return try {
             VaultCrypto.encodeKeyText(master)
         } finally {
@@ -115,37 +151,43 @@ class VaultStore(private val context: Context) {
         }
     }
 
-    /** Verifies the canary with password-derived KEK; throws [WrongCredentialsException]. */
-    suspend fun unlock(password: CharArray) = withContext(Dispatchers.IO) {
-        val master = masterKeyFromPrefs()
-            ?: throw WrongCredentialsException()
-        val canary = canaryFile()
-        if (!canary.isFile) {
-            Arrays.fill(master, 0)
-            throw WrongCredentialsException()
-        }
-        val kek = try {
-            VaultCrypto.deriveKek(master, password)
-        } finally {
-            Arrays.fill(master, 0)
-        }
-        try {
-            // VaultReader verifies wrappedKey + meta and zeroes the copy it owns.
-            VaultReader(canary, kek.copyOf()).use { reader ->
-                if (reader.plainSize != CANARY_PLAIN_SIZE.toLong()) throw WrongCredentialsException()
+    /**
+     * Verifies the canary with the password-derived KEK. [keyText] imports a
+     * key first; null uses the locally wrapped key. Throws
+     * [WrongCredentialsException] when no key is loaded or the check fails.
+     */
+    suspend fun unlockWithKey(keyText: String?, password: CharArray) = withContext(Dispatchers.IO) {
+        if (keyText != null) {
+            val master = decodeKeyText(keyText)
+                ?: throw WrongCredentialsException("密钥文件无效")
+            try {
+                storeMaster(master)
+                unlockWithMaster(master, password)
+            } finally {
+                Arrays.fill(master, 0)
             }
-        } catch (t: Throwable) {
-            Arrays.fill(kek, 0)
-            throw t
+        } else {
+            val master = masterKeyFromPrefs()
+                ?: throw WrongCredentialsException("未加载密钥")
+            try {
+                unlockWithMaster(master, password)
+            } finally {
+                Arrays.fill(master, 0)
+            }
         }
-        setSession(kek)
     }
+
+    /** Verifies the canary with the locally wrapped key and [password]. */
+    suspend fun unlock(password: CharArray) = unlockWithKey(null, password)
 
     fun lock() {
         val old = sessionState
         sessionState = null
+        val oldMaster = masterState
+        masterState = null
         _unlocked.value = false
         old?.let { Arrays.fill(it.kek, 0) }
+        oldMaster?.let { Arrays.fill(it, 0) }
     }
 
     // ---- entries ---------------------------------------------------------
@@ -257,24 +299,66 @@ class VaultStore(private val context: Context) {
     }
 
     @Synchronized
-    private fun setSession(kek: ByteArray) {
+    private fun setSession(kek: ByteArray, master: ByteArray) {
         sessionState?.let { Arrays.fill(it.kek, 0) }
+        masterState?.let { Arrays.fill(it, 0) }
         sessionState = Session(kek)
+        masterState = master.copyOf()
         _unlocked.value = true
     }
 
+    /** Derives the KEK from [master] and verifies it against the canary. */
+    private fun unlockWithMaster(master: ByteArray, password: CharArray) {
+        val canary = canaryFile()
+        if (!canary.isFile) throw WrongCredentialsException()
+        val kek = VaultCrypto.deriveKek(master, password)
+        try {
+            // VaultReader verifies wrappedKey + meta and zeroes the copy it owns.
+            VaultReader(canary, kek.copyOf()).use { reader ->
+                if (reader.plainSize != CANARY_PLAIN_SIZE.toLong()) {
+                    throw WrongCredentialsException()
+                }
+            }
+        } catch (t: Throwable) {
+            Arrays.fill(kek, 0)
+            throw t
+        }
+        setSession(kek, master)
+    }
+
+    /**
+     * Wraps [master] with the keystore key and commits it. Returns false when
+     * the keystore is unavailable or the commit fails.
+     */
+    private fun storeMaster(master: ByteArray): Boolean {
+        val wrapped = LocalKeyVault.wrap(master) ?: return false
+        return prefs.edit()
+            .putString(KEY_MASTER_WRAPPED, wrapped)
+            .remove(KEY_MASTER_B64)
+            .commit()
+    }
+
+    /**
+     * Unwraps the stored master key. Migrates a legacy plaintext `master_b64`
+     * to the wrapped form on first read; null means "no key available".
+     */
     private fun masterKeyFromPrefs(): ByteArray? {
-        val stored = prefs.getString(KEY_MASTER_B64, null)?.trim() ?: return null
-        if (stored.isEmpty()) return null
-        return try {
-            Base64.getDecoder().decode(stored).takeIf { it.size == 32 }
+        prefs.getString(KEY_MASTER_WRAPPED, null)?.let { wrapped ->
+            return LocalKeyVault.unwrap(wrapped)?.takeIf { it.size == MASTER_SIZE }
+        }
+        val legacy = prefs.getString(KEY_MASTER_B64, null)?.trim()
+        if (legacy.isNullOrEmpty()) return null
+        val decoded = try {
+            Base64.getDecoder().decode(legacy)
         } catch (e: IllegalArgumentException) {
             null
         }
+        // A malformed legacy value is dropped; the user must import instead.
+        prefs.edit().remove(KEY_MASTER_B64).commit()
+        if (decoded == null || decoded.size != MASTER_SIZE) return null
+        if (!storeMaster(decoded)) return null
+        return decoded
     }
-
-    private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
-
     private fun decodeKeyText(text: String): ByteArray? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
@@ -442,7 +526,9 @@ class VaultStore(private val context: Context) {
 
     private companion object {
         const val PREFS_NAME = "vault"
+        const val KEY_MASTER_WRAPPED = "master_wrapped"
         const val KEY_MASTER_B64 = "master_b64"
+        const val MASTER_SIZE = 32
         const val CANARY_NAME = "canary"
         const val CANARY_PLAIN_SIZE = 32
         const val INDEX_NAME = "index.json"

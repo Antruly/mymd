@@ -12,6 +12,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -175,6 +176,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     // finished state is recorded against it so the whole drag is one undo step.
     var editBaseline by remember { mutableStateOf<Project?>(null) }
     var trimDialog by remember { mutableStateOf<TrimDialogState?>(null) }
+    var showPlaybackStats by remember { mutableStateOf(false) }
 
     suspend fun loadProject() {
         loading = true
@@ -482,12 +484,18 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             Transport(
                 playing = playback.playing,
                 playheadMs = playback.playheadMs,
-                totalMs = current.durationMs(),
+                totalMs = TimelineMap(current).endMs,
                 frameMs = (1000f / current.fps.coerceAtLeast(1)).roundToLong(),
+                loop = playback.loop,
                 onToggle = { playback.toggle(current) },
                 onStep = { delta ->
                     playback.pause()
                     playback.seek(current, playback.playheadMs + delta)
+                },
+                onToggleLoop = { playback.loop = !playback.loop },
+                onLongPressTime = {
+                    playback.debugDiagnostics = true
+                    showPlaybackStats = true
                 },
             )
         }
@@ -506,7 +514,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         playback.seek(current, hit.timelineStartMs)
                     }
                 },
-                onSeek = { playback.seek(current, it) },
+                onSeek = { playback.scrubTo(current, it) },
                 onSeekStart = { playback.beginScrub(current, current.pauseOnScrub) },
                 onSeekEnd = { playback.endScrub(current) },
                 onEditClip = { updated ->
@@ -963,6 +971,22 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         )
     }
 
+    if (showPlaybackStats) {
+        AlertDialog(
+            onDismissRequest = { showPlaybackStats = false },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("播放诊断") },
+            text = { Text(playback.stats.summary()) },
+            confirmButton = {
+                TextButton(onClick = { showPlaybackStats = false }) {
+                    Text("关闭", color = Palette.Accent)
+                }
+            },
+        )
+    }
+
     trimDialog?.let { dialog ->
         TrimTimeDialog(
             state = dialog,
@@ -1215,8 +1239,11 @@ private fun Transport(
     playheadMs: Long,
     totalMs: Long,
     frameMs: Long,
+    loop: Boolean,
     onToggle: () -> Unit,
     onStep: (Long) -> Unit,
+    onToggleLoop: () -> Unit,
+    onLongPressTime: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -1247,8 +1274,16 @@ private fun Transport(
                 fontFeatureSettings = "tnum",
             ),
             color = Palette.Ink,
+            modifier = Modifier.pointerInput(Unit) {
+                detectTapGestures(onLongPress = { onLongPressTime() })
+            },
         )
         StepButton(label = "+1 帧", description = "前进一帧") { onStep(frameMs) }
+        StepButton(
+            label = "循环",
+            description = if (loop) "关闭循环播放" else "开启循环播放",
+            active = loop,
+        ) { onToggleLoop() }
         Spacer(Modifier.weight(1f))
         Text(
             text = if (playing) "预览播放中" else "已暂停",
@@ -1259,15 +1294,24 @@ private fun Transport(
 }
 
 @Composable
-private fun StepButton(label: String, description: String, onClick: () -> Unit) {
+private fun StepButton(
+    label: String,
+    description: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(percent = 50))
-            .background(Palette.SurfaceHi)
+            .background(if (active) Palette.Accent.copy(alpha = 0.20f) else Palette.SurfaceHi)
             .clickable(onClickLabel = description, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) Palette.Accent else Palette.Muted,
+        )
     }
 }
 

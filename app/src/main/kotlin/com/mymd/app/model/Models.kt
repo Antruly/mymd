@@ -8,9 +8,12 @@ data class MediaItem(
     val kind: MediaKind = if (isVideo) MediaKind.VIDEO else MediaKind.PHOTO,
 ) { val id: String get() = file.name }
 
+data class VaultFolder(val id: String, val name: String)
+
 data class VaultEntry(
     val blobName: String, val alias: String, val sizeBytes: Long,
     val durationMs: Long, val isVideo: Boolean, val addedAt: Long,
+    val folderId: String? = null,
 )
 
 data class EditProgress(val fraction: Float, val label: String)

@@ -74,6 +74,9 @@ object VaultCrypto {
     private const val KEY_NONCE_INDEX = 0xFFFFFFFF.toInt()
     private const val MAX_META_LEN = 1 shl 20
     private const val MAX_CHUNK_KB = 0xFFFF
+    private const val NAME_HEX_LENGTH = 32
+
+    private val HEX = "0123456789abcdef".toCharArray()
 
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val HMAC_ALGORITHM = "HmacSHA256"
@@ -107,6 +110,58 @@ object VaultCrypto {
         // that the lenient decoder would otherwise accept.
         if (Base64.getEncoder().encodeToString(decoded) != body) return null
         return decoded
+    }
+
+    /**
+     * hex(HMAC-SHA256(master, tag))[0..31] — deterministic lookup name, reveals nothing.
+     */
+    fun derivedName(master: ByteArray, tag: String): String {
+        require(master.size == FILE_KEY_SIZE) { "master key must be 32 bytes" }
+        val digest = hmac(master, tag.toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder(NAME_HEX_LENGTH)
+        for (i in 0 until NAME_HEX_LENGTH / 2) {
+            val v = digest[i].toInt() and 0xFF
+            sb.append(HEX[v ushr 4]).append(HEX[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Encrypt/decrypt a small in-memory payload (index JSON, folder names) with
+     * the KEK. Output layout: nonce (12) || ciphertext || tag (16).
+     */
+    fun sealBytes(plain: ByteArray, kek: ByteArray, aad: String): ByteArray {
+        require(kek.size == FILE_KEY_SIZE) { "kek must be 32 bytes" }
+        val nonce = ByteArray(NONCE_SIZE).also { secureRandom.nextBytes(it) }
+        val cipher = gcmEncrypt(kek, nonce, aad.toByteArray(StandardCharsets.UTF_8), plain)
+        val out = ByteArray(NONCE_SIZE + cipher.size)
+        nonce.copyInto(out, 0)
+        cipher.copyInto(out, NONCE_SIZE)
+        Arrays.fill(cipher, 0)
+        return out
+    }
+
+    /** Throws [CorruptVaultException] on a short, tampered or wrong-key payload. */
+    fun openBytes(sealed: ByteArray, kek: ByteArray, aad: String): ByteArray {
+        require(kek.size == FILE_KEY_SIZE) { "kek must be 32 bytes" }
+        if (sealed.size < NONCE_SIZE + TAG_SIZE) throw CorruptVaultException()
+        val nonce = sealed.copyOfRange(0, NONCE_SIZE)
+        val cipherLen = sealed.size - NONCE_SIZE
+        val plain = try {
+            gcmDecrypt(
+                kek,
+                nonce,
+                aad.toByteArray(StandardCharsets.UTF_8),
+                sealed,
+                cipherLen,
+                NONCE_SIZE,
+            )
+        } catch (e: CorruptVaultException) {
+            throw e
+        } catch (e: GeneralSecurityException) {
+            throw CorruptVaultException()
+        }
+        return plain
     }
 
     fun deriveKek(master: ByteArray, password: CharArray): ByteArray {
@@ -348,12 +403,13 @@ object VaultCrypto {
         aad: ByteArray,
         cipherText: ByteArray,
         len: Int,
+        offset: Int = 0,
     ): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
         cipher.updateAAD(aad)
         return try {
-            cipher.doFinal(cipherText, 0, len)
+            cipher.doFinal(cipherText, offset, len)
         } catch (e: AEADBadTagException) {
             throw CorruptVaultException()
         }

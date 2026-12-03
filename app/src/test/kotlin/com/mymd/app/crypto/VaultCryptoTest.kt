@@ -264,6 +264,58 @@ class VaultCryptoTest {
         }
     }
 
+    @Test
+    fun derived_name_is_deterministic_and_tag_bound() {
+        val a = VaultCrypto.derivedName(master, "index")
+        val b = VaultCrypto.derivedName(master.copyOf(), "index")
+        val otherTag = VaultCrypto.derivedName(master, "canary")
+        val otherKey = VaultCrypto.derivedName(ByteArray(32) { 0x11 }, "index")
+
+        assertEquals(a, b)
+        assertTrue(a != otherTag)
+        assertTrue(a != otherKey)
+        assertEquals(32, a.length)
+        assertTrue(a.all { it in '0'..'9' || it in 'a'..'f' })
+    }
+
+    @Test
+    fun seal_bytes_roundtrips_and_rejects_tampering() {
+        val kek = kekFor()
+        val plain = """{"version":1,"folders":[],"entries":[]}""".toByteArray(StandardCharsets.UTF_8)
+        val sealed = VaultCrypto.sealBytes(plain, kek, "MYMD-INDEX")
+        assertFalse("plaintext leaked", sealed.containsSubsequence(plain))
+        assertArrayEquals(plain, VaultCrypto.openBytes(sealed, kek, "MYMD-INDEX"))
+
+        val tampered = sealed.copyOf().also { it[it.size / 2] = (it[it.size / 2].toInt() xor 0x01).toByte() }
+        try {
+            VaultCrypto.openBytes(tampered, kek, "MYMD-INDEX")
+            fail("expected CorruptVaultException")
+        } catch (expected: CorruptVaultException) {
+            // ok
+        }
+
+        try {
+            VaultCrypto.openBytes(sealed, kek, "MYMD-OTHER")
+            fail("expected CorruptVaultException for wrong AAD")
+        } catch (expected: CorruptVaultException) {
+            // ok
+        }
+
+        try {
+            VaultCrypto.openBytes(sealed, kekFor(p = "other".toCharArray()), "MYMD-INDEX")
+            fail("expected CorruptVaultException for wrong key")
+        } catch (expected: CorruptVaultException) {
+            // ok
+        }
+
+        try {
+            VaultCrypto.openBytes(ByteArray(8), kek, "MYMD-INDEX")
+            fail("expected CorruptVaultException for short payload")
+        } catch (expected: CorruptVaultException) {
+            // ok
+        }
+    }
+
     private fun ByteArray.containsSubsequence(needle: ByteArray): Boolean {
         if (needle.isEmpty() || needle.size > size) return false
         outer@ for (i in 0..size - needle.size) {

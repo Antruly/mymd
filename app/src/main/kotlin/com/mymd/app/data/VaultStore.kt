@@ -3,12 +3,14 @@ package com.mymd.app.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.webkit.MimeTypeMap
+import com.mymd.app.crypto.CorruptVaultException
 import com.mymd.app.crypto.LocalKeyVault
 import com.mymd.app.crypto.VaultCrypto
 import com.mymd.app.crypto.VaultMeta
 import com.mymd.app.crypto.VaultReader
 import com.mymd.app.crypto.WrongCredentialsException
 import com.mymd.app.model.VaultEntry
+import com.mymd.app.model.VaultFolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +23,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterInputStream
-import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -32,15 +33,28 @@ import java.util.Locale
 
 /**
  * Encrypted vault storage: master key wrapped by [LocalKeyVault] in
- * SharedPreferences, blobs and the entry index under [AppDirs.vault]. The
+ * SharedPreferences, blobs and the encrypted index under [AppDirs.vault]. The
  * master key in wrapped form never leaves this class; key text is only
  * produced by [createVault] / [exportKeyText] for the user to back up.
  * Nothing here logs key or password material.
+ *
+ * On disk every name is opaque: blobs are 32 random hex characters with no
+ * prefix or extension, and the canary/index live under names derived from the
+ * master key. File names, folder names and aliases only exist inside the
+ * encrypted index.
  */
 class VaultStore(private val context: Context) {
 
     /** In-memory unwrap key. Never persisted, zeroed on [lock]. */
     data class Session(val kek: ByteArray)
+
+    /** Decrypted index contents. Folder names and aliases never touch disk in plaintext. */
+    internal data class IndexData(
+        val folders: List<VaultFolder> = emptyList(),
+        val entries: List<VaultEntry> = emptyList(),
+    )
+
+    internal data class VaultNames(val canary: String, val index: String)
 
     private data class Meta(val name: String, val mime: String, val addedAt: Long)
 
@@ -75,7 +89,18 @@ class VaultStore(private val context: Context) {
     /** Local auto-load is available exactly when the wrapped key is readable. */
     fun localKeyAvailable(): Boolean = hasMasterKey()
 
-    fun hasVault(): Boolean = canaryFile().isFile
+    /**
+     * True when the derived canary exists. Also recognizes a pre-migration
+     * `canary` file, and falls back to "any file in vault/" when no local key
+     * is available (the key may still be imported on the unlock screen).
+     */
+    fun hasVault(): Boolean {
+        val derived = withMaster { master ->
+            canaryFileFor(master).isFile || legacyCanaryFile().isFile
+        }
+        if (derived == true) return true
+        return AppDirs.vault.listFiles()?.any { it.isFile } == true
+    }
 
     /** Drops the wrapped key so the next launch needs a manual import. */
     fun clearLocalKey() {
@@ -111,7 +136,8 @@ class VaultStore(private val context: Context) {
             storeMaster(master)
             val kek = VaultCrypto.deriveKek(master, password)
             try {
-                writeCanary(kek)
+                writeCanary(master, kek)
+                writeIndex(master, kek, IndexData())
                 setSession(kek, master)
             } catch (t: Throwable) {
                 Arrays.fill(kek, 0)
@@ -192,8 +218,19 @@ class VaultStore(private val context: Context) {
 
     // ---- entries ---------------------------------------------------------
 
+    /** All entries, or an empty list while locked. */
     suspend fun entries(): List<VaultEntry> = withContext(Dispatchers.IO) {
-        readIndex()
+        readIndexLocked().entries
+    }
+
+    /** All folders, or an empty list while locked. */
+    suspend fun folders(): List<VaultFolder> = withContext(Dispatchers.IO) {
+        readIndexLocked().folders
+    }
+
+    /** Entries in [folderId], or at the root when it is null. */
+    suspend fun entriesIn(folderId: String?): List<VaultEntry> = withContext(Dispatchers.IO) {
+        readIndexLocked().entries.filter { it.folderId == folderId }
     }
 
     /**
@@ -204,17 +241,20 @@ class VaultStore(private val context: Context) {
     suspend fun add(
         source: File,
         isVideo: Boolean,
+        folderId: String? = null,
         onProgress: (Float) -> Unit,
     ): VaultEntry = withContext(Dispatchers.IO) {
         val currentSession = sessionState ?: throw IllegalStateException("vault is locked")
+        val master = masterState ?: throw IllegalStateException("vault is locked")
         AppDirs.ensure()
         val total = source.length()
         val addedAt = System.currentTimeMillis()
 
         var entry: VaultEntry? = null
         indexLock.withLock {
-            val index = readIndex()
-            val blob = newBlobFile()
+            val index = readIndexFromDisk(master, currentSession.kek)
+            val folder = folderId?.takeIf { id -> index.folders.any { it.id == id } }
+            val blob = newBlobFile(master)
             val meta = Meta(
                 name = source.name,
                 mime = mimeFor(source.name, isVideo),
@@ -242,14 +282,15 @@ class VaultStore(private val context: Context) {
 
             val candidate = VaultEntry(
                 blobName = blob.name,
-                alias = nextAlias(index, isVideo),
+                alias = nextAlias(index.entries, isVideo),
                 sizeBytes = total,
                 durationMs = if (isVideo) mediaRepository.durationMs(source) else 0L,
                 isVideo = isVideo,
                 addedAt = addedAt,
+                folderId = folder,
             )
             try {
-                writeIndex(index + candidate)
+                writeIndex(master, currentSession.kek, index.copy(entries = index.entries + candidate))
             } catch (t: Throwable) {
                 blob.delete()
                 throw t
@@ -260,11 +301,86 @@ class VaultStore(private val context: Context) {
     }
 
     suspend fun deleteEntry(entry: VaultEntry) = withContext(Dispatchers.IO) {
+        if (sessionState == null) throw IllegalStateException("vault is locked")
         indexLock.withLock {
-            val index = readIndex()
-            val remaining = index.filterNot { it.blobName == entry.blobName }
-            writeIndex(remaining)
+            val master = masterState ?: throw IllegalStateException("vault is locked")
+            val kek = sessionState?.kek ?: throw IllegalStateException("vault is locked")
+            val index = readIndexFromDisk(master, kek)
+            val remaining = index.entries.filterNot { it.blobName == entry.blobName }
+            writeIndex(master, kek, index.copy(entries = remaining))
             blobFor(entry).delete()
+        }
+        Unit
+    }
+
+    // ---- folders ---------------------------------------------------------
+
+    /** Creates [name] unless a folder with that name already exists. */
+    suspend fun createFolder(name: String): VaultFolder = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "folder name must not be empty" }
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            index.folders.firstOrNull { it.name == trimmed }?.let { return@withLock it }
+            val folder = VaultFolder(newFolderId(index.folders), trimmed)
+            writeIndex(master, kek, index.copy(folders = index.folders + folder))
+            folder
+        }
+    }
+
+    suspend fun renameFolder(id: String, name: String) = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "folder name must not be empty" }
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            val position = index.folders.indexOfFirst { it.id == id }
+            if (position < 0) return@withLock
+            val folders = index.folders.toMutableList()
+            folders[position] = folders[position].copy(name = trimmed)
+            writeIndex(master, kek, index.copy(folders = folders))
+        }
+        Unit
+    }
+
+    /**
+     * Removes a folder. [deleteContents] shreds its blobs; otherwise the
+     * entries move back to the root.
+     */
+    suspend fun deleteFolder(id: String, deleteContents: Boolean) = withContext(Dispatchers.IO) {
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            if (index.folders.none { it.id == id }) return@withLock
+            val contained = index.entries.filter { it.folderId == id }
+            val entries = if (deleteContents) {
+                index.entries.filterNot { it.folderId == id }
+            } else {
+                index.entries.map { if (it.folderId == id) it.copy(folderId = null) else it }
+            }
+            writeIndex(
+                master,
+                kek,
+                IndexData(index.folders.filterNot { it.id == id }, entries),
+            )
+            if (deleteContents) contained.forEach { blobFor(it).delete() }
+        }
+        Unit
+    }
+
+    /** Moves [entry] into [folderId], or to the root when null. */
+    suspend fun moveEntry(entry: VaultEntry, folderId: String?) = withContext(Dispatchers.IO) {
+        indexLock.withLock {
+            val (master, kek) = requireKeys()
+            val index = readIndexFromDisk(master, kek)
+            val target = folderId?.takeIf { id -> index.folders.any { it.id == id } }
+            val entries = index.entries.map {
+                if (it.blobName == entry.blobName) it.copy(folderId = target) else it
+            }
+            if (entries != index.entries) {
+                writeIndex(master, kek, index.copy(entries = entries))
+            }
         }
         Unit
     }
@@ -278,20 +394,174 @@ class VaultStore(private val context: Context) {
 
     fun blobFor(entry: VaultEntry): File = File(AppDirs.vault, entry.blobName)
 
+    // ---- backup support --------------------------------------------------
+
+    /** Throws when no session is active. */
+    internal fun requireUnlocked() {
+        if (sessionState == null || masterState == null) {
+            throw IllegalStateException("vault is locked")
+        }
+    }
+
+    /** Opaque on-disk names for the current master, for validating backups. */
+    internal fun vaultNames(): VaultNames {
+        val master = masterState ?: throw IllegalStateException("vault is locked")
+        return VaultNames(
+            canary = canaryNameFor(master),
+            index = indexNameFor(master),
+        )
+    }
+
+    /** Serializes with index writes so a backup sees a consistent blob set. */
+    internal suspend fun <T> withIndexLock(block: () -> T): T = indexLock.withLock { block() }
+
+    /**
+     * Validates the backup extracted at [dir] against the current KEK, then
+     * merges its folders and entries into the live index. Returns how many
+     * entries were added. Folder names dedupe by name; colliding blob names
+     * get fresh random names; existing blobs are never overwritten.
+     */
+    internal suspend fun mergeBackupDir(dir: File, onProgress: (Float) -> Unit): Int =
+        withContext(Dispatchers.IO) {
+            val (master, kek) = requireKeys()
+            val names = vaultNames()
+
+            val canary = File(dir, names.canary)
+            if (!canary.isFile) throw CorruptVaultException(MSG_INVALID_BACKUP)
+            try {
+                VaultReader(canary, kek.copyOf()).use { reader ->
+                    if (reader.plainSize != CANARY_PLAIN_SIZE.toLong()) {
+                        throw CorruptVaultException(MSG_INVALID_BACKUP)
+                    }
+                }
+            } catch (e: WrongCredentialsException) {
+                throw WrongCredentialsException(MSG_BACKUP_KEY_MISMATCH)
+            } catch (e: CorruptVaultException) {
+                throw CorruptVaultException(MSG_INVALID_BACKUP)
+            }
+
+            val indexFile = File(dir, names.index)
+            if (!indexFile.isFile) throw CorruptVaultException(MSG_INVALID_BACKUP)
+            val imported = try {
+                val sealed = indexFile.readBytes()
+                val plain = VaultCrypto.openBytes(sealed, kek, INDEX_AAD)
+                try {
+                    decodeIndex(String(plain, Charsets.UTF_8))
+                } finally {
+                    Arrays.fill(plain, 0)
+                }
+            } catch (e: WrongCredentialsException) {
+                throw WrongCredentialsException(MSG_BACKUP_KEY_MISMATCH)
+            } catch (e: CorruptVaultException) {
+                throw CorruptVaultException(MSG_INVALID_BACKUP)
+            } catch (e: Exception) {
+                throw CorruptVaultException(MSG_INVALID_BACKUP)
+            }
+
+            indexLock.withLock {
+                val current = readIndexFromDisk(master, kek)
+                val folders = current.folders.toMutableList()
+                val entries = current.entries.toMutableList()
+                val folderIdMap = HashMap<String, String>()
+                for (folder in imported.folders) {
+                    val existing = folders.firstOrNull { it.name == folder.name }
+                    if (existing != null) {
+                        folderIdMap[folder.id] = existing.id
+                    } else {
+                        val created = VaultFolder(newFolderId(folders), folder.name)
+                        folders += created
+                        folderIdMap[folder.id] = created.id
+                    }
+                }
+
+                var added = 0
+                for (entry in imported.entries) {
+                    val safeName = entry.blobName.takeIf { name ->
+                        name.isNotEmpty() && name != "." && name != ".." &&
+                            name.indexOf('/') < 0 && name.indexOf('\\') < 0 &&
+                            File(name).name == name
+                    } ?: continue
+                    val source = File(dir, safeName)
+                    if (!source.isFile) continue
+                    val targetName = if (File(AppDirs.vault, safeName).exists()) {
+                        newBlobFile(master).name
+                    } else {
+                        safeName
+                    }
+                    val target = File(AppDirs.vault, targetName)
+                    if (!source.renameTo(target)) {
+                        try {
+                            source.copyTo(target, overwrite = false)
+                        } catch (e: Exception) {
+                            target.delete()
+                            continue
+                        }
+                    }
+                    val alias = if (entry.alias.isBlank() || entries.any { it.alias == entry.alias }) {
+                        nextAlias(entries, entry.isVideo)
+                    } else {
+                        entry.alias
+                    }
+                    entries += entry.copy(
+                        blobName = targetName,
+                        alias = alias,
+                        folderId = entry.folderId?.let { folderIdMap[it] },
+                    )
+                    added++
+                    onProgress(added.toFloat() / imported.entries.size.coerceAtLeast(1))
+                }
+
+                if (added > 0 || folders.size != current.folders.size) {
+                    writeIndex(master, kek, IndexData(folders, entries))
+                }
+                onProgress(1f)
+                added
+            }
+        }
+
     // ---- internals -------------------------------------------------------
 
-    private fun canaryFile(): File = File(AppDirs.vault, CANARY_NAME)
+    private fun indexNameFor(master: ByteArray): String = VaultCrypto.derivedName(master, INDEX_TAG)
 
-    private fun writeCanary(kek: ByteArray) {
+    private fun canaryNameFor(master: ByteArray): String = VaultCrypto.derivedName(master, CANARY_TAG)
+
+    /** Stable opaque name for a pre-migration `blob_<hex>` file. */
+    private fun migratedBlobName(master: ByteArray, legacyName: String): String =
+        VaultCrypto.derivedName(master, "$MIGRATED_BLOB_TAG$legacyName")
+
+    private fun indexFileFor(master: ByteArray): File = File(AppDirs.vault, indexNameFor(master))
+
+    private fun canaryFileFor(master: ByteArray): File = File(AppDirs.vault, canaryNameFor(master))
+
+    private fun legacyCanaryFile(): File = File(AppDirs.vault, LEGACY_CANARY_NAME)
+
+    /** Runs [block] with the live master or a temporarily unwrapped copy. */
+    private fun <T> withMaster(block: (ByteArray) -> T): T? {
+        masterState?.let { return block(it) }
+        val master = masterKeyFromPrefs() ?: return null
+        return try {
+            block(master)
+        } finally {
+            Arrays.fill(master, 0)
+        }
+    }
+
+    private fun requireKeys(): Pair<ByteArray, ByteArray> {
+        val session = sessionState ?: throw IllegalStateException("vault is locked")
+        val master = masterState ?: throw IllegalStateException("vault is locked")
+        return master to session.kek
+    }
+
+    private fun writeCanary(master: ByteArray, kek: ByteArray) {
         val plain = ByteArray(CANARY_PLAIN_SIZE)
         secureRandom.nextBytes(plain)
         try {
             VaultCrypto.seal(
                 input = plain.inputStream(),
                 plainSize = plain.size.toLong(),
-                target = canaryFile(),
+                target = canaryFileFor(master),
                 kek = kek,
-                meta = VaultMeta(CANARY_NAME, "application/octet-stream", System.currentTimeMillis()),
+                meta = VaultMeta(CANARY_TAG, "application/octet-stream", System.currentTimeMillis()),
             )
         } finally {
             Arrays.fill(plain, 0)
@@ -307,23 +577,91 @@ class VaultStore(private val context: Context) {
         _unlocked.value = true
     }
 
-    /** Derives the KEK from [master] and verifies it against the canary. */
+    /** Derives the KEK from [master], verifies the canary, migrates, then unlocks. */
     private fun unlockWithMaster(master: ByteArray, password: CharArray) {
-        val canary = canaryFile()
-        if (!canary.isFile) throw WrongCredentialsException()
         val kek = VaultCrypto.deriveKek(master, password)
         try {
-            // VaultReader verifies wrappedKey + meta and zeroes the copy it owns.
-            VaultReader(canary, kek.copyOf()).use { reader ->
-                if (reader.plainSize != CANARY_PLAIN_SIZE.toLong()) {
-                    throw WrongCredentialsException()
-                }
+            val canary = canaryFileFor(master)
+            if (canary.isFile) {
+                verifyCanary(canary, kek)
+            } else {
+                val legacy = legacyCanaryFile()
+                if (!legacy.isFile) throw WrongCredentialsException()
+                verifyCanary(legacy, kek)
             }
+            migrate(master, kek)
+            setSession(kek, master)
         } catch (t: Throwable) {
             Arrays.fill(kek, 0)
             throw t
         }
-        setSession(kek, master)
+    }
+
+    private fun verifyCanary(canary: File, kek: ByteArray) {
+        // VaultReader verifies wrappedKey + meta and zeroes the copy it owns.
+        VaultReader(canary, kek.copyOf()).use { reader ->
+            if (reader.plainSize != CANARY_PLAIN_SIZE.toLong()) {
+                throw WrongCredentialsException()
+            }
+        }
+    }
+
+    /**
+     * One-time, idempotent migration from the readable layout:
+     * - legacy `canary` renamed to its derived name,
+     * - `blob_<hex>` files renamed to opaque random hex names,
+     * - plaintext `index.json` encrypted into the derived index, then deleted.
+     */
+    private fun migrate(master: ByteArray, kek: ByteArray) {
+        val vaultDir = AppDirs.vault
+        if (!vaultDir.isDirectory) return
+
+        val derivedCanary = canaryFileFor(master)
+        val legacyCanary = legacyCanaryFile()
+        if (legacyCanary.isFile) {
+            if (!derivedCanary.isFile) {
+                if (!legacyCanary.renameTo(derivedCanary)) {
+                    legacyCanary.copyTo(derivedCanary, overwrite = true)
+                    legacyCanary.delete()
+                }
+            } else {
+                legacyCanary.delete()
+            }
+        }
+
+        val legacyIndex = File(vaultDir, LEGACY_INDEX_NAME)
+        // Each legacy name maps to a fixed opaque name derived from the master,
+        // so a migration interrupted mid-way can be re-run without losing the
+        // link between an old blob and its entry.
+        vaultDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            if (name == LEGACY_INDEX_NAME || name == LEGACY_INDEX_TMP) return@forEach
+            if (!LEGACY_BLOB.matches(name)) return@forEach
+            val target = File(vaultDir, migratedBlobName(master, name))
+            if (!target.exists()) file.renameTo(target)
+        }
+
+        if (legacyIndex.isFile) {
+            val legacyEntries = try {
+                decodeLegacyIndex(legacyIndex.readText())
+            } catch (e: Exception) {
+                emptyList()
+            }
+            val migrated = legacyEntries.mapNotNull { entry ->
+                val blobName = migratedBlobName(master, entry.blobName)
+                if (!File(vaultDir, blobName).isFile) return@mapNotNull null
+                entry.copy(blobName = blobName, folderId = null)
+            }
+            val existing = readIndexFromDisk(master, kek)
+            val known = existing.entries.map { it.blobName }.toSet()
+            val merged = existing.entries + migrated.filterNot { it.blobName in known }
+            if (merged.size != existing.entries.size || !indexFileFor(master).isFile) {
+                writeIndex(master, kek, IndexData(existing.folders, merged))
+            }
+            legacyIndex.delete()
+            File(vaultDir, LEGACY_INDEX_TMP).delete()
+        }
     }
 
     /**
@@ -359,6 +697,7 @@ class VaultStore(private val context: Context) {
         if (!storeMaster(decoded)) return null
         return decoded
     }
+
     private fun decodeKeyText(text: String): ByteArray? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
@@ -375,82 +714,171 @@ class VaultStore(private val context: Context) {
         return null
     }
 
-    private fun readIndex(): List<VaultEntry> {
-        val file = File(AppDirs.vault, INDEX_NAME)
-        if (!file.isFile) return emptyList()
-        val text = try {
-            file.readText()
-        } catch (e: IOException) {
-            return emptyList()
-        }
+    /** Decrypted index, or an empty one when locked/unreadable (never throws). */
+    private fun readIndexLocked(): IndexData {
+        val session = sessionState ?: return IndexData()
+        val master = masterState ?: return IndexData()
+        return readIndexFromDisk(master, session.kek)
+    }
+
+    private fun readIndexFromDisk(master: ByteArray, kek: ByteArray): IndexData {
+        val file = indexFileFor(master)
+        if (!file.isFile) return IndexData()
         return try {
-            val array = JSONArray(text)
-            buildList(array.length()) {
-                for (i in 0 until array.length()) {
-                    val objectValue = array.optJSONObject(i) ?: continue
-                    val blobName = objectValue.optString("blobName", "")
-                    if (blobName.isEmpty()) continue
-                    add(
-                        VaultEntry(
-                            blobName = blobName,
-                            alias = objectValue.optString("alias", blobName),
-                            sizeBytes = objectValue.optLong("sizeBytes", 0L),
-                            durationMs = objectValue.optLong("durationMs", 0L),
-                            isVideo = objectValue.optBoolean("isVideo", false),
-                            addedAt = objectValue.optLong("addedAt", 0L),
-                        ),
-                    )
-                }
+            val sealed = file.readBytes()
+            val plain = VaultCrypto.openBytes(sealed, kek, INDEX_AAD)
+            try {
+                decodeIndex(String(plain, Charsets.UTF_8))
+            } finally {
+                Arrays.fill(plain, 0)
             }
         } catch (e: Exception) {
-            emptyList()
+            IndexData()
         }
     }
 
-    /** Writes `index.json` via a synced temp file, then atomically replaces. */
-    private fun writeIndex(entries: List<VaultEntry>) {
+    /**
+     * Encrypts and atomically replaces the index: synced temp file, then a
+     * rename. The plaintext JSON is zeroed before returning.
+     */
+    private fun writeIndex(master: ByteArray, kek: ByteArray, data: IndexData) {
         AppDirs.ensure()
-        val array = JSONArray()
-        for (entry in entries) {
-            array.put(
+        val plain = encodeIndex(data).toByteArray(Charsets.UTF_8)
+        val sealed = try {
+            VaultCrypto.sealBytes(plain, kek, INDEX_AAD)
+        } finally {
+            Arrays.fill(plain, 0)
+        }
+        val target = indexFileFor(master)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        try {
+            FileOutputStream(temp).use { out ->
+                out.write(sealed)
+                out.flush()
+                out.fd.sync()
+            }
+            try {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (e: Exception) {
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
+            }
+        } finally {
+            Arrays.fill(sealed, 0)
+            temp.delete()
+        }
+    }
+
+    private fun encodeIndex(data: IndexData): String {
+        val folders = JSONArray()
+        for (folder in data.folders) {
+            folders.put(
                 JSONObject().apply {
-                    put("blobName", entry.blobName)
+                    put("id", folder.id)
+                    put("name", folder.name)
+                },
+            )
+        }
+        val entries = JSONArray()
+        for (entry in data.entries) {
+            entries.put(
+                JSONObject().apply {
+                    put("blob", entry.blobName)
                     put("alias", entry.alias)
-                    put("sizeBytes", entry.sizeBytes)
+                    put("folder", entry.folderId ?: JSONObject.NULL)
+                    put("size", entry.sizeBytes)
                     put("durationMs", entry.durationMs)
                     put("isVideo", entry.isVideo)
                     put("addedAt", entry.addedAt)
                 },
             )
         }
-        val target = File(AppDirs.vault, INDEX_NAME)
-        val temp = File(AppDirs.vault, "$INDEX_NAME.tmp")
-        FileOutputStream(temp).use { out ->
-            out.write(array.toString().toByteArray(Charsets.UTF_8))
-            out.flush()
-            out.fd.sync()
-        }
-        try {
-            Files.move(
-                temp.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (e: Exception) {
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
-        }
-        temp.delete()
+        return JSONObject().apply {
+            put("version", INDEX_VERSION)
+            put("folders", folders)
+            put("entries", entries)
+        }.toString()
     }
 
-    private fun newBlobFile(): File {
+    private fun decodeIndex(json: String): IndexData {
+        val root = JSONObject(json)
+        val folderArray = root.optJSONArray("folders") ?: JSONArray()
+        val folders = ArrayList<VaultFolder>(folderArray.length())
+        for (i in 0 until folderArray.length()) {
+            val objectValue = folderArray.optJSONObject(i) ?: continue
+            val id = objectValue.optString("id", "")
+            val name = objectValue.optString("name", "")
+            if (id.isEmpty() || name.isEmpty()) continue
+            folders += VaultFolder(id, name)
+        }
+        val entryArray = root.optJSONArray("entries") ?: JSONArray()
+        val entries = ArrayList<VaultEntry>(entryArray.length())
+        for (i in 0 until entryArray.length()) {
+            val objectValue = entryArray.optJSONObject(i) ?: continue
+            val blob = objectValue.optString("blob", "")
+            if (blob.isEmpty()) continue
+            val folderId = objectValue.optString("folder", "").takeIf { it.isNotEmpty() }
+            entries += VaultEntry(
+                blobName = blob,
+                alias = objectValue.optString("alias", blob),
+                sizeBytes = objectValue.optLong("size", 0L),
+                durationMs = objectValue.optLong("durationMs", 0L),
+                isVideo = objectValue.optBoolean("isVideo", false),
+                addedAt = objectValue.optLong("addedAt", 0L),
+                folderId = folderId,
+            )
+        }
+        return IndexData(folders, entries)
+    }
+
+    /** Old plaintext index: a JSON array of entries with `blobName`. */
+    private fun decodeLegacyIndex(json: String): List<VaultEntry> {
+        val array = JSONArray(json)
+        val entries = ArrayList<VaultEntry>(array.length())
+        for (i in 0 until array.length()) {
+            val objectValue = array.optJSONObject(i) ?: continue
+            val blobName = objectValue.optString("blobName", "")
+            if (blobName.isEmpty()) continue
+            entries += VaultEntry(
+                blobName = blobName,
+                alias = objectValue.optString("alias", blobName),
+                sizeBytes = objectValue.optLong("sizeBytes", 0L),
+                durationMs = objectValue.optLong("durationMs", 0L),
+                isVideo = objectValue.optBoolean("isVideo", false),
+                addedAt = objectValue.optLong("addedAt", 0L),
+            )
+        }
+        return entries
+    }
+
+    /** Fresh opaque blob path: 32 random hex chars, no prefix, no extension. */
+    private fun newBlobFile(master: ByteArray): File {
+        val reserved = setOf(
+            canaryNameFor(master),
+            indexNameFor(master),
+            LEGACY_CANARY_NAME,
+            LEGACY_INDEX_NAME,
+        )
         while (true) {
-            val name = "blob_" + randomHex(16)
+            val name = randomHex(16)
+            if (name in reserved) continue
             val file = File(AppDirs.vault, name)
             if (!file.exists()) return file
+        }
+    }
+
+    private fun newFolderId(folders: List<VaultFolder>): String {
+        val taken = folders.map { it.id }.toSet()
+        while (true) {
+            val id = "f_" + randomHex(4)
+            if (id !in taken) return id
         }
     }
 
@@ -524,14 +952,24 @@ class VaultStore(private val context: Context) {
         }
     }
 
-    private companion object {
-        const val PREFS_NAME = "vault"
-        const val KEY_MASTER_WRAPPED = "master_wrapped"
-        const val KEY_MASTER_B64 = "master_b64"
-        const val MASTER_SIZE = 32
-        const val CANARY_NAME = "canary"
-        const val CANARY_PLAIN_SIZE = 32
-        const val INDEX_NAME = "index.json"
-        val HEX = "0123456789abcdef".toCharArray()
+    internal companion object {
+        const val MSG_INVALID_BACKUP = "备份文件无效"
+        const val MSG_BACKUP_KEY_MISMATCH = "备份与当前密钥不匹配"
+
+        private const val PREFS_NAME = "vault"
+        private const val KEY_MASTER_WRAPPED = "master_wrapped"
+        private const val KEY_MASTER_B64 = "master_b64"
+        private const val MASTER_SIZE = 32
+        private const val CANARY_TAG = "canary"
+        private const val CANARY_PLAIN_SIZE = 32
+        private const val INDEX_TAG = "index"
+        private const val INDEX_VERSION = 1
+        private const val INDEX_AAD = "MYMD-INDEX"
+        private const val MIGRATED_BLOB_TAG = "blob:"
+        private const val LEGACY_CANARY_NAME = "canary"
+        private const val LEGACY_INDEX_NAME = "index.json"
+        private const val LEGACY_INDEX_TMP = "index.json.tmp"
+        private val LEGACY_BLOB = Regex("blob_[0-9a-fA-F]+")
+        private val HEX = "0123456789abcdef".toCharArray()
     }
 }

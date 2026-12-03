@@ -105,6 +105,25 @@ class MediaRepository(private val context: Context) {
         }
     }
 
+    /** Pixel size of the first video stream, or null when unreadable. */
+    fun videoSize(file: File): Pair<Int, Int>? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (w == null || h == null || w <= 0 || h <= 0) null
+            else if (rotation == 90 || rotation == 270) h to w else w to h
+        } catch (e: RuntimeException) {
+            null
+        } catch (e: java.io.IOException) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     /** [File] can be handed straight to Coil (the video decoder is registered by the app). */
     fun thumbnailSource(file: File): Any = file
 

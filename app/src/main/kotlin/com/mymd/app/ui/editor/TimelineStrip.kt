@@ -176,6 +176,11 @@ fun TimelineStrip(
     onToggleOriginalAudio: () -> Unit = {},
     /** Cached RMS envelopes for AUDIO clips, keyed by clip id. */
     waveforms: Map<String, FloatArray> = emptyMap(),
+    /** Beat positions in timeline ms drawn as ruler ticks (issue #20). */
+    beats: List<Long> = emptyList(),
+    /** Project `节拍` toggle; ticks are hidden while false. */
+    showBeats: Boolean = false,
+    onToggleBeats: () -> Unit = {},
     /** Highlighted keyframe diamond (issue #14). */
     selectedKeyframe: KeyframeSelection? = null,
     /** Tapped a diamond; [atMs] is clip-local. */
@@ -229,6 +234,7 @@ fun TimelineStrip(
     val selectedKeyframeState by rememberUpdatedState(selectedKeyframe)
     val onKeyframeTapState by rememberUpdatedState(onKeyframeTap)
     val onKeyframeDragState by rememberUpdatedState(onKeyframeDrag)
+    val beatsState by rememberUpdatedState(beats)
 
     // Restore the persisted zoom when the project is (re)opened.
     LaunchedEffect(project.id, project.zoomPxPerSec) {
@@ -337,6 +343,7 @@ fun TimelineStrip(
                                     onKeyframeDrag = { clip, fromMs, toMs ->
                                         onKeyframeDragState(clip, fromMs, toMs)
                                     },
+                                    beatsProvider = { beatsState },
                                 )
                             },
                     ) {
@@ -352,6 +359,8 @@ fun TimelineStrip(
                             originalAudio = originalAudio,
                             waveforms = waveforms,
                             selectedKeyframe = selectedKeyframe,
+                            beats = beats,
+                            showBeats = showBeats,
                         )
                     }
                     trimPreview?.let { preview ->
@@ -387,6 +396,7 @@ fun TimelineStrip(
             ) {
                 SnapChip(label = "磁吸", active = project.snapEnabled, onClick = onToggleSnap)
                 SnapChip(label = "原声", active = originalAudio, onClick = onToggleOriginalAudio)
+                SnapChip(label = "节拍", active = showBeats, onClick = onToggleBeats)
                 Text(
                     text = if (zoomLabel.isEmpty()) "双指缩放时间轴" else zoomLabel,
                     style = MaterialTheme.typography.labelSmall,
@@ -409,6 +419,9 @@ private fun DrawScope.drawStrip(
     originalAudio: Boolean = true,
     waveforms: Map<String, FloatArray> = emptyMap(),
     selectedKeyframe: KeyframeSelection? = null,
+    /** Beat ruler positions in timeline ms (issue #20). */
+    beats: List<Long> = emptyList(),
+    showBeats: Boolean = false,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = TRACK_HEIGHT_DP * densityPx
@@ -454,6 +467,22 @@ private fun DrawScope.drawStrip(
             }
         }
         tick += step
+    }
+
+    // Beat ruler (EDITOR-SPEC §11, issue #20): thin ticks above the lanes,
+    // visible only while the project's 节拍 toggle is on.
+    if (showBeats && beats.isNotEmpty()) {
+        beats.forEach { beatMs ->
+            val x = (beatMs / 1000f - offsetSec) * pps
+            if (x >= 0f && x <= width) {
+                drawLine(
+                    color = Palette.Vault.copy(alpha = 0.9f),
+                    start = Offset(x, 0f),
+                    end = Offset(x, 6f * densityPx),
+                    strokeWidth = 1.5f * densityPx,
+                )
+            }
+        }
     }
 
     val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1056,6 +1085,7 @@ private suspend fun PointerInputScope.timelineGestures(
     selectedKeyframe: () -> KeyframeSelection? = { null },
     onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
     onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
+    beatsProvider: () -> List<Long> = { emptyList() },
 ) {
     val rulerPx = RULER_HEIGHT_DP.dp.toPx()
     val trackPx = TRACK_HEIGHT_DP.dp.toPx()
@@ -1289,6 +1319,7 @@ private suspend fun PointerInputScope.timelineGestures(
                                     pxPerSec = ppsProvider(),
                                     enabled = true,
                                     excludeClipId = base.id,
+                                    beatPoints = beatsProvider(),
                                 )
                             } else {
                                 null

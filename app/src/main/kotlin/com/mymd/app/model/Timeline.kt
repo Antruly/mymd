@@ -52,6 +52,8 @@ data class Project(
      * own audio is muted while AUDIO tracks keep playing.
      */
     val originalAudio: Boolean = true,
+    /** Beat ruler above the timeline (EDITOR-SPEC §11, issue #20). */
+    val showBeats: Boolean = false,
 )
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
@@ -625,6 +627,35 @@ fun Project.updateTrack(trackId: String, change: (Track) -> Track): Project = co
     tracks = tracks.map { track -> if (track.id == trackId) change(track) else track },
 )
 
+/**
+ * Cuts [clipId] at every timeline position in [beatsMs] inside its window
+ * (EDITOR-SPEC §11, issue #20). Uses [splitClipDetailed] so each piece keeps
+ * the source range, speed, volume, transform, text, stickers and keyframes of
+ * the original; cuts that would leave a piece shorter than [MIN_CLIP_MS] (or
+ * that fall outside the clip) are skipped, exactly like a manual split.
+ *
+ * [sliceId] supplies the id of each new right-hand piece. The result is one
+ * project value, so the caller records a single undo entry.
+ */
+fun Project.sliceClipAtBeats(
+    clipId: String,
+    beatsMs: List<Long>,
+    sliceId: () -> String = { java.util.UUID.randomUUID().toString() },
+): Project {
+    var project = this
+    // After each split the id `clipId` belongs to the left piece; the cuts
+    // still to come live in the newest right-hand tail.
+    var tailId = clipId
+    beatsMs.distinct().sorted().forEach { beat ->
+        val (next, rightId, _) = project.splitClipDetailed(tailId, beat, sliceId())
+        if (rightId != null) {
+            project = next
+            tailId = rightId
+        }
+    }
+    return project
+}
+
 /** Removes [clipId] from whichever track holds it. */
 fun Project.removeClip(clipId: String): Project = copy(
     tracks = tracks.map { track -> track.copy(clips = track.clips.filterNot { it.id == clipId }) },
@@ -775,6 +806,7 @@ object TimelineJson {
         root.put("previewRatio", project.previewRatio.toDouble())
         root.put("pauseOnScrub", project.pauseOnScrub)
         root.put("originalAudio", project.originalAudio)
+        root.put("showBeats", project.showBeats)
         root.put("exportSettings", JSONObject().apply {
             val settings = project.exportSettings
             put("resolution", settings.resolution.name)
@@ -839,6 +871,7 @@ object TimelineJson {
                 .let { if (it.isFinite()) it.coerceIn(0.30f, 0.70f) else 0.45f },
             pauseOnScrub = root.optBoolean("pauseOnScrub", true),
             originalAudio = root.optBoolean("originalAudio", true),
+            showBeats = root.optBoolean("showBeats", false),
             exportSettings = decodeExportSettings(root.optJSONObject("exportSettings")),
         )
     }.getOrNull()

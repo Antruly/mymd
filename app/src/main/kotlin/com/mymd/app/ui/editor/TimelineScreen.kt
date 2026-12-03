@@ -94,6 +94,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.audio.AudioAnalyzer
+import com.mymd.app.audio.BeatAnalysis
+import com.mymd.app.audio.BeatDetector
 import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.AudioMix
 import com.mymd.app.edit.EXPORT_AUDIO_OPTIONS
@@ -150,6 +153,7 @@ import com.mymd.app.model.moveVideoTrack
 import com.mymd.app.model.reflowTracks
 import com.mymd.app.model.respeedClip
 import com.mymd.app.model.sourceSpanMs
+import com.mymd.app.model.sliceClipAtBeats
 import com.mymd.app.model.splitClipDetailed
 import com.mymd.app.model.trackOf
 import com.mymd.app.model.updateClip
@@ -245,9 +249,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     // action sheet opened by long-pressing an existing badge.
     var transitionSheetFor by remember { mutableStateOf<String?>(null) }
     var transitionActionsFor by remember { mutableStateOf<String?>(null) }
+    // Beat analysis per clip (issue #20); kept in memory because the ruler is
+    // a session aid. `beatSheetClipId` opens the 卡点 bottom sheet.
+    var beatAnalyses by remember { mutableStateOf<Map<String, BeatAnalysis>>(emptyMap()) }
+    var beatSheetClipId by remember { mutableStateOf<String?>(null) }
+    var analysingBeats by remember { mutableStateOf(false) }
 
     suspend fun loadProject() {
         loading = true
+        beatAnalyses = emptyMap()
+        beatSheetClipId = null
         val loaded = withContext(Dispatchers.IO) { store.loadWithRecovery(projectId) }
         project = loaded?.project
         loading = false
@@ -477,6 +488,56 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         selectedClipId = id
         refreshPlayback()
         showToast("已复制片段")
+    }
+
+    /**
+     * `卡点`: decodes the clip's audio off the main thread, then opens the
+     * result sheet. Video clips are analysed through their own audio track;
+     * silent media surfaces the decoder error as a toast (issue #20).
+     */
+    fun analyseBeats(clip: Clip) {
+        if (analysingBeats) return
+        beatSheetClipId = clip.id
+        analysingBeats = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { AudioAnalyzer.analyse(clip) }
+            }
+            analysingBeats = false
+            val analysis = outcome.getOrNull()
+            if (analysis == null) {
+                beatSheetClipId = null
+                showToast("无法读取该片段的音频")
+                return@launch
+            }
+            beatAnalyses = beatAnalyses + (clip.id to analysis)
+            if (analysis.timelineBeatsMs.isEmpty()) showToast("未检测到节拍")
+        }
+    }
+
+    /**
+     * `按节拍切分`: one commit, so one undo entry, and every slice keeps the
+     * clip's transform/text/stickers through [sliceClipAtBeats]. Low-confidence
+     * tracks are not auto-sliced (EDITOR-SPEC §11).
+     */
+    fun sliceAtBeats(clip: Clip, analysis: BeatAnalysis) {
+        if (analysis.confidence < BeatDetector.MIN_CONFIDENCE) {
+            showToast("节拍不明显，建议手动调整")
+            return
+        }
+        val cuts = analysis.timelineBeatsMs.filter { atMs ->
+            atMs - clip.timelineStartMs >= MIN_CLIP_MS && clip.endMs() - atMs >= MIN_CLIP_MS
+        }
+        if (cuts.isEmpty()) {
+            showToast("没有可用的切分点")
+            return
+        }
+        commitEdit { p ->
+            p.sliceClipAtBeats(clip.id, cuts).copy(showBeats = true)
+        }
+        beatSheetClipId = null
+        refreshPlayback()
+        showUndoable("已按节拍切分为 ${cuts.size + 1} 段")
     }
 
     /**
@@ -827,6 +888,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
     val stripSlot: @Composable (Modifier) -> Unit = { slotModifier ->
         if (current != null) {
+            // Ticks only for clips still in this project; slicing keeps the
+            // left piece's id, so its analysis stays on the ruler.
+            val liveIds = current.tracks.flatMap { it.clips }.map { it.id }.toSet()
+            val beatTicks = beatAnalyses
+                .filterKeys { it in liveIds }
+                .values
+                .flatMap { it.timelineBeatsMs }
+                .distinct()
+                .sorted()
             TimelineStrip(
                 project = current,
                 playheadMs = playback.playheadMs,
@@ -900,6 +970,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 onToggleOriginalAudio = {
                     commitEdit { p -> p.copy(originalAudio = !p.originalAudio) }
                 },
+                beats = beatTicks,
+                showBeats = current.showBeats,
+                onToggleBeats = {
+                    updateProject { p -> p.copy(showBeats = !p.showBeats) }
+                },
                 waveforms = waveforms,
                 selectedKeyframe = keyframeSelection,
                 onKeyframeTap = { clip, atMs ->
@@ -937,17 +1012,24 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 // itself is plain Kotlin and not observable.
                 val canUndo = remember(historyVersion) { history.canUndo }
                 val canRedo = remember(historyVersion) { history.canRedo }
+                val selected = current.tracks.flatMap { it.clips }
+                    .firstOrNull { it.id == selectedClipId }
+                val selectedKind = selected?.let { current.trackOf(it.id)?.kind }
+                val canBeat = selected != null && selected.sourcePath.isNotBlank() &&
+                    (selectedKind == TrackKind.AUDIO || selectedKind == TrackKind.VIDEO)
                 ClipToolbar(
                     canUndo = canUndo,
                     canRedo = canRedo,
                     ripple = current.rippleDelete,
                     hasSelection = selectedClipId != null,
+                    beatEnabled = canBeat,
                     onUndo = { undo() },
                     onRedo = { redo() },
                     onSplit = { splitAtPlayhead() },
                     onToggleRipple = {
                         commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
                     },
+                    onBeat = { selected?.let { analyseBeats(it) } },
                 )
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -1515,6 +1597,23 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         )
     }
 
+    // 卡点 sheet (issue #20): BPM, confidence and cut count for the analysed
+    // clip, plus the ruler toggle and 按节拍切分.
+    val beatTarget = beatSheetClipId?.let { id ->
+        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+    }
+    if (beatTarget != null) {
+        BeatSheet(
+            clip = beatTarget,
+            analysis = beatAnalyses[beatTarget.id],
+            analysing = analysingBeats,
+            showBeats = project?.showBeats == true,
+            onToggleBeats = { updateProject { p -> p.copy(showBeats = !p.showBeats) } },
+            onSlice = { analysis -> sliceAtBeats(beatTarget, analysis) },
+            onDismiss = { beatSheetClipId = null },
+        )
+    }
+
     if (showPlaybackStats) {
         AlertDialog(
             onDismissRequest = { showPlaybackStats = false },
@@ -1621,6 +1720,8 @@ private fun ClipToolbar(
     onRedo: () -> Unit,
     onSplit: () -> Unit,
     onToggleRipple: () -> Unit,
+    beatEnabled: Boolean = false,
+    onBeat: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1636,6 +1737,7 @@ private fun ClipToolbar(
             active = ripple,
             onClick = onToggleRipple,
         )
+        ToolbarChip(label = "卡点", enabled = beatEnabled, onClick = onBeat)
         Spacer(Modifier.weight(1f))
         if (hasSelection) {
             Text(
@@ -1681,7 +1783,115 @@ private fun ToolbarChip(
 }
 
 /**
- * Small list of the properties sharing one keyframe time, with 删除 /
+ * 卡点 result sheet (EDITOR-SPEC §11, issue #20): one summary line
+ * `BPM 128 · 置信度 0.78 · 切分点 24 个`, a ruler toggle and 按节拍切分.
+ * The slice button stays enabled so a low-confidence track can still explain
+ * why nothing happened via `节拍不明显，建议手动调整`.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BeatSheet(
+    clip: Clip,
+    analysis: BeatAnalysis?,
+    analysing: Boolean,
+    showBeats: Boolean,
+    onToggleBeats: () -> Unit,
+    onSlice: (BeatAnalysis) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Palette.SurfaceHi,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                "卡点分析",
+                style = MaterialTheme.typography.titleLarge,
+                color = Palette.Ink,
+            )
+            Text(
+                clip.sourcePath.substringAfterLast('/'),
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (analysing || analysis == null) {
+                Text(
+                    if (analysing) "正在分析节拍…" else "没有可用的分析结果",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.Muted,
+                )
+            } else {
+                val cutCount = analysis.timelineBeatsMs.count { atMs ->
+                    atMs - clip.timelineStartMs >= MIN_CLIP_MS &&
+                        clip.endMs() - atMs >= MIN_CLIP_MS
+                }
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "BPM %d · 置信度 %.2f · 切分点 %d 个",
+                        analysis.bpm.roundToInt(),
+                        analysis.confidence,
+                        cutCount,
+                    ),
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Palette.Accent2,
+                )
+                if (analysis.confidence < BeatDetector.MIN_CONFIDENCE) {
+                    Text(
+                        "节拍不明显，建议手动调整",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Audio,
+                    )
+                }
+                if (analysis.truncated) {
+                    Text(
+                        "片段较长，仅分析前 3 分钟",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    PillButton(
+                        label = if (showBeats) "隐藏节拍刻度" else "显示节拍刻度",
+                        onClick = onToggleBeats,
+                    )
+                    Button(
+                        onClick = { onSlice(analysis) },
+                        enabled = cutCount > 0,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Palette.Accent,
+                            contentColor = Palette.OnAccent,
+                        ),
+                    ) {
+                        Text("按节拍切分")
+                    }
+                }
+                Text(
+                    "切分点落在所选片段的节拍上，可用工具条撤销",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+        }
+    }
+}
+
+/** Small list of the properties sharing one keyframe time, with 删除 /
  * 复制上一帧值 / 缓动 (EDITOR-SPEC §8.2).
  */
 @Composable

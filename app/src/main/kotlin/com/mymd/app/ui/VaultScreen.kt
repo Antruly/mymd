@@ -324,6 +324,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var pendingFolderDelete by remember { mutableStateOf<VaultFolder?>(null) }
     var pendingRename by remember { mutableStateOf<VaultFolder?>(null) }
     var createFolderOpen by remember { mutableStateOf(false) }
+    var confirmKeySwitch by remember { mutableStateOf(false) }
 
     // Keep the original after encrypting unless the user turns this off.
     var deleteOriginal by remember { mutableStateOf(true) }
@@ -683,12 +684,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                             if (!enabled) snackbarHostState.showSnackbar("已关闭本机保存，下次需导入密钥")
                         }
                     },
-                    onChooseKeyFile = {
-                        awaitingPicker = true
-                        keyFileLauncher.launch(
-                            arrayOf("text/*", "application/octet-stream"),
-                        )
-                    },
+                    onChooseKeyFile = { confirmKeySwitch = true },
                     onPasteKey = { text ->
                         scope.launch {
                             val imported = withContext(Dispatchers.IO) {
@@ -696,7 +692,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                             }
                             if (imported) {
                                 localKey = store.localKeyAvailable()
-                                snackbarHostState.showSnackbar("密钥已加载")
+                                snackbarHostState.showSnackbar("密钥已更换：可切回原密钥查看旧文件")
                             } else {
                                 snackbarHostState.showSnackbar("密钥文本无效")
                             }
@@ -757,6 +753,34 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                     onDeleteEntry = { pendingDelete = it },
                 )
             }
+        }
+
+        if (confirmKeySwitch) {
+            AlertDialog(
+                onDismissRequest = { confirmKeySwitch = false },
+                containerColor = Palette.SurfaceHi,
+                titleContentColor = Palette.Ink,
+                textContentColor = Palette.Muted,
+                title = { Text("更换密钥？") },
+                text = {
+                    Text(
+                        "更换后，用新密钥只能看到它自己的条目；\n" +
+                            "当前密钥下的加密文件不会被删除，但暂时不可见。\n" +
+                            "切回原密钥并输入原密码即可重新查看。\n\n" +
+                            "建议先导出当前密钥再更换。",
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmKeySwitch = false
+                        awaitingPicker = true
+                        keyFileLauncher.launch(arrayOf("text/*", "application/octet-stream"))
+                    }) { Text("继续更换", color = Palette.Accent) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmKeySwitch = false }) { Text("取消", color = Palette.Muted) }
+                },
+            )
         }
 
         SnackbarHost(

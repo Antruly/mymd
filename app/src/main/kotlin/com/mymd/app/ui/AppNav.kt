@@ -16,6 +16,7 @@ sealed interface Screen {
     data class Player(val item: MediaItem) : Screen
     data class VaultPlayer(val entry: VaultEntry) : Screen
     data class VaultPhoto(val entry: VaultEntry) : Screen
+    data class VaultMedia(val entries: List<VaultEntry>, val startIndex: Int) : Screen
     data object VaultTrash : Screen
     data class Trim(val item: MediaItem) : Screen
     data class Mosaic(val item: MediaItem) : Screen
@@ -27,7 +28,7 @@ sealed interface Screen {
 
 /** Screens that live inside the vault and must keep its session alive. */
 fun Screen.keepsVaultUnlocked(): Boolean = when (this) {
-    is Screen.VaultPlayer, is Screen.VaultPhoto, Screen.VaultTrash -> true
+    is Screen.VaultPlayer, is Screen.VaultPhoto, is Screen.VaultMedia, Screen.VaultTrash -> true
     else -> false
 }
 

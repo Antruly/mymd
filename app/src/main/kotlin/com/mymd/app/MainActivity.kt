@@ -37,6 +37,7 @@ import com.mymd.app.ui.PlayerScreen
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.SettingsScreen
 import com.mymd.app.ui.TrimScreen
+import com.mymd.app.ui.VaultMediaScreen
 import com.mymd.app.ui.VaultPhotoScreen
 import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.VaultTrashScreen
@@ -94,6 +95,8 @@ class MainActivity : ComponentActivity() {
                             is Screen.Player -> PlayerScreen(screen.item)
                             is Screen.VaultPlayer -> VaultPlayerScreen(screen.entry, vaultStore)
                             is Screen.VaultPhoto -> VaultPhotoScreen(screen.entry, vaultStore)
+                            is Screen.VaultMedia ->
+                                VaultMediaScreen(screen.entries, screen.startIndex, vaultStore)
                             Screen.VaultTrash -> VaultTrashScreen(vaultStore)
                             is Screen.Trim -> TrimScreen(screen.item, repository)
                             is Screen.Mosaic -> MosaicScreen(screen.item, repository)

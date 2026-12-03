@@ -248,13 +248,16 @@ private fun LockedPlayer() {
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun PlaybackScreen(
+internal fun PlaybackScreen(
     title: String,
     subtitleBytes: Long,
     isAudio: Boolean,
     durationHintMs: Long,
     extractItem: MediaItem?,
     createPlayer: (Context) -> ExoPlayer,
+    counter: String? = null,
+    startPositionMs: Long = 0L,
+    onPositionChanged: (Long) -> Unit = {},
 ) {
     val context = LocalContext.current
     val state = LocalAppState.current
@@ -282,11 +285,13 @@ private fun PlaybackScreen(
 
     // Poll the player for progress; ExoPlayer has no compose-native state.
     LaunchedEffect(player) {
+        if (startPositionMs > 0L) player.seekTo(startPositionMs)
         while (true) {
             positionMs = player.currentPosition.coerceAtLeast(0L)
             val reported = player.duration
             if (reported > 0L) durationMs = reported
             isPlaying = player.isPlaying
+            onPositionChanged(positionMs)
             delay(200L)
         }
     }
@@ -462,6 +467,7 @@ private fun PlaybackScreen(
                 Column(Modifier.fillMaxSize()) {
                     PlayerTopBar(
                         title = title,
+                        counter = counter,
                         showExtract = extractItem != null,
                         menuOpen = menuOpen,
                         onMenuOpenChange = { menuOpen = it },
@@ -546,6 +552,7 @@ private val TimeStyle = TextStyle(
 @Composable
 private fun PlayerTopBar(
     title: String,
+    counter: String?,
     showExtract: Boolean,
     menuOpen: Boolean,
     onMenuOpenChange: (Boolean) -> Unit,
@@ -574,6 +581,14 @@ private fun PlayerTopBar(
                 .weight(1f)
                 .padding(horizontal = 12.dp),
         )
+        if (counter != null) {
+            Text(
+                text = counter,
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Ink,
+                maxLines = 1,
+            )
+        }
         if (showExtract) {
             Box {
                 GlassIconButton(

@@ -793,9 +793,8 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                             keyExportText = text
                         }
                     },
-                    onOpenEntry = { entry ->
-                        if (entry.isVideo) state.go(Screen.VaultPlayer(entry))
-                        else state.go(Screen.VaultPhoto(entry))
+                    onOpenEntry = { mediaEntries, index ->
+                        state.go(Screen.VaultMedia(mediaEntries, index))
                     },
                     onMoveEntry = { pendingMove = it },
                     onMoveOutEntry = { pendingMoveOut = it },
@@ -1551,7 +1550,7 @@ private fun UnlockedVaultContent(
     onBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onExportKey: () -> Unit,
-    onOpenEntry: (VaultEntry) -> Unit,
+    onOpenEntry: (entries: List<VaultEntry>, index: Int) -> Unit,
     onMoveEntry: (VaultEntry) -> Unit,
     onMoveOutEntry: (VaultEntry) -> Unit,
     onDeleteEntry: (VaultEntry) -> Unit,
@@ -1637,7 +1636,9 @@ private fun UnlockedVaultContent(
                             entry = entry,
                             store = store,
                             thumbnails = thumbnails,
-                            onClick = { onOpenEntry(entry) },
+                            onClick = {
+                                onOpenEntry(visibleEntries, visibleEntries.indexOf(entry))
+                            },
                             onMove = { onMoveEntry(entry) },
                             onMoveOut = { onMoveOutEntry(entry) },
                             onDelete = { onDeleteEntry(entry) },

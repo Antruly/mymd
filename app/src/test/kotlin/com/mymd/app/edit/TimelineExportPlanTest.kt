@@ -1,0 +1,178 @@
+package com.mymd.app.edit
+
+import com.mymd.app.model.Clip
+import com.mymd.app.model.Project
+import com.mymd.app.model.TextOverlay
+import com.mymd.app.model.Track
+import com.mymd.app.model.TrackKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TimelineExportPlanTest {
+
+    private fun video(id: String, start: Long, inMs: Long, outMs: Long, speed: Float = 1f) =
+        Clip(
+            id = id,
+            sourcePath = "/videos/$id.mp4",
+            sourceDurationMs = 20_000L,
+            inMs = inMs,
+            outMs = outMs,
+            timelineStartMs = start,
+            speed = speed,
+        )
+
+    private fun textClip(id: String, start: Long, duration: Long) = Clip(
+        id = id,
+        sourcePath = "",
+        sourceDurationMs = 0L,
+        inMs = 0L,
+        outMs = duration,
+        timelineStartMs = start,
+        text = TextOverlay("标题", sizePx = 48, colorHex = "#FFD400"),
+    )
+
+    private fun stickerClip(id: String, start: Long, duration: Long, path: String = "/work/sticker.png") =
+        Clip(
+            id = id,
+            sourcePath = "",
+            sourceDurationMs = 0L,
+            inMs = 0L,
+            outMs = duration,
+            timelineStartMs = start,
+            stickerPath = path,
+        )
+
+    private fun project(tracks: List<Track>) = Project(
+        id = "p",
+        name = "测试",
+        createdAt = 1L,
+        updatedAt = 2L,
+        width = 720,
+        height = 1280,
+        fps = 30,
+        tracks = tracks,
+    )
+
+    private fun filterOf(args: List<String>): String = args[args.indexOf("-filter_complex") + 1]
+
+    @Test
+    fun clipsAreConcatenatedInTimelineOrderWithTrimValues() {
+        val project = project(
+            listOf(
+                Track(
+                    "v", TrackKind.VIDEO, listOf(
+                        video("b", 2_000, 1_000, 4_000),
+                        video("a", 0, 500, 2_500),
+                    ),
+                ),
+            ),
+        )
+        val args = TimelineExportPlan.build(project, "/out.mp4", emptyMap(), "")
+        val filter = filterOf(args)
+
+        val inputA = args.indexOf("/videos/a.mp4")
+        val inputB = args.indexOf("/videos/b.mp4")
+        assertTrue(inputA in 0 until inputB)
+
+        assertTrue(filter.contains("trim=start=0.500:end=2.500,setpts=PTS-STARTPTS"))
+        assertTrue(filter.contains("trim=start=1.000:end=4.000,setpts=PTS-STARTPTS"))
+        assertTrue(filter.contains("concat=n=2:v=1:a=1"))
+        assertTrue(filter.contains("scale=720:1280:force_original_aspect_ratio=decrease"))
+        assertTrue(filter.contains("[0:a]atrim=start=0.500:end=2.500"))
+        assertTrue(args.containsAll(listOf("-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart")))
+        assertEquals("/out.mp4", args.last())
+    }
+
+    @Test
+    fun speedHalvesTheVideoAndUsesAtempo() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000, speed = 2f)))),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        assertTrue(filter.contains("setpts=PTS/2"))
+        assertTrue(filter.contains("atempo=2"))
+        assertTrue(filter.contains("trim=start=0.000:end=4.000"))
+    }
+
+    @Test
+    fun gapsBecomeBlackSilentSegments() {
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 1_000, 0, 1_000))),
+            ),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        assertTrue(filter.contains("color=c=black:s=720x1280:r=30:d=1.000"))
+        assertTrue(filter.contains("anullsrc=r=48000:cl=stereo,atrim=duration=1.000"))
+        assertTrue(filter.contains("concat=n=2:v=1:a=1"))
+    }
+
+    @Test
+    fun textWindowAndStickerWindowUseTimelineSeconds() {
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 6_000))),
+                Track("t", TrackKind.TEXT, listOf(textClip("t1", 2_000, 2_000))),
+                Track("s", TrackKind.STICKER, listOf(stickerClip("s1", 4_000, 1_500))),
+            ),
+        )
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            mapOf("t1" to "/work/t.txt"),
+            "/system/fonts/font.ttf",
+        )
+        val filter = filterOf(args)
+
+        assertTrue(filter.contains("textfile='/work/t.txt'"))
+        assertTrue(filter.contains("fontfile='/system/fonts/font.ttf'"))
+        assertTrue(filter.contains("enable='between(t\\,2.000\\,4.000)'"))
+        assertTrue(filter.contains("overlay="))
+        assertTrue(filter.contains("between(t\\,4.000\\,5.500)"))
+        assertTrue(args.contains("/work/sticker.png"))
+        assertTrue(filter.contains("scale=202:202"))
+        // Concatenated picture is fed into the overlay chain, in start order.
+        assertTrue(filter.contains("[vcat]drawtext="))
+        assertTrue(filter.contains("overlay="))
+    }
+
+    @Test
+    fun silentAndImageSourcesGetSyntheticAudio() {
+        val project = project(
+            listOf(
+                Track(
+                    "v", TrackKind.VIDEO, listOf(
+                        video("a", 0, 0, 2_000),
+                        video("b", 2_000, 0, 1_000),
+                    ),
+                ),
+            ),
+        )
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            silentSources = setOf("/videos/b.mp4"),
+            imageSources = setOf("/videos/b.mp4"),
+        )
+        val filter = filterOf(args)
+
+        assertTrue(args.containsAll(listOf("-loop", "1", "-t", "1.000")))
+        assertTrue(filter.contains("anullsrc=r=48000:cl=stereo,atrim=duration=1.000"))
+        assertTrue(filter.contains("[0:a]atrim"))
+    }
+
+    @Test
+    fun singleClipStillProducesAConcat() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 1_000, 3_000)))),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+        assertTrue(filter.contains("concat=n=1:v=1:a=1[vcat][acat]"))
+        assertTrue(filter.endsWith("[vcat][acat]"))
+    }
+}

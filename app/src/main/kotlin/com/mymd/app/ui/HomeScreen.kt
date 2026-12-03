@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Lock
@@ -91,9 +92,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.ProjectStore
 import com.mymd.app.data.VaultStore
+import com.mymd.app.model.Clip
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
+import com.mymd.app.model.Project
+import com.mymd.app.model.durationMs
 import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.AuroraBackground
 import com.mymd.app.ui.components.FadeRise
@@ -104,10 +109,14 @@ import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatRelative
 import com.mymd.app.ui.util.formatSize
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 /** Refreshes [onResume] every time the screen comes back to the foreground. */
 @Composable
@@ -175,6 +184,9 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var vaultTargetLabel by remember { mutableStateOf("") }
     var vaultPendingItem by remember { mutableStateOf<MediaItem?>(null) }
     var tool by remember { mutableStateOf<Tool?>(null) }
+    var projectSheet by remember { mutableStateOf(false) }
+    var projects by remember { mutableStateOf<List<Project>>(emptyList()) }
+    val projectStore = remember { ProjectStore(File(context.filesDir, "projects")) }
 
     suspend fun refresh() {
         val (v, p, a) = coroutineScope {
@@ -298,6 +310,38 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         }
     }
 
+    /** Creates a one-clip project for [item] and opens the multitrack editor. */
+    fun openInTimeline(item: MediaItem) {
+        scope.launch {
+            val duration = withContext(Dispatchers.IO) {
+                if (item.kind == MediaKind.VIDEO) {
+                    repository.durationMs(item.file).coerceAtLeast(500L)
+                } else {
+                    3_000L
+                }
+            }
+            val clip = Clip(
+                id = UUID.randomUUID().toString(),
+                sourcePath = item.file.absolutePath,
+                sourceDurationMs = duration,
+                inMs = 0L,
+                outMs = duration,
+                timelineStartMs = 0L,
+            )
+            val created = withContext(Dispatchers.IO) {
+                projectStore.create(item.name.substringBeforeLast('.'), seedClips = listOf(clip))
+            }
+            state.go(Screen.ProjectEditor(created.id))
+        }
+    }
+
+    fun openProjects() {
+        projectSheet = true
+        scope.launch {
+            projects = withContext(Dispatchers.IO) { projectStore.list() }
+        }
+    }
+
     val video = stats[MediaKind.VIDEO] ?: KindStat(0, 0L)
     val photo = stats[MediaKind.PHOTO] ?: KindStat(0, 0L)
     val audioStat = stats[MediaKind.AUDIO] ?: KindStat(0, 0L)
@@ -328,7 +372,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 }
                 item(key = "hero") {
                     FadeRise(visible = true, delayMs = 40) {
-                        HeroCard(onClick = { sourceSheet = true })
+                        HeroCard(onClick = { openProjects() })
                     }
                 }
                 item(key = "tools") {
@@ -467,6 +511,35 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             onFiles = {
                 sourceSheet = false
                 openFiles()
+            },
+        )
+    }
+
+    if (projectSheet) {
+        ProjectSheet(
+            projects = projects,
+            onDismiss = { projectSheet = false },
+            onCreate = {
+                projectSheet = false
+                scope.launch {
+                    val created = withContext(Dispatchers.IO) { projectStore.create("新工程") }
+                    state.go(Screen.ProjectEditor(created.id))
+                }
+            },
+            onOpen = { project ->
+                projectSheet = false
+                state.go(Screen.ProjectEditor(project.id))
+            },
+            onDuplicate = { project ->
+                projectSheet = false
+                scope.launch {
+                    val copy = withContext(Dispatchers.IO) { projectStore.duplicate(project.id) }
+                    if (copy != null) {
+                        state.go(Screen.ProjectEditor(copy.id))
+                    } else {
+                        snackbarHostState.showSnackbar("复制失败")
+                    }
+                }
             },
         )
     }
@@ -695,6 +768,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             onExtract = {
                 quickItem = null
                 extract(item)
+            },
+            onMultiTrack = {
+                quickItem = null
+                openInTimeline(item)
             },
             onAddToVault = if (vaultVisible) {
                 {
@@ -1361,6 +1438,93 @@ private fun SheetActionRow(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun ProjectSheet(
+    projects: List<Project>,
+    onDismiss: () -> Unit,
+    onCreate: () -> Unit,
+    onOpen: (Project) -> Unit,
+    onDuplicate: (Project) -> Unit,
+) {
+    SheetScaffold(onDismiss = onDismiss) {
+        Text(
+            text = "多轨编辑",
+            style = MaterialTheme.typography.titleMedium,
+            color = Palette.Ink,
+        )
+        Text(
+            text = "一个工程一条时间线：多段视频、文字与贴纸",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+            modifier = Modifier.padding(top = 3.dp, bottom = 6.dp),
+        )
+        SheetActionRow(
+            icon = Icons.Filled.Add,
+            tint = Palette.Accent,
+            title = "新建工程",
+            subtitle = "从空白时间线开始",
+            onClick = onCreate,
+        )
+        if (projects.isNotEmpty()) {
+            Text(
+                text = "继续编辑",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(projects, key = { it.id }) { project ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onOpen(project) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = project.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Palette.Ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${formatDuration(project.durationMs())} · " +
+                                    formatRelative(project.updatedAt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Palette.Muted,
+                            )
+                        }
+                        Text(
+                            text = "复制",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Palette.Accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onDuplicate(project) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = null,
+                            tint = Palette.Muted.copy(alpha = 0.6f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun SourceSheet(
     onDismiss: () -> Unit,
     onAlbum: () -> Unit,
@@ -1435,6 +1599,7 @@ private fun QuickActionSheet(
     onTrim: () -> Unit,
     onMosaic: () -> Unit,
     onExtract: () -> Unit,
+    onMultiTrack: () -> Unit,
     onAddToVault: (() -> Unit)?,
 ) {
     SheetScaffold(onDismiss = onDismiss) {
@@ -1452,6 +1617,15 @@ private fun QuickActionSheet(
             modifier = Modifier.padding(top = 3.dp, bottom = 6.dp),
         )
         SheetActionRow(Icons.Filled.PlayArrow, Palette.Accent2, "播放", onClick = onPlay)
+        if (item.kind == MediaKind.VIDEO || item.kind == MediaKind.PHOTO) {
+            SheetActionRow(
+                Icons.Filled.Movie,
+                Palette.Accent,
+                "在多轨编辑器中打开",
+                subtitle = "片段 · 文字 · 贴纸",
+                onClick = onMultiTrack,
+            )
+        }
         if (item.kind == MediaKind.VIDEO) {
             SheetActionRow(Icons.Filled.ContentCut, Palette.Video, "剪辑", onClick = onTrim)
             SheetActionRow(Icons.Filled.BlurOn, Palette.Photo, "打码贴纸", onClick = onMosaic)

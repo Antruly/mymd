@@ -104,6 +104,8 @@ class MainActivity : ComponentActivity() {
                             is Screen.Trim -> TrimScreen(screen.item, repository)
                             is Screen.Mosaic -> MosaicScreen(screen.item, repository)
                             is Screen.PhotoEditor -> PhotoEditorScreen(screen.item, repository)
+                            is Screen.ProjectEditor ->
+                                com.mymd.app.ui.editor.TimelineScreen(screen.projectId, repository)
                             Screen.Vault -> VaultScreen(vaultStore, repository)
                             Screen.Settings -> SettingsScreen(
                                 store = vaultStore,

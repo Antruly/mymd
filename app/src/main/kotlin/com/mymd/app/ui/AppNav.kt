@@ -25,6 +25,7 @@ sealed interface Screen {
     data class Trim(val item: MediaItem) : Screen
     data class Mosaic(val item: MediaItem) : Screen
     data class PhotoEditor(val item: MediaItem) : Screen
+    data class ProjectEditor(val projectId: String) : Screen
     data object Vault : Screen
     data object Settings : Screen
     data object About : Screen

@@ -15,6 +15,12 @@ data class VaultEntry(
     val durationMs: Long, val isVideo: Boolean, val addedAt: Long,
     val folderId: String? = null,
     val trashedAt: Long? = null,
+    /**
+     * Folder the plaintext came from, relative to `AppDirs.mediaRoot`
+     * (`""` = media root, `"videos/2024"`, …). Null when unknown: SAF imports
+     * and entries written before this field existed.
+     */
+    val originDir: String? = null,
 )
 
 data class EditProgress(val fraction: Float, val label: String)

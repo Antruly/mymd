@@ -29,6 +29,20 @@ object AppDirs {
     val videos: File get() = File(root(), "media/videos")
     val photos: File get() = File(root(), "media/photos")
     val audio: File get() = File(root(), "media/audio")
+
+    /** Parent of the typed media dirs; origin folders are relative to this. */
+    val mediaRoot: File get() = File(root(), "media")
+
+    /**
+     * Folder of [file] relative to [mediaRoot] (`""` = the media root), or
+     * null when the file does not live inside it (e.g. a SAF-import scratch).
+     */
+    fun originDirOf(file: File): String? {
+        val root = mediaRoot.absoluteFile.toPath().normalize()
+        val parent = file.absoluteFile.parentFile?.toPath()?.normalize() ?: return null
+        if (!parent.startsWith(root)) return null
+        return root.relativize(parent).toString().replace(File.separatorChar, '/')
+    }
     val vault: File get() = File(root(), "vault")
     val work: File get() = File(root(), "work")
 

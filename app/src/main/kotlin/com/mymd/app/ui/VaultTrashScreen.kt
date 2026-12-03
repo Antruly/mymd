@@ -147,7 +147,7 @@ fun VaultTrashScreen(store: VaultStore) {
                             entry = entry,
                             onRestore = {
                                 scope.launch {
-                                    withContext(Dispatchers.IO) { store.restoreEntry(entry) }
+                                    withContext(Dispatchers.IO) { store.restoreFromTrash(entry) }
                                     refresh()
                                 }
                             },

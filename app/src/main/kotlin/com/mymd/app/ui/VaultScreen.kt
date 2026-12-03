@@ -321,6 +321,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var pendingDelete by remember { mutableStateOf<VaultEntry?>(null) }
     var pendingMove by remember { mutableStateOf<VaultEntry?>(null) }
     var pendingMoveOut by remember { mutableStateOf<VaultEntry?>(null) }
+    var pendingExport by remember { mutableStateOf<VaultEntry?>(null) }
     var pendingFolderDelete by remember { mutableStateOf<VaultFolder?>(null) }
     var pendingRename by remember { mutableStateOf<VaultFolder?>(null) }
     var createFolderOpen by remember { mutableStateOf(false) }
@@ -648,17 +649,16 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
         }
     }
 
-    fun moveOut(entry: VaultEntry) {
+    fun moveOutToOrigin(entry: VaultEntry) {
         if (progressJob != null) return
         val job = scope.launch {
-            progressState = VaultProgress("正在移出保险箱", 0f, "正在解密并移出")
-            val outcome = withContext(Dispatchers.IO) { runCatching { store.moveOut(entry) } }
+            progressState = VaultProgress("正在移出保险箱", 0f, "正在解密到原目录")
+            val outcome = withContext(Dispatchers.IO) { runCatching { store.restoreEntry(entry) } }
             progressState = null
             progressJob = null
             outcome.onSuccess { file ->
                 refresh()
-                val folder = if (entry.isVideo) "视频" else "照片"
-                snackbarHostState.showSnackbar("已移出到 $folder：${file.name}")
+                snackbarHostState.showSnackbar("已恢复到 ${displayPath(file)}")
             }.onFailure { error ->
                 if (error !is CancellationException) {
                     snackbarHostState.showSnackbar("移出失败")
@@ -666,6 +666,34 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
             }
         }
         progressJob = job
+    }
+
+    fun exportToChosen(entry: VaultEntry, treeUri: Uri) {
+        if (progressJob != null) return
+        val job = scope.launch {
+            progressState = VaultProgress("正在移出保险箱", 0f, "正在解密并写入所选目录")
+            val outcome = withContext(Dispatchers.IO) { runCatching { store.exportTo(entry, treeUri) } }
+            progressState = null
+            progressJob = null
+            outcome.onSuccess {
+                snackbarHostState.showSnackbar("已保存到你选择的目录")
+            }.onFailure { error ->
+                if (error !is CancellationException) {
+                    snackbarHostState.showSnackbar("保存失败")
+                }
+            }
+        }
+        progressJob = job
+    }
+
+    val exportTreeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        awaitingPicker = false
+        val entry = pendingExport
+        pendingExport = null
+        if (uri == null || entry == null) return@rememberLauncherForActivityResult
+        exportToChosen(entry, uri)
     }
 
     fun openLibraryPicker() {
@@ -1086,31 +1114,19 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     }
 
     pendingMoveOut?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingMoveOut = null },
-            containerColor = Palette.Surface,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("移出保险箱") },
-            text = {
-                Text(
-                    "将解密「${target.alias}」到${if (target.isVideo) "视频" else "照片"}文件夹，" +
-                        "并从保险箱删除密文。失败时密文会保留。",
-                )
+        MoveOutSheet(
+            entry = target,
+            onRestoreToOrigin = {
+                pendingMoveOut = null
+                moveOutToOrigin(target)
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingMoveOut = null
-                    moveOut(target)
-                }) {
-                    Text("移出", color = Palette.Accent)
-                }
+            onChooseDirectory = {
+                pendingMoveOut = null
+                pendingExport = target
+                awaitingPicker = true
+                exportTreeLauncher.launch(null)
             },
-            dismissButton = {
-                TextButton(onClick = { pendingMoveOut = null }) {
-                    Text("取消", color = Palette.Muted)
-                }
-            },
+            onDismiss = { pendingMoveOut = null },
         )
     }
 
@@ -1977,6 +1993,15 @@ private fun VaultCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                entry.originDir?.let { origin ->
+                    Text(
+                        text = "来自 ${originLabel(origin)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         DropdownMenu(
@@ -2391,6 +2416,70 @@ private fun LibraryRow(item: MediaItem, checked: Boolean, onToggle: () -> Unit) 
         }
     }
 }
+
+/**
+ * "Take out of the vault" choices: back to the folder it was imported from,
+ * or into any folder the user picks through SAF.
+ */
+@Composable
+private fun MoveOutSheet(
+    entry: VaultEntry,
+    onRestoreToOrigin: () -> Unit,
+    onChooseDirectory: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val origin = originLabel(entry.originDir)
+    Dialog(onDismissRequest = onDismiss) {
+        GlassCard(corner = 22.dp, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
+                Text(
+                    text = "移出保险箱",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Palette.Ink,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "解密「${entry.alias}」后保存到文件。恢复到原目录会同时删除保险箱里的密文。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+                Spacer(Modifier.height(14.dp))
+                SourceOption(
+                    icon = Icons.Filled.Restore,
+                    title = "恢复到原目录（$origin）",
+                    subtitle = "解密后从保险箱移除密文",
+                    onClick = onRestoreToOrigin,
+                )
+                Spacer(Modifier.height(10.dp))
+                SourceOption(
+                    icon = Icons.Filled.FolderOpen,
+                    title = "选择其他目录…",
+                    subtitle = "用系统选择器挑一个文件夹，保留保险箱里的密文",
+                    onClick = onChooseDirectory,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** `""` → 媒体根目录; otherwise the relative folder path as stored. */
+private fun originLabel(originDir: String?): String =
+    if (originDir.isNullOrEmpty()) "媒体根目录" else originDir
+
+/** Path of [file] relative to the media root, for the restore toast. */
+private fun displayPath(file: File): String =
+    AppDirs.originDirOf(file)?.let { rel ->
+        if (rel.isEmpty()) file.name else "$rel/${file.name}"
+    } ?: file.absolutePath
 
 @Composable
 private fun MoveEntryDialog(
@@ -2957,6 +3046,7 @@ private suspend fun importFromUris(
                     isVideo = isVideo,
                     folderId = folderId,
                     displayName = originalName,
+                    originDir = AppDirs.originDirOf(scratch),
                     onProgress = { value ->
                         val fraction =
                             (index + value.coerceIn(0f, 1f)) / uris.size.toFloat()
@@ -3003,6 +3093,7 @@ private suspend fun importFromLibrary(
                 isVideo = item.isVideo,
                 folderId = folderId,
                 displayName = item.name,
+                originDir = AppDirs.originDirOf(item.file),
                 onProgress = { value ->
                     val fraction =
                         (index + value.coerceIn(0f, 1f)) / items.size.toFloat()

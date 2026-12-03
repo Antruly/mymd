@@ -112,4 +112,7 @@ dependencies {
     implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:8.1.9")
 
     testImplementation("junit:junit:4.13.2")
+    // Android's org.json stub at unit-test runtime is not implemented; the
+    // real artifact lets index tests encode/decode without an emulator.
+    testImplementation("org.json:json:20240303")
 }

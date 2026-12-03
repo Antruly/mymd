@@ -117,16 +117,29 @@ object RenderTimeline {
             val fit = GlMatrix.fitMatrix(
                 source.width, source.height, project.width, project.height,
             )
+            // Rotate in pixel space, not NDC: the project frame is usually not
+            // square, so an NDC rotation would shear the picture. [fit] already
+            // keeps the source aspect; its pixel size times [scale] is the
+            // layer's on-frame extent.
+            val fittedWidthPx = fit[0] * project.width
+            val fittedHeightPx = fit[5] * project.height
+            val scaled = GlMatrix.pixelMatrix(
+                frameWidth = project.width,
+                frameHeight = project.height,
+                widthPx = fittedWidthPx * scale,
+                heightPx = fittedHeightPx * scale,
+                rotationDeg = rotation,
+            )
             val model = GlMatrix.modelMatrix(
                 x = x,
                 y = y,
-                scaleX = scale,
-                scaleY = scale,
-                rotationDeg = rotation,
+                scaleX = 1f,
+                scaleY = 1f,
+                rotationDeg = 0f,
             )
             ordered += GlLayer(
                 textureId = textureId,
-                matrix = GlMatrix.multiply(model, fit),
+                matrix = GlMatrix.multiply(model, scaled),
                 alpha = alpha.coerceIn(0f, 1f),
                 // First track is topmost: give it the highest z so it is drawn
                 // last, on top of the tracks below it.

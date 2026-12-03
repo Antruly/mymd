@@ -430,7 +430,15 @@ class TimelinePlayback(val player: ExoPlayer) {
             player.playbackParameters = PlaybackParameters(speed)
         }
         val clipTrack = project.trackOf(clip.id)
-        val volume = if (clipTrack?.muted == true) 0f else clip.volume.coerceIn(0f, 1f)
+        // `原声` off, a muted track or a muted clip all silence the base video;
+        // the GL preview keeps this player as its audio source only.
+        val volume = if (
+            !project.originalAudio || clipTrack?.muted == true || clip.muted
+        ) {
+            0f
+        } else {
+            clip.volume.coerceIn(0f, 1f)
+        }
         if (appliedVolume != volume) {
             appliedVolume = volume
             player.volume = volume

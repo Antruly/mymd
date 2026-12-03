@@ -188,6 +188,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
     // Second player for the PIP video track (issue #11); follows the same clock.
     val pipPlayback = remember { PipPlayback(context) }
+    // GL is the default preview; 渲染测试 can switch back to ExoPlayer (#12a).
+    var previewBackend by remember { mutableStateOf(PreviewBackendPrefs.read(context)) }
+    var previewFps by remember { mutableIntStateOf(0) }
     val exporter = remember { TimelineExporter() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -511,6 +514,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         }
                     }
                 }
+                Lifecycle.Event.ON_RESUME -> {
+                    // Pick up a backend change made in 设置 → 渲染测试.
+                    previewBackend = PreviewBackendPrefs.read(context)
+                }
                 else -> Unit
             }
         }
@@ -668,6 +675,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 },
                 onPipEditStart = { beginEdit() },
                 onPipEditEnd = { finishEdit() },
+                previewBackend = previewBackend,
+                onGlFallback = {
+                    showToast("预览已降级")
+                    playback.resync(current)
+                },
+                onFps = { previewFps = it },
                 modifier = slotModifier,
             )
         }
@@ -690,6 +703,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     playback.debugDiagnostics = true
                     showPlaybackStats = true
                 },
+                fps = if (previewBackend == PreviewBackend.GL) previewFps else null,
+                showFps = playback.debugDiagnostics && previewBackend == PreviewBackend.GL,
             )
         }
     }
@@ -1515,6 +1530,8 @@ private fun Transport(
     onStep: (Long) -> Unit,
     onToggleLoop: () -> Unit,
     onLongPressTime: () -> Unit,
+    fps: Int? = null,
+    showFps: Boolean = false,
 ) {
     Row(
         modifier = Modifier
@@ -1556,10 +1573,21 @@ private fun Transport(
             active = loop,
         ) { onToggleLoop() }
         Spacer(Modifier.weight(1f))
+        // Debug-only GL frame rate, toggled with the long-press diagnostics.
+        if (showFps && fps != null) {
+            Text(
+                text = "$fps fps",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Accent2,
+            )
+        }
         Text(
             text = if (playing) "预览播放中" else "已暂停",
             style = MaterialTheme.typography.labelSmall,
             color = Palette.Muted,
+            maxLines = 1,
         )
     }
 }

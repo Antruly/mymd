@@ -65,6 +65,8 @@ import com.mymd.app.render.GlMatrix
 import com.mymd.app.render.RenderTimeline
 import com.mymd.app.render.TrackDecoder
 import com.mymd.app.ui.components.GlassSlider
+import com.mymd.app.ui.editor.PreviewBackend
+import com.mymd.app.ui.editor.PreviewBackendPrefs
 import com.mymd.app.ui.editor.TimelineMap
 import com.mymd.app.ui.theme.Palette
 import java.io.File
@@ -115,8 +117,8 @@ private fun defaultTriLayers(): List<TriLayerParams> = listOf(
  * sliders, to check z ordering and halo-free blending. 单路视频 and
  * 双路视频(PIP) decode real video frames through [TrackDecoder] into OES
  * textures and present them with [GlCompositor], driven by [FrameClock] at
- * display refresh. The editor preview stays on ExoPlayer until issue #12; this
- * screen is a harness only.
+ * display refresh. This screen also hosts the `预览后端：GL / ExoPlayer` switch
+ * for the multitrack editor preview (issue #12a); GL is the default.
  */
 @Composable
 fun DebugRenderScreen() {
@@ -148,6 +150,7 @@ fun DebugRenderScreen() {
     var showLibrary by remember { mutableStateOf(false) }
     var view by remember { mutableStateOf<GlDebugView?>(null) }
     var scrubMs by remember { mutableStateOf<Long?>(null) }
+    var previewBackend by remember { mutableStateOf(PreviewBackendPrefs.read(context)) }
 
     LaunchedEffect(Unit) {
         library = withContext(Dispatchers.IO) {
@@ -232,6 +235,37 @@ fun DebugRenderScreen() {
                 modifier = Modifier.padding(end = 10.dp),
             )
         }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "预览后端",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+            PreviewBackend.entries.forEach { backend ->
+                ModeChip(
+                    label = backend.label,
+                    selected = previewBackend == backend,
+                    onClick = {
+                        previewBackend = backend
+                        PreviewBackendPrefs.write(context, backend)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        Text(
+            text = "编辑器预览的取帧方式；改完回到编辑器生效。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+        )
 
         AndroidView(
             factory = { ctx ->

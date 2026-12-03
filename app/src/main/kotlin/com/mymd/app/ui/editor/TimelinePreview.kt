@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -60,6 +61,7 @@ import com.mymd.app.model.overlayClipsInDrawOrderAt
 import com.mymd.app.model.pipClipAt
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
+import com.mymd.app.render.GlPreviewView
 import com.mymd.app.ui.components.TextFrame
 import com.mymd.app.ui.components.drawStickerClip
 import com.mymd.app.ui.components.drawTextOverlay
@@ -131,6 +133,12 @@ fun TimelinePreview(
     onPipLiveChange: (Clip) -> Unit = {},
     onPipEditStart: () -> Unit = {},
     onPipEditEnd: () -> Unit = {},
+    /** GL compositor (default) or the legacy ExoPlayer preview (issue #12a). */
+    previewBackend: PreviewBackend = PreviewBackend.GL,
+    /** Fired once when the GL path cannot open a decoder and degrades. */
+    onGlFallback: () -> Unit = {},
+    /** Measured GL preview frame rate, once per second while playing. */
+    onFps: (Int) -> Unit = {},
 ) {
     val player = playback.player
     val bitmaps = remember { mutableStateMapOf<String, androidx.compose.ui.graphics.ImageBitmap>() }
@@ -138,6 +146,13 @@ fun TimelinePreview(
     val projectState by rememberUpdatedState(project)
     val density = LocalDensity.current
     val keyboard = LocalSoftwareKeyboardController.current
+    // A codec failure degrades this project to ExoPlayer until the backend is
+    // switched; the GL view is removed so its surface is released.
+    var glFailed by remember(project.id) { mutableStateOf(false) }
+    val useGl = previewBackend == PreviewBackend.GL && !glFailed
+    val latestOnGlFallback by rememberUpdatedState(onGlFallback)
+    val latestOnFps by rememberUpdatedState(onFps)
+    LaunchedEffect(previewBackend) { glFailed = false }
 
     // Inline editing is local to the preview: double tap starts it, back or a
     // tap outside commits one undoable text change.
@@ -146,7 +161,8 @@ fun TimelinePreview(
     val focusRequester = remember { FocusRequester() }
 
     // Drives the timeline clock; also flushes a throttled scrub seek while idle.
-    LaunchedEffect(playback, pipPlayback) {
+    LaunchedEffect(playback, pipPlayback, useGl) {
+        if (useGl) pipPlayback?.pause()
         while (isActive) {
             if (playback.playing) {
                 val elapsed = playback.elapsedSinceLastTickMs()
@@ -155,17 +171,21 @@ fun TimelinePreview(
                 playback.elapsedSinceLastTickMs()
                 playback.pump(projectState)
             }
-            // The PIP player follows the same clock but has no clock of its own;
-            // outside the PIP clip it idles and the overlay layer stays hidden.
-            pipPlayback?.sync(projectState, playback.playheadMs, playback.playing)
+            // The PIP player follows the same clock but has no clock of its
+            // own; outside the PIP clip it idles and the overlay layer stays
+            // hidden. The GL backend composites the PIP track instead.
+            if (!useGl) {
+                pipPlayback?.sync(projectState, playback.playheadMs, playback.playing)
+            }
             delay(33L)
         }
     }
 
-    // Reload when an edit changes clip boundaries or speed.
-    LaunchedEffect(project) {
+    // Reload when an edit changes clip boundaries or speed, or when the
+    // backend swaps the player between video output and audio-only.
+    LaunchedEffect(project, useGl) {
         playback.resync(project)
-        pipPlayback?.resync()
+        if (!useGl) pipPlayback?.resync()
     }
 
     val overlayClips = project.overlayClipsInDrawOrderAt(playhead)
@@ -336,24 +356,69 @@ fun TimelinePreview(
                 .clipToBounds()
                 .onSizeChanged(onPictureSize),
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setBackgroundColor(android.graphics.Color.BLACK)
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
-                        // Hold the previous frame through clip transitions
-                        // instead of flashing the black shutter (issue #4).
-                        setKeepContentOnPlayerReset(true)
-                    }
-                },
-                update = { view -> view.player = player },
-                onRelease = { view -> view.player = null },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(2.dp)),
-            )
+            if (useGl) {
+                AndroidView(
+                    factory = { ctx ->
+                        GlPreviewView(ctx).apply {
+                            // `this.` because the composable's onFps parameter
+                            // would otherwise shadow the view's property.
+                            this.onFps = { value -> latestOnFps(value) }
+                            this.onFallback = {
+                                glFailed = true
+                                latestOnGlFallback()
+                            }
+                            // The clock owns the picture; the hidden player is
+                            // only a sound source and is pulled back when it
+                            // drifts twice in a row. `Player.getCurrentPosition`
+                            // is the source position inside the clipped item.
+                            audioPositionMs = {
+                                val p = playback.player
+                                if (p.playbackState == Player.STATE_READY && p.isPlaying) {
+                                    p.currentPosition
+                                } else {
+                                    null
+                                }
+                            }
+                            onAudioReseek = { expected ->
+                                runCatching { playback.player.seekTo(expected) }
+                            }
+                        }
+                    },
+                    update = { view ->
+                        view.project = projectState
+                        view.positionMs = playback.playheadMs
+                        view.playing = playback.playing
+                    },
+                    onRelease = { view ->
+                        view.project = null
+                        view.playing = false
+                    },
+                    // No Compose clip on this view: a graphics layer around a
+                    // SurfaceView stops it punching a hole in the window and
+                    // the picture would never reach the screen. The parent Box
+                    // already clips to the picture bounds.
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setBackgroundColor(android.graphics.Color.BLACK)
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                            // Hold the previous frame through clip transitions
+                            // instead of flashing the black shutter (issue #4).
+                            setKeepContentOnPlayerReset(true)
+                        }
+                    },
+                    update = { view -> view.player = player },
+                    onRelease = { view -> view.player = null },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(2.dp)),
+                )
+            }
             val image = bitmaps[playback.activeImagePath.orEmpty()]
             if (playback.activeImagePath != null) {
                 if (image != null) {
@@ -369,8 +434,10 @@ fun TimelinePreview(
             }
             // Gaps > 120 ms show black with the timeline timecode (issue #4).
             // The cover stays on through the next clip's prepare so the old
-            // clip's last frame never appears during or after the gap.
-            if (playback.inGap || playback.coverPlayer) {
+            // clip's last frame never appears during or after the gap. The GL
+            // compositor clears to black itself, so only the timecode (and the
+            // ExoPlayer shutter cover) is drawn here.
+            if (playback.inGap || (!useGl && playback.coverPlayer)) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -389,14 +456,16 @@ fun TimelinePreview(
                 }
             }
 
-            // Second video track over the base one (issue #11). Isolated here
-            // so #12 only swaps the body of PipOverlayLayer.
-            PipOverlayLayer(
-                clip = pipClip,
-                player = pipPlayback?.player,
-                image = pipImage,
-                frameSize = frameSizePx,
-            )
+            // Second video track over the base one (issue #11). The GL backend
+            // composites it, so only a photo PIP still needs this Compose layer.
+            if (!useGl || (pipClip != null && isImageSource(pipClip.sourcePath))) {
+                PipOverlayLayer(
+                    clip = pipClip,
+                    player = if (useGl) null else pipPlayback?.player,
+                    image = pipImage,
+                    frameSize = frameSizePx,
+                )
+            }
 
             ComposeCanvas(
                 Modifier

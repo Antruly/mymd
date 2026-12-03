@@ -1,0 +1,477 @@
+package com.mymd.app.render
+
+import android.content.Context
+import android.graphics.PixelFormat
+import android.util.Log
+import android.view.Choreographer
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import com.mymd.app.model.Project
+import com.mymd.app.model.Track
+import com.mymd.app.model.videoTrack
+import com.mymd.app.ui.editor.TimelineMap
+import java.io.File
+import java.util.ArrayDeque
+import java.util.Locale
+
+/**
+ * The editor preview's GL backend (issue #12a).
+ *
+ * A [SurfaceView] whose picture is drawn by [GlCompositor] at display refresh,
+ * instead of ExoPlayer. Every visible video track (up to
+ * [RenderTimeline.MAX_VIDEO_DECODERS]) gets one [TrackDecoder] feeding an OES
+ * texture; their current frames are turned into [GlLayer]s by
+ * [RenderTimeline.layersAt], so preview geometry is the same math the export
+ * uses. Text and sticker overlays stay Compose above this view.
+ *
+ * The view is display-driven and owns no clock: the caller pushes
+ * [positionMs] and [playing] from [com.mymd.app.ui.editor.TimelinePlayback],
+ * which remains the single source of truth. Audio is unaffected — the
+ * caller's hidden player keeps playing; this view only reports drift through
+ * [audioPositionMs] and calls [onAudioReseek] when [AudioDriftGuard] trips.
+ *
+ * Decoders are created when a track first appears and released when it is no
+ * longer visible or its source changes. If every decoder track fails to open,
+ * [onFallback] fires once and the caller swaps back to the ExoPlayer preview.
+ */
+class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+
+    /** Called once per second while playing with the measured frame rate. */
+    var onFps: ((Int) -> Unit)? = null
+
+    /** Called when no decoder track can open; the caller shows the fallback. */
+    var onFallback: (() -> Unit)? = null
+
+    /**
+     * Returns the hidden audio player's position inside the current clip, or
+     * null when it is not playing (paused, buffering, or no audio).
+     */
+    var audioPositionMs: (() -> Long?)? = null
+
+    /** Re-seek the hidden audio player to this clip-relative position. */
+    var onAudioReseek: ((Long) -> Unit)? = null
+
+    /** The project being previewed; changing it rebuilds per-track maps. */
+    var project: Project? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            maps.clear()
+            if (value != null) {
+                compositor?.setContentSize(value.width, value.height)
+            }
+            requestFrame()
+        }
+
+    /** Timeline playhead in milliseconds. */
+    var positionMs: Long = 0L
+        set(value) {
+            if (field == value) return
+            field = value
+            // While playing, the display loop redraws anyway; a forced extra
+            // frame here would just double the decodes.
+            if (!playing) requestFrame()
+        }
+
+    var playing: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                framesInWindow = 0
+                fpsWindowStartNs = 0L
+            }
+            requestFrame()
+        }
+
+    private class Slot(
+        val trackId: String,
+        var map: TimelineMap,
+        var track: Track,
+        val sourcePath: String,
+        val decoder: TrackDecoder,
+        val external: GlCompositor.ExternalTexture,
+    )
+
+    private var compositor: GlCompositor? = null
+    private val slots = LinkedHashMap<String, Slot>()
+    private val maps = HashMap<String, TimelineMap>()
+    private var mapProject: Project? = null
+
+    /** Source keys (`trackId|path`) whose codec could not be opened. */
+    private val unavailable = HashSet<String>()
+    private var fallbackTriggered = false
+
+    private var animating = false
+    private var forceDraw = true
+    private var lastRenderedPositionMs = Long.MIN_VALUE
+    private var settleUntilNs = 0L
+
+    private val driftGuard = AudioDriftGuard()
+    private var lastDriftCheckNs = 0L
+
+    private var framesInWindow = 0
+    private var fpsWindowStartNs = 0L
+    private var fpsWarned = false
+    private val fpsHistory = ArrayDeque<Int>()
+
+    private val texMatrix = FloatArray(16)
+    private val frameCallback = Choreographer.FrameCallback { doFrame(it) }
+
+    init {
+        holder.addCallback(this)
+        holder.setFormat(PixelFormat.RGBA_8888)
+        setZOrderOnTop(false)
+        // No view background: SurfaceView punches its own hole in the window,
+        // and an opaque View background drawn by the window would cover it.
+    }
+
+    // ---- surface lifecycle ---------------------------------------------------
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val compositor = GlCompositor(holder.surface)
+        this.compositor = compositor
+        project?.let { compositor.setContentSize(it.width, it.height) }
+        resize(holder)
+        fallbackTriggered = false
+        forceDraw = true
+        lastRenderedPositionMs = Long.MIN_VALUE
+        if (!animating) {
+            animating = true
+            Choreographer.getInstance().postFrameCallback(frameCallback)
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        resize(holder)
+        forceDraw = true
+        if (!animating) {
+            animating = true
+            Choreographer.getInstance().postFrameCallback(frameCallback)
+        }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        stopLoop()
+        releasePipeline()
+        compositor?.stop()
+        compositor = null
+        lastRenderedPositionMs = Long.MIN_VALUE
+    }
+
+    override fun onDetachedFromWindow() {
+        stopLoop()
+        releasePipeline()
+        compositor?.stop()
+        compositor = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun stopLoop() {
+        animating = false
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+    }
+
+    private fun resize(holder: SurfaceHolder) {
+        val compositor = compositor ?: return
+        val frame = holder.surfaceFrame
+        val width = if (frame.width() > 0) frame.width() else this.width
+        val height = if (frame.height() > 0) frame.height() else this.height
+        project?.let { compositor.setContentSize(it.width, it.height) }
+        compositor.start(width, height)
+    }
+
+    private fun requestFrame() {
+        forceDraw = true
+    }
+
+    // ---- frame loop ----------------------------------------------------------
+
+    private fun doFrame(frameTimeNanos: Long) {
+        if (!animating) return
+        val compositor = compositor
+        val project = project
+        if (compositor != null && project != null && !fallbackTriggered) {
+            // A seek needs several draws to pump the codec from its sync point
+            // even while paused.
+            val settling = frameTimeNanos < settleUntilNs &&
+                slots.values.any { it.decoder.seekPending }
+            if (playing || forceDraw || positionMs != lastRenderedPositionMs || settling) {
+                renderFrame(compositor, project, frameTimeNanos)
+            }
+        }
+        Choreographer.getInstance().postFrameCallback(frameCallback)
+    }
+
+    private fun renderFrame(compositor: GlCompositor, project: Project, nowNs: Long) {
+        if (fallbackTriggered) return
+        if (project !== mapProject) {
+            maps.clear()
+            mapProject = project
+        }
+        syncSlots(compositor, project)
+        if (fallbackTriggered) return
+
+        val ms = positionMs.coerceAtLeast(0L)
+        val previous = lastRenderedPositionMs
+        val first = previous == Long.MIN_VALUE
+        val scrubbing = !playing && ms != previous
+        val backwards = previous != Long.MIN_VALUE && ms < previous - SEEK_BACKWARD_MS
+        val forwards = previous != Long.MIN_VALUE && ms > previous + SEEK_FORWARD_JUMP_MS
+        if (!first && (scrubbing || backwards || forwards)) {
+            // The clock is authoritative: flush every decoder to the clip's
+            // source position rather than decoding through a long jump. The
+            // first frame is positioned by [TrackDecoder.prepare], so it never
+            // pays for flush-right-after-start.
+            slots.values.forEach { slot ->
+                val slice = RenderTimeline.sliceAt(slot.track, slot.map, ms)
+                if (slice != null) slot.decoder.seek(slice.sourceMs)
+            }
+            settleUntilNs = nowNs + SETTLE_NANOS
+            driftGuard.reset()
+        }
+
+        val textures = HashMap<String, Int>(slots.size)
+        val sourceSizes = HashMap<String, RenderTimeline.SourceSize>(slots.size)
+        val texMatrices = HashMap<String, FloatArray>(slots.size)
+        val failedTracks = ArrayList<String>(0)
+        slots.values.toList().forEach { slot ->
+            val slice = RenderTimeline.sliceAt(slot.track, slot.map, ms) ?: return@forEach
+            val decoder = slot.decoder
+            decoder.renderFrameAt(slice.sourceMs)
+            if (decoder.failed) {
+                failedTracks += slot.trackId
+                return@forEach
+            }
+            val width = decoder.width
+            val height = decoder.height
+            if (width <= 0 || height <= 0) return@forEach
+            // Rotation metadata only swaps the displayed axes here; the
+            // picture itself is the decoder's output (as in the #9 harness).
+            val sideways = decoder.rotationDegrees % 180 != 0
+            val gotMatrix = runCatching {
+                slot.external.surfaceTexture.getTransformMatrix(texMatrix)
+            }.isSuccess
+            textures[slot.trackId] = decoder.textureId
+            sourceSizes[slot.trackId] = RenderTimeline.SourceSize(
+                width = if (sideways) height else width,
+                height = if (sideways) width else height,
+            )
+            if (gotMatrix) texMatrices[slot.trackId] = texMatrix.copyOf()
+        }
+        failedTracks.forEach { trackId ->
+            val slot = slots[trackId] ?: return@forEach
+            Log.w(TAG, "decoder failed at runtime for ${File(slot.sourcePath).name}: " +
+                "${slot.decoder.failureReason}")
+            unavailable += keyOf(slot.trackId, slot.sourcePath)
+            releaseSlot(trackId)
+        }
+        if (failedTracks.isNotEmpty()) evaluateFallback(project)
+
+        // Empty layers clear to black; gaps therefore show black under the
+        // Compose timecode overlay.
+        val layers = RenderTimeline.layersAt(
+            project = project,
+            timelineMs = ms,
+            textures = textures,
+            sourceSizes = sourceSizes,
+            texMatrices = texMatrices,
+        )
+        compositor.drawFrame(layers, ms)
+        lastRenderedPositionMs = ms
+        forceDraw = false
+        if (playing) countFrame(nowNs)
+        checkAudioDrift(nowNs, project)
+    }
+
+    // ---- decoders ------------------------------------------------------------
+
+    private fun syncSlots(compositor: GlCompositor, project: Project) {
+        val desired = RenderTimeline.decoderTracks(project)
+        val desiredIds = desired.mapTo(HashSet()) { it.id }
+        slots.keys.toList().filter { it !in desiredIds }.forEach { releaseSlot(it) }
+
+        desired.forEach { track ->
+            val map = mapFor(track)
+            val source = sourceFor(track, map)
+            if (source == null) {
+                releaseSlot(track.id)
+                return@forEach
+            }
+            val existing = slots[track.id]
+            if (existing != null && existing.sourcePath == source) {
+                // Edits change clip timing and transforms, not the open codec.
+                existing.track = track
+                existing.map = map
+                return@forEach
+            }
+            if (existing != null) releaseSlot(track.id)
+            val key = keyOf(track.id, source)
+            if (key in unavailable) return@forEach
+            val external = compositor.createExternalTexture() ?: return@forEach
+            val decoder = TrackDecoder(File(source), external.surfaceTexture, external.handle)
+            val startMs = RenderTimeline.sliceAt(track, map, positionMs)?.sourceMs
+                ?: track.clips.firstOrNull { it.sourcePath == source }?.inMs
+                ?: 0L
+            decoder.prepare(startMs)
+            if (decoder.failed) {
+                Log.w(
+                    TAG,
+                    "decoder could not open ${File(source).name}: ${decoder.failureReason}",
+                )
+                unavailable += key
+                runCatching { decoder.release() }
+                compositor.releaseExternalTexture(external.handle)
+                return@forEach
+            }
+            slots[track.id] = Slot(track.id, map, track, source, decoder, external)
+        }
+        evaluateFallback(project)
+    }
+
+    /** The file a decoder should hold for [track] right now, or null. */
+    private fun sourceFor(track: Track, map: TimelineMap): String? {
+        val slice = RenderTimeline.sliceAt(track, map, positionMs)
+        val current = slice?.clip?.sourcePath
+        if (current != null && current.isNotBlank()) {
+            return if (isImagePath(current)) null else current
+        }
+        // In a gap the decoder stays on the file the playhead is about to need,
+        // so entering the clip does not pay for a fresh codec.
+        val next = map.clips.firstOrNull { it.startMs > positionMs }?.clip?.sourcePath
+        if (next != null && next.isNotBlank() && !isImagePath(next)) return next
+        return track.clips
+            .firstOrNull { it.sourcePath.isNotBlank() && !isImagePath(it.sourcePath) }
+            ?.sourcePath
+    }
+
+    private fun mapFor(track: Track): TimelineMap =
+        maps.getOrPut(track.id) { RenderTimeline.mapOf(track) }
+
+    private fun releaseSlot(trackId: String) {
+        val slot = slots.remove(trackId) ?: return
+        runCatching { slot.decoder.release() }
+        compositor?.releaseExternalTexture(slot.external.handle)
+    }
+
+    private fun releasePipeline() {
+        val compositor = compositor
+        slots.values.forEach { slot ->
+            runCatching { slot.decoder.release() }
+            compositor?.releaseExternalTexture(slot.external.handle)
+        }
+        slots.clear()
+    }
+
+    /**
+     * Falls back to the ExoPlayer preview when every decoder track is
+     * unsupported, so a black preview is never left on screen.
+     */
+    private fun evaluateFallback(project: Project) {
+        if (fallbackTriggered) return
+        val desired = RenderTimeline.decoderTracks(project)
+        if (desired.isEmpty()) return
+        val failed = desired.count { track ->
+            val source = sourceFor(track, mapFor(track)) ?: return@count false
+            keyOf(track.id, source) in unavailable
+        }
+        if (DecoderFallback.shouldFallBack(failed, desired.size)) {
+            fallbackTriggered = true
+            Log.w(TAG, "preview fallback: $failed of ${desired.size} decoders unavailable")
+            releasePipeline()
+            onFallback?.invoke()
+        }
+    }
+
+    // ---- audio / stats -------------------------------------------------------
+
+    /**
+     * The hidden audio player follows the same clock. Measuring its position
+     * against the clip's expected source position and re-seeking after two
+     * consecutive >120 ms drifts keeps picture and sound together during long
+     * playback without thrashing on every late frame.
+     */
+    private fun checkAudioDrift(nowNs: Long, project: Project) {
+        if (!playing) {
+            driftGuard.reset()
+            return
+        }
+        if (nowNs - lastDriftCheckNs < DRIFT_CHECK_INTERVAL_NS) return
+        lastDriftCheckNs = nowNs
+        val audioPosition = audioPositionMs?.invoke()
+        if (audioPosition == null) {
+            driftGuard.reset()
+            return
+        }
+        val track = project.videoTrack()
+        if (track == null || !track.visible) {
+            driftGuard.reset()
+            return
+        }
+        val map = mapFor(track)
+        val placed = map.clipAt(positionMs)
+        if (placed == null) {
+            driftGuard.reset()
+            return
+        }
+        val expected = (map.toSource(placed, positionMs) - placed.clip.inMs).coerceAtLeast(0L)
+        if (driftGuard.observe(audioPosition - expected)) {
+            onAudioReseek?.invoke(expected)
+            // Let the player settle into the seek before measuring again.
+            lastDriftCheckNs = nowNs + RESEEK_GRACE_NS
+        }
+    }
+
+    private fun countFrame(nowNs: Long) {
+        if (fpsWindowStartNs == 0L) fpsWindowStartNs = nowNs
+        framesInWindow++
+        val elapsed = nowNs - fpsWindowStartNs
+        if (elapsed < 1_000_000_000L) return
+        val fps = (framesInWindow * 1_000_000_000L / elapsed).toInt()
+        framesInWindow = 0
+        fpsWindowStartNs = nowNs
+        onFps?.invoke(fps)
+        fpsHistory.addLast(fps)
+        while (fpsHistory.size > FPS_WINDOW_S) fpsHistory.removeFirst()
+        if (fpsHistory.size == FPS_WINDOW_S) {
+            val average = fpsHistory.average()
+            if (average < MIN_SMOOTH_FPS && !fpsWarned) {
+                fpsWarned = true
+                Log.w(
+                    TAG,
+                    "preview fps low: ${String.format(Locale.US, "%.1f", average)} avg over " +
+                        "${FPS_WINDOW_S}s (${fpsHistory.joinToString("/")})",
+                )
+            } else if (average >= MIN_SMOOTH_FPS) {
+                fpsWarned = false
+            }
+        }
+    }
+
+    private fun keyOf(trackId: String, sourcePath: String): String = "$trackId|$sourcePath"
+
+    private fun isImagePath(path: String): Boolean =
+        path.substringAfterLast('.', "").lowercase(Locale.US) in IMAGE_EXTENSIONS
+
+    private companion object {
+        const val TAG = "GlPreviewView"
+
+        /** A paused scrub this far from the last frame needs an explicit seek. */
+        const val SEEK_BACKWARD_MS = 40L
+
+        /** Forward jumps longer than this are seeked, not decoded through. */
+        const val SEEK_FORWARD_JUMP_MS = 1_500L
+
+        /** Extra frames pumped after a seek so the codec catches up. */
+        const val SETTLE_NANOS = 2_000_000_000L
+
+        const val DRIFT_CHECK_INTERVAL_NS = 250_000_000L
+        const val RESEEK_GRACE_NS = 600_000_000L
+
+        const val MIN_SMOOTH_FPS = 20.0
+        const val FPS_WINDOW_S = 3
+
+        val IMAGE_EXTENSIONS =
+            setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")
+    }
+}

@@ -1,5 +1,6 @@
 package com.mymd.app.ui
 
+import android.content.res.Configuration
 import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,15 +20,16 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -53,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -75,8 +79,13 @@ import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.edit.MosaicRect
 import com.mymd.app.model.MediaItem
+import com.mymd.app.ui.components.AccentFab
+import com.mymd.app.ui.components.AuroraBackground
 import com.mymd.app.ui.components.ExportDialog
 import com.mymd.app.ui.components.ExportState
+import com.mymd.app.ui.components.GlassCard
+import com.mymd.app.ui.components.GlassIconButton
+import com.mymd.app.ui.components.GlassSlider
 import com.mymd.app.ui.theme.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -87,6 +96,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val MOSAIC_CANCELLED = "已取消"
 private const val MOSAIC_GENERIC_ERROR = "导出失败，请重试"
@@ -117,6 +127,7 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
     val snackbarHostState = remember { SnackbarHostState() }
     val editor = remember { FfmpegEditor() }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var rect by remember { mutableStateOf(MosaicRect(0.3f, 0.35f, 0.4f, 0.3f)) }
     var blockIndex by remember { mutableIntStateOf(1) }
@@ -185,23 +196,14 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Palette.Canvas),
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            MosaicTopBar(
-                onBack = { state.back() },
-                onExport = { startExport() },
-            )
-
+    val previewCard: @Composable (Modifier) -> Unit = { modifier ->
+        GlassCard(modifier = modifier) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(12.dp))
+                    .fillMaxHeight()
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(Color.Black)
                     .onSizeChanged { containerPx = it },
             ) {
@@ -224,16 +226,15 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
                     onRectChange = { rect = it },
                 )
             }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(top = 8.dp),
-            ) {
+        }
+    }
+    val controlCard: @Composable (Modifier) -> Unit = { modifier ->
+        GlassCard(modifier = modifier, corner = 18.dp) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     mosaicBlockLabels.forEachIndexed { index, label ->
                         Text(
@@ -243,31 +244,96 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
                         )
                     }
                 }
-                Slider(
+                GlassSlider(
                     value = blockIndex.toFloat(),
-                    onValueChange = { blockIndex = it.toInt().coerceIn(0, mosaicBlocks.lastIndex) },
+                    onValueChange = {
+                        blockIndex = it.roundToInt().coerceIn(0, mosaicBlocks.lastIndex)
+                    },
+                    onValueChangeFinished = { },
                     valueRange = 0f..2f,
                     steps = 1,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Palette.Accent,
-                        activeTrackColor = Palette.Accent,
-                        inactiveTrackColor = Palette.Line,
-                    ),
                 )
-                Text(
-                    text = "块大小 ${mosaicBlocks[blockIndex]} px",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Muted,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "整段视频都会打码",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Muted,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "块大小 ${mosaicBlocks[blockIndex]} px",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "整段视频都会打码",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                    }
+                    AccentFab(
+                        text = "导出",
+                        icon = Icons.Filled.IosShare,
+                        onClick = { startExport() },
+                    )
+                }
             }
+        }
+    }
 
-            Spacer(Modifier.weight(1f))
+    Box(Modifier.fillMaxSize()) {
+        AuroraBackground {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val previewMaxWidth = (maxWidth - 32.dp).coerceAtLeast(1.dp)
+                // Portrait: a 16:9 card spanning the width. Landscape: the
+                // preview and controls sit side by side, capped at 60% height.
+                val landscapePreviewHeight = (maxHeight * 0.6f)
+                    .coerceAtMost(previewMaxWidth * 9f / 16f)
+
+                if (landscape) {
+                    Column(Modifier.fillMaxSize()) {
+                        MosaicTopBar(onBack = { state.back() })
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp)
+                                .padding(top = 4.dp, bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            previewCard(
+                                Modifier
+                                    .weight(1.15f)
+                                    .height(landscapePreviewHeight + 16.dp),
+                            )
+                            controlCard(Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        MosaicTopBar(onBack = { state.back() })
+                        previewCard(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(top = 4.dp, bottom = 12.dp)
+                                .height(previewMaxWidth * 9f / 16f),
+                        )
+                        controlCard(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                        )
+                        Spacer(Modifier.height(96.dp))
+                    }
+                }
+            }
         }
 
         SnackbarHost(
@@ -296,37 +362,25 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
 }
 
 @Composable
-private fun MosaicTopBar(
-    onBack: () -> Unit,
-    onExport: () -> Unit,
-) {
+private fun MosaicTopBar(onBack: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = Palette.Ink,
-            )
-        }
+        GlassIconButton(
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            description = "返回",
+            onClick = onBack,
+        )
+        Spacer(Modifier.width(12.dp))
         Text(
             text = "马赛克",
             style = MaterialTheme.typography.titleLarge,
             color = Palette.Ink,
-            modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = onExport) {
-            Text(
-                text = "导出",
-                style = MaterialTheme.typography.labelLarge,
-                color = Palette.Accent,
-            )
-        }
     }
 }
 

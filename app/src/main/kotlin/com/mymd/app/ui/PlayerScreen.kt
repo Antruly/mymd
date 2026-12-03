@@ -1,15 +1,24 @@
 package com.mymd.app.ui
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,8 +49,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -53,6 +60,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,14 +69,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -88,6 +106,8 @@ import com.mymd.app.media.VaultDataSourceFactory
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.VaultEntry
+import com.mymd.app.ui.components.GlassIconButton
+import com.mymd.app.ui.components.GlassSlider
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
@@ -245,6 +265,7 @@ private fun PlaybackScreen(
     val editor = remember { FfmpegEditor() }
 
     val player = remember { createPlayer(context) }
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var isPlaying by remember { mutableStateOf(player.playWhenReady) }
     var positionMs by remember { mutableLongStateOf(0L) }
@@ -256,6 +277,8 @@ private fun PlaybackScreen(
     var menuOpen by remember { mutableStateOf(false) }
     var extractLabel by remember { mutableStateOf<String?>(null) }
     var extractProgress by remember { mutableFloatStateOf(0f) }
+    // Bumped on every interaction so the auto-hide timer restarts.
+    var interactionTick by remember { mutableIntStateOf(0) }
 
     // Poll the player for progress; ExoPlayer has no compose-native state.
     LaunchedEffect(player) {
@@ -286,12 +309,31 @@ private fun PlaybackScreen(
         player.repeatMode = loopMode.repeatMode()
     }
 
-    // Auto-hide the controls 3 s after they are shown, unless the user is
-    // scrubbing, the menu is open, or an extraction is running.
-    LaunchedEffect(controlsVisible, dragging, menuOpen, extractLabel) {
-        if (!controlsVisible || dragging || menuOpen || extractLabel != null) return@LaunchedEffect
+    // Auto-hide the controls 3 s after they are shown (and after the last
+    // interaction), unless the user is scrubbing, the menu is open, or an
+    // extraction is running.
+    LaunchedEffect(controlsVisible, dragging, menuOpen, extractLabel, interactionTick, isPlaying) {
+        if (!controlsVisible || dragging || menuOpen || extractLabel != null || !isPlaying) {
+            return@LaunchedEffect
+        }
         delay(3000L)
         controlsVisible = false
+    }
+
+    // Immersive landscape: hide the bars only while the controls are hidden.
+    // The effect always restores them when it leaves or the screen is disposed.
+    DisposableEffect(view, landscape, controlsVisible) {
+        val window = view.context.findActivity()?.window
+        val controller = window?.let { WindowInsetsControllerCompat(it, view) }
+        if (landscape && !controlsVisible) {
+            controller?.apply {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.systemBars())
+            }
+        } else {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
     }
 
     DisposableEffect(view, isPlaying) {
@@ -348,13 +390,15 @@ private fun PlaybackScreen(
         }
     }
 
+    val slidePx = with(LocalDensity.current) { 12.dp.roundToPx() }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black),
     ) {
         if (isAudio) {
-            AudioArtwork(title = title, sizeBytes = subtitleBytes)
+            AudioArtwork(title = title, sizeBytes = subtitleBytes, compact = landscape)
         } else {
             AndroidView(
                 factory = { ctx ->
@@ -378,68 +422,93 @@ private fun PlaybackScreen(
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                ) { controlsVisible = !controlsVisible },
+                ) {
+                    controlsVisible = !controlsVisible
+                    if (controlsVisible) interactionTick++
+                },
         )
 
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(200)) + slideInVertically(tween(200)) { slidePx },
+            exit = fadeOut(tween(200)) + slideOutVertically(tween(200)) { slidePx },
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.28f))
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-            ) {
-                PlayerTopBar(
-                    title = title,
-                    showExtract = extractItem != null,
-                    menuOpen = menuOpen,
-                    onMenuOpenChange = { menuOpen = it },
-                    onBack = { state.back() },
-                    onExtract = { audio -> beginExtraction(audio) },
+            Box(Modifier.fillMaxSize()) {
+                // Top fade: the status bar stays legible in portrait, and the
+                // picture fades under it instead of sitting behind a black bar.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(96.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent),
+                            ),
+                        ),
                 )
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    IconButton(
-                        onClick = { togglePlayback() },
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f)),
+                            ),
+                        ),
+                )
+
+                Column(Modifier.fillMaxSize()) {
+                    PlayerTopBar(
+                        title = title,
+                        showExtract = extractItem != null,
+                        menuOpen = menuOpen,
+                        onMenuOpenChange = { menuOpen = it },
+                        onBack = {
+                            interactionTick++
+                            state.back()
+                        },
+                        onExtract = { audio -> beginExtraction(audio) },
+                    )
+                    Box(
                         modifier = Modifier
-                            .size(64.dp)
-                            .clip(CircleShape)
-                            .background(Palette.Accent),
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (isPlaying) "暂停" else "播放",
-                            tint = Palette.OnAccent,
-                            modifier = Modifier.size(36.dp),
+                        CentrePlayButton(
+                            isPlaying = isPlaying,
+                            onToggle = {
+                                interactionTick++
+                                togglePlayback()
+                            },
                         )
                     }
+                    PlayerBottomBar(
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        dragging = dragging,
+                        dragValue = dragValue,
+                        loopMode = loopMode,
+                        landscape = landscape,
+                        onDrag = { value ->
+                            interactionTick++
+                            dragging = true
+                            dragValue = value
+                        },
+                        onDragFinished = {
+                            player.seekTo(dragValue.toLong())
+                            positionMs = dragValue.toLong()
+                            dragging = false
+                            interactionTick++
+                        },
+                        onCycleLoop = {
+                            interactionTick++
+                            loopMode = loopMode.next()
+                        },
+                    )
                 }
-                PlayerBottomBar(
-                    title = title,
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    dragging = dragging,
-                    dragValue = dragValue,
-                    loopMode = loopMode,
-                    onDrag = { value ->
-                        dragging = true
-                        dragValue = value
-                    },
-                    onDragFinished = {
-                        player.seekTo(dragValue.toLong())
-                        positionMs = dragValue.toLong()
-                        dragging = false
-                    },
-                    onCycleLoop = { loopMode = loopMode.next() },
-                )
             }
         }
 
@@ -467,6 +536,13 @@ private fun PlaybackScreen(
     }
 }
 
+/** Tabular digits keep the time labels from jittering as they count. */
+private val TimeStyle = TextStyle(
+    fontSize = 12.sp,
+    fontFeatureSettings = "tnum",
+    letterSpacing = 0.2.sp,
+)
+
 @Composable
 private fun PlayerTopBar(
     title: String,
@@ -479,33 +555,32 @@ private fun PlayerTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 8.dp, end = 8.dp, top = 4.dp),
+            .statusBarsPadding()
+            .padding(start = 12.dp, end = 12.dp, top = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = Palette.Ink,
-            )
-        }
+        GlassIconButton(
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            description = "返回",
+            onClick = onBack,
+        )
         Text(
             text = title,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleSmall,
             color = Palette.Ink,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp),
         )
         if (showExtract) {
             Box {
-                IconButton(onClick = { onMenuOpenChange(true) }) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "更多",
-                        tint = Palette.Ink,
-                    )
-                }
+                GlassIconButton(
+                    icon = Icons.Filled.MoreVert,
+                    description = "更多",
+                    onClick = { onMenuOpenChange(true) },
+                )
                 DropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { onMenuOpenChange(false) },
@@ -528,19 +603,62 @@ private fun PlayerTopBar(
                 }
             }
         } else {
-            Spacer(Modifier.width(48.dp))
+            Spacer(Modifier.width(40.dp))
         }
+    }
+}
+
+/** 72dp glass play/pause circle; spring-scales down while pressed. */
+@Composable
+private fun CentrePlayButton(isPlaying: Boolean, onToggle: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.88f else 1f,
+        animationSpec = spring(dampingRatio = 0.45f, stiffness = 900f),
+        label = "playScale",
+    )
+    Box(
+        modifier = Modifier
+            .size(72.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.20f),
+                        Color.White.copy(alpha = 0.07f),
+                    ),
+                ),
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onToggle,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+            contentDescription = if (isPlaying) "暂停" else "播放",
+            tint = Palette.Ink,
+            modifier = Modifier.size(34.dp),
+        )
     }
 }
 
 @Composable
 private fun PlayerBottomBar(
-    title: String,
     positionMs: Long,
     durationMs: Long,
     dragging: Boolean,
     dragValue: Float,
     loopMode: LoopMode,
+    landscape: Boolean,
     onDrag: (Float) -> Unit,
     onDragFinished: () -> Unit,
     onCycleLoop: () -> Unit,
@@ -548,73 +666,80 @@ private fun PlayerBottomBar(
     val max = maxOf(durationMs, 1L).toFloat()
     val sliderValue = (if (dragging) dragValue else positionMs.toFloat()).coerceIn(0f, max)
     val shownPosition = if (dragging) dragValue.toLong() else positionMs
-    val secondary = if (loopMode == LoopMode.OFF) Palette.Muted else Palette.Accent
+    val horizontal = if (landscape) 24.dp else 12.dp
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp)
-            .padding(bottom = 10.dp),
+            .navigationBarsPadding()
+            .padding(start = horizontal, end = horizontal, top = 4.dp, bottom = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = title,
-            style = MaterialTheme.typography.bodySmall,
-            color = Palette.Muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
+            text = formatDuration(shownPosition),
+            style = TimeStyle,
+            color = Palette.Ink,
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = formatDuration(shownPosition),
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.Ink,
-            )
-            Slider(
-                value = sliderValue,
-                onValueChange = onDrag,
-                onValueChangeFinished = onDragFinished,
-                valueRange = 0f..max,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = Palette.Accent,
-                    activeTrackColor = Palette.Accent,
-                    inactiveTrackColor = Palette.Line,
+        GlassSlider(
+            value = sliderValue,
+            onValueChange = onDrag,
+            onValueChangeFinished = onDragFinished,
+            valueRange = 0f..max,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 10.dp),
+        )
+        Text(
+            text = formatDuration(durationMs),
+            style = TimeStyle,
+            color = Palette.Ink,
+        )
+        Spacer(Modifier.width(8.dp))
+        LoopPill(loopMode = loopMode, onClick = onCycleLoop)
+    }
+}
+
+/** Glass capsule: repeat icon plus the current mode label. */
+@Composable
+private fun LoopPill(loopMode: LoopMode, onClick: () -> Unit) {
+    val active = loopMode != LoopMode.OFF
+    val tint = if (active) Palette.Accent else Palette.Muted
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.12f),
+                        Color.White.copy(alpha = 0.05f),
+                    ),
                 ),
             )
-            Text(
-                text = formatDuration(durationMs),
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.Ink,
-            )
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onCycleLoop)
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = if (loopMode == LoopMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
-                    contentDescription = "循环模式",
-                    tint = secondary,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(3.dp))
-                Text(
-                    text = loopMode.label,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = secondary,
-                )
-            }
-        }
+            .border(1.dp, Palette.Line, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = if (loopMode == LoopMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+            contentDescription = "循环模式",
+            tint = tint,
+            modifier = Modifier.size(15.dp),
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = loopMode.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+        )
     }
 }
 
 @Composable
-private fun AudioArtwork(title: String, sizeBytes: Long) {
+private fun AudioArtwork(title: String, sizeBytes: Long, compact: Boolean) {
+    val tile = if (compact) 132.dp else 220.dp
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -624,20 +749,28 @@ private fun AudioArtwork(title: String, sizeBytes: Long) {
     ) {
         Box(
             modifier = Modifier
-                .size(220.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(Palette.SurfaceHi)
-                .border(1.dp, Palette.Line, RoundedCornerShape(24.dp)),
+                .size(tile)
+                .clip(RoundedCornerShape(if (compact) 20.dp else 28.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            Palette.Warm.copy(alpha = 0.28f),
+                            Palette.Accent.copy(alpha = 0.14f),
+                            Palette.Surface,
+                        ),
+                    ),
+                )
+                .border(1.dp, Palette.Line, RoundedCornerShape(if (compact) 20.dp else 28.dp)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = Icons.Filled.MusicNote,
                 contentDescription = null,
-                tint = Palette.Audio,
-                modifier = Modifier.size(88.dp),
+                tint = Palette.Warm,
+                modifier = Modifier.size(if (compact) 56.dp else 88.dp),
             )
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(if (compact) 12.dp else 20.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
@@ -799,4 +932,14 @@ private fun uniqueTarget(dir: File, name: String): File {
         counter++
     }
     return candidate
+}
+
+/** Unwraps the context chain to reach the host activity's window. */
+internal fun Context.findActivity(): Activity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
 }

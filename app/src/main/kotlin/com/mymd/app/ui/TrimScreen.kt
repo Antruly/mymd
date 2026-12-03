@@ -1,11 +1,14 @@
 package com.mymd.app.ui
 
+import android.content.res.Configuration
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,17 +20,18 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RangeSlider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -46,9 +50,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.Player
@@ -64,8 +74,13 @@ import com.mymd.app.data.MediaRepository
 import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.model.MediaItem
+import com.mymd.app.ui.components.AccentFab
+import com.mymd.app.ui.components.AuroraBackground
 import com.mymd.app.ui.components.ExportDialog
 import com.mymd.app.ui.components.ExportState
+import com.mymd.app.ui.components.GlassCard
+import com.mymd.app.ui.components.GlassIconButton
+import com.mymd.app.ui.components.GlassRangeSlider
 import com.mymd.app.ui.theme.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -100,6 +115,7 @@ fun TrimScreen(item: MediaItem, repository: MediaRepository) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val editor = remember { FfmpegEditor() }
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var durationMs by remember { mutableLongStateOf(item.durationMs.coerceAtLeast(0L)) }
     LaunchedEffect(item) {
@@ -210,136 +226,106 @@ fun TrimScreen(item: MediaItem, repository: MediaRepository) {
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Palette.Canvas),
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            TrimTopBar(
-                canExport = canExport,
-                onBack = { state.back() },
-                onExport = { startExport() },
-            )
+    Box(Modifier.fillMaxSize()) {
+        AuroraBackground {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val topBar: @Composable () -> Unit = { TrimTopBar(onBack = { state.back() }) }
+                val previewMaxWidth = (maxWidth - 32.dp).coerceAtLeast(1.dp)
+                // Landscape leaves little vertical room; the preview is capped
+                // at 60% of the height and the controls sit beside it.
+                val landPreviewHeight = (maxHeight * 0.6f)
+                    .coerceAtMost(previewMaxWidth * 9f / 16f)
+                val portraitPreviewHeight = previewMaxWidth * 9f / 16f
 
-            if (durationMs > 0L) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black),
-                ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                                setShutterBackgroundColor(android.graphics.Color.BLACK)
-                            }
-                        },
-                        update = { viewPlayer -> viewPlayer.player = player },
-                        onRelease = { viewPlayer -> viewPlayer.player = null },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { togglePlayback() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (!isPlaying) {
-                            Box(
+                if (landscape) {
+                    Column(Modifier.fillMaxSize()) {
+                        topBar()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp)
+                                .padding(top = 4.dp, bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            GlassCard(
                                 modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.45f)),
-                                contentAlignment = Alignment.Center,
+                                    .weight(1.15f)
+                                    .height(landPreviewHeight + 16.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.PlayArrow,
-                                    contentDescription = "播放",
-                                    tint = Palette.Ink,
-                                    modifier = Modifier.size(32.dp),
+                                PreviewBox(
+                                    height = landPreviewHeight,
+                                    durationMs = durationMs,
+                                    player = player,
+                                    isPlaying = isPlaying,
+                                    onToggle = { togglePlayback() },
+                                )
+                            }
+                            if (durationMs > 0L) {
+                                TrimControls(
+                                    modifier = Modifier.weight(1f),
+                                    startSec = startSec,
+                                    endSec = endSec,
+                                    sliderMax = sliderMax,
+                                    startMs = startMs,
+                                    endMs = endMs,
+                                    selectionMs = selectionMs,
+                                    canExport = canExport,
+                                    onRange = { start, end ->
+                                        startSec = start.coerceIn(0f, sliderMax)
+                                        endSec = end.coerceIn(startSec, sliderMax)
+                                    },
+                                    onExport = { startExport() },
                                 )
                             }
                         }
                     }
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Palette.Surface),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "无法读取视频时长",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Palette.Muted,
-                    )
-                }
-            }
-
-            if (durationMs > 0L) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .padding(top = 8.dp),
-                ) {
-                    RangeSlider(
-                        value = startSec..endSec,
-                        onValueChange = { range ->
-                            startSec = range.start.coerceIn(0f, sliderMax)
-                            endSec = range.endInclusive.coerceIn(startSec, sliderMax)
-                        },
-                        valueRange = 0f..sliderMax,
-                        steps = ((sliderMax * 10f).toInt() - 1).coerceAtLeast(0),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Palette.Accent,
-                            activeTrackColor = Palette.Accent,
-                            inactiveTrackColor = Palette.Line,
-                        ),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text(
-                            text = "起点 ${trimClock(startMs)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
-                        )
-                        Text(
-                            text = "选中 ${trimSeconds(selectionMs)} 秒",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Accent,
-                        )
-                        Text(
-                            text = "终点 ${trimClock(endMs)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
-                        )
+                        topBar()
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(top = 4.dp, bottom = 12.dp),
+                        ) {
+                            PreviewBox(
+                                height = portraitPreviewHeight,
+                                durationMs = durationMs,
+                                player = player,
+                                isPlaying = isPlaying,
+                                onToggle = { togglePlayback() },
+                            )
+                        }
+                        if (durationMs > 0L) {
+                            TrimControls(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                startSec = startSec,
+                                endSec = endSec,
+                                sliderMax = sliderMax,
+                                startMs = startMs,
+                                endMs = endMs,
+                                selectionMs = selectionMs,
+                                canExport = canExport,
+                                onRange = { start, end ->
+                                    startSec = start.coerceIn(0f, sliderMax)
+                                    endSec = end.coerceIn(startSec, sliderMax)
+                                },
+                                onExport = { startExport() },
+                            )
+                        }
+                        Spacer(Modifier.height(96.dp))
                     }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "拖动两端滑块选择要保留的片段",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.Muted,
-                    )
                 }
             }
-
-            Spacer(Modifier.weight(1f))
         }
 
         SnackbarHost(
@@ -367,41 +353,173 @@ fun TrimScreen(item: MediaItem, repository: MediaRepository) {
     }
 }
 
+/** 16:9 preview inside the glass card; taps toggle preview playback. */
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun TrimTopBar(
+private fun PreviewBox(
+    height: Dp,
+    durationMs: Long,
+    player: ExoPlayer?,
+    isPlaying: Boolean,
+    onToggle: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height)
+            .padding(8.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.Black),
+    ) {
+        if (durationMs > 0L) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    }
+                },
+                update = { viewPlayer -> viewPlayer.player = player },
+                onRelease = { viewPlayer -> viewPlayer.player = null },
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { onToggle() },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!isPlaying) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = 0.22f),
+                                        Color.White.copy(alpha = 0.08f),
+                                    ),
+                                ),
+                            )
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "播放",
+                            tint = Palette.Ink,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                }
+            }
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "无法读取视频时长",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.Muted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrimControls(
+    modifier: Modifier = Modifier,
+    startSec: Float,
+    endSec: Float,
+    sliderMax: Float,
+    startMs: Long,
+    endMs: Long,
+    selectionMs: Long,
     canExport: Boolean,
-    onBack: () -> Unit,
+    onRange: (Float, Float) -> Unit,
     onExport: () -> Unit,
 ) {
+    GlassCard(modifier = modifier, corner = 18.dp) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            GlassRangeSlider(
+                startValue = startSec,
+                endValue = endSec,
+                onValueChange = onRange,
+                valueRange = 0f..sliderMax,
+                steps = ((sliderMax * 10f).toInt() - 1).coerceAtLeast(0),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(text = trimClock(startMs), style = TimeStyle, color = Palette.Muted)
+                Text(
+                    text = "选中 ${trimSeconds(selectionMs)} 秒",
+                    style = TimeStyle,
+                    color = Palette.Accent,
+                )
+                Text(text = trimClock(endMs), style = TimeStyle, color = Palette.Muted)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "拖动两端滑块选择要保留的片段",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                )
+                AccentFab(
+                    text = "导出",
+                    icon = Icons.Filled.IosShare,
+                    enabled = canExport,
+                    onClick = onExport,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrimTopBar(onBack: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = Palette.Ink,
-            )
-        }
+        GlassIconButton(
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            description = "返回",
+            onClick = onBack,
+        )
+        Spacer(Modifier.width(12.dp))
         Text(
             text = "剪辑",
             style = MaterialTheme.typography.titleLarge,
             color = Palette.Ink,
-            modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = onExport, enabled = canExport) {
-            Text(
-                text = "导出",
-                style = MaterialTheme.typography.labelLarge,
-                color = if (canExport) Palette.Accent else Palette.Muted,
-            )
-        }
     }
 }
+
+/** Tabular digits keep the clocks from jittering while dragging. */
+private val TimeStyle = TextStyle(
+    fontSize = 12.sp,
+    fontFeatureSettings = "tnum",
+    letterSpacing = 0.2.sp,
+)
 
 /** mm:ss.d, e.g. 00:01.5. */
 private fun trimClock(ms: Long): String {

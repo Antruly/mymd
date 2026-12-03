@@ -585,4 +585,78 @@ class TimelineTest {
         val decoded = TimelineJson.decode(TimelineJson.encode(p))
         assertEquals(3f, decoded!!.tracks.single().clips.single().speed, 0.0001f)
     }
+
+    @Test
+    fun textAnimationPresetsRoundTripThroughJson() {
+        val clip = videoClip("a", 0).copy(
+            text = TextOverlay(
+                text = "标题",
+                enterAnim = TextAnim.RISE,
+                exitAnim = TextAnim.SHRINK,
+                loopAnim = TextAnim.BREATH,
+                animMs = 750,
+            ),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(project(Track("t", TrackKind.TEXT, listOf(clip)))))
+        val text = decoded!!.tracks.single().clips.single().text!!
+        assertEquals(TextAnim.RISE, text.enterAnim)
+        assertEquals(TextAnim.SHRINK, text.exitAnim)
+        assertEquals(TextAnim.BREATH, text.loopAnim)
+        assertEquals(750, text.animMs)
+    }
+
+    @Test
+    fun textAnimationFieldsDefaultAndClamp() {
+        // Old projects have no animation fields at all.
+        val old = TextOverlay("标题")
+        assertEquals(TextAnim.NONE, old.enterAnim)
+        assertEquals(TextAnim.NONE, old.exitAnim)
+        assertEquals(TextAnim.NONE, old.loopAnim)
+        assertEquals(DEFAULT_TEXT_ANIM_MS, old.animMs)
+
+        val clip = videoClip("a", 0).copy(text = old.copy(animMs = 9_999, enterAnim = "BOGUS"))
+        val decoded = TimelineJson.decode(TimelineJson.encode(project(Track("t", TrackKind.TEXT, listOf(clip)))))
+        val text = decoded!!.tracks.single().clips.single().text!!
+        assertEquals(MAX_TEXT_ANIM_MS, text.animMs)
+        assertEquals(TextAnim.NONE, text.enterAnim)
+    }
+
+    @Test
+    fun enterAnimationRunsOverTheFirstAnimWindow() {
+        val text = TextOverlay("标题", enterAnim = TextAnim.FADE_TYPEWRITER, animMs = 400)
+        val start = textAnimAt(text, 0L, 3_000L)
+        assertEquals(0f, start.alpha, 0.001f)
+        assertEquals(0f, start.charFraction, 0.001f)
+        val middle = textAnimAt(text, 200L, 3_000L)
+        assertEquals(0.5f, middle.alpha, 0.001f)
+        assertEquals(0.5f, middle.charFraction, 0.01f)
+        val done = textAnimAt(text, 500L, 3_000L)
+        assertEquals(1f, done.alpha, 0.001f)
+        assertEquals(1f, done.charFraction, 0.001f)
+    }
+
+    @Test
+    fun riseStartsBelowAndExitEndsAbove() {
+        val enter = TextOverlay("标题", enterAnim = TextAnim.RISE)
+        assertEquals(TEXT_ANIM_RISE_DP, textAnimAt(enter, 0L, 3_000L).riseDp, 0.001f)
+        assertEquals(0f, textAnimAt(enter, 400L, 3_000L).riseDp, 0.001f)
+
+        val exit = TextOverlay("标题", exitAnim = TextAnim.RISE)
+        assertEquals(0f, textAnimAt(exit, 1_000L, 3_000L).riseDp, 0.001f)
+        assertEquals(-TEXT_ANIM_RISE_DP, textAnimAt(exit, 3_000L, 3_000L).riseDp, 0.001f)
+    }
+
+    @Test
+    fun loopAnimationStaysWithinItsBounds() {
+        val breath = TextOverlay("标题", loopAnim = TextAnim.BREATH)
+        // A full 2 s period returns to rest; the quarter period is the peak.
+        assertEquals(1f, textAnimAt(breath, 0L, 5_000L).scale, 0.001f)
+        assertEquals(1.02f, textAnimAt(breath, 500L, 5_000L).scale, 0.001f)
+        assertEquals(1f, textAnimAt(breath, 2_000L, 5_000L).scale, 0.001f)
+
+        val shake = TextOverlay("标题", loopAnim = TextAnim.SHAKE)
+        val values = (0..2000 step 10).map { textAnimAt(shake, it.toLong(), 5_000L).shakeDp }
+        assertEquals(2f, values.maxOrNull()!!, 0.05f)
+        assertEquals(-2f, values.minOrNull()!!, 0.05f)
+    }
 }

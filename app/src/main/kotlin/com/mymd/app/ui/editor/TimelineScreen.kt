@@ -1144,6 +1144,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                 }
                                 ClipInspector(
                                     clip = selected,
+                                    playing = playback.playing,
                                     originalAudio = current.originalAudio,
                                     repository = repository,
                                     videoLayerIndex = videoLayerIndex,
@@ -1220,6 +1221,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                     onDelete = { deleteClip(selected) },
                                     onDuplicate = { duplicateClip(selected) },
                                     onSeekTo = { position -> playback.seek(current, position) },
+                                    onPreviewAnim = { textClip ->
+                                        playback.pause()
+                                        playback.seek(current, textClip.timelineStartMs)
+                                        playback.play(current)
+                                    },
                                 )
                                 // Keyframe diamond dialog (issue #14): the
                                 // properties sharing this time, then 删除 /
@@ -2278,6 +2284,7 @@ private suspend fun extractAudio(sourcePath: String, inMs: Long, outMs: Long): S
 private fun ClipInspector(
     clip: Clip,
     originalAudio: Boolean,
+    playing: Boolean = false,
     repository: MediaRepository,
     videoLayerIndex: Int,
     videoLayerCount: Int,
@@ -2302,6 +2309,8 @@ private fun ClipInspector(
     onDelete: () -> Unit,
     onDuplicate: () -> Unit,
     onSeekTo: (Long) -> Unit = {},
+    /** `▶ 预览动画`: seeks to the clip start and plays its animations (#17). */
+    onPreviewAnim: (Clip) -> Unit = {},
 ) {
     val kind = trackKindOf(clip)
     GlassCard(
@@ -2339,6 +2348,8 @@ private fun ClipInspector(
                     onEditStart = onEditStart,
                     onEditEnd = onEditEnd,
                     onClipChange = onClipChange,
+                    playing = playing,
+                    onPreviewAnim = onPreviewAnim,
                 )
                 TrackKind.STICKER -> StickerInspector(
                     clip = clip,
@@ -2638,6 +2649,8 @@ private fun TextInspector(
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
     onClipChange: (Clip) -> Unit,
+    playing: Boolean = false,
+    onPreviewAnim: (Clip) -> Unit = {},
 ) {
     val text = clip.text ?: TextOverlay("")
     val state = TextState(
@@ -2676,6 +2689,24 @@ private fun TextInspector(
         },
         onEditStart = onEditStart,
         onEditEnd = onEditEnd,
+        extra = {
+            // Preview is the only place the animations are visible live, so
+            // the panel offers a shortcut that starts playback at the clip
+            // head and lets the enter/exit play while the row is open (#17).
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PillButton(
+                    label = if (playing) "▶ 预览中" else "▶ 预览动画",
+                    onClick = { onPreviewAnim(clip) },
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "从片段开头播放入场/出场/循环效果",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+        },
     )
 }
 

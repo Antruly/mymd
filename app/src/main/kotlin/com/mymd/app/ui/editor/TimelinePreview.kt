@@ -60,6 +60,7 @@ import com.mymd.app.model.PipSnap
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.TransitionOverlap
+import com.mymd.app.model.durationMs
 import com.mymd.app.model.overlayClipsInDrawOrderAt
 import com.mymd.app.model.pipClipAt
 import com.mymd.app.model.stickerSidePx
@@ -688,6 +689,10 @@ fun TimelinePreview(
                     val cx = (0.5f + shown.transform.x).coerceIn(0f, 1f)
                     val cy = (0.5f + shown.transform.y).coerceIn(0f, 1f)
                     val text = shown.text
+                    // Enter/exit/loop animations are evaluated at the playhead
+                    // (issue #17); the selection frame below stays still.
+                    val localMs = (playhead - shown.timelineStartMs).coerceAtLeast(0L)
+                    val clipDurationMs = shown.durationMs()
                     if (text != null && clip.id != editingClipId) {
                         if (text.text.isNotBlank()) {
                             drawTextOverlay(
@@ -696,6 +701,8 @@ fun TimelinePreview(
                                 centerY = cy,
                                 alpha = shown.transform.alpha,
                                 rotation = shown.transform.rotation,
+                                localMs = localMs,
+                                clipDurationMs = clipDurationMs,
                             )
                         } else if (clip.id == selectedTextClipId) {
                             // Empty text keeps its placeholder in the preview
@@ -707,6 +714,8 @@ fun TimelinePreview(
                                 alpha = shown.transform.alpha * 0.5f,
                                 rotation = shown.transform.rotation,
                                 placeholder = TEXT_PLACEHOLDER,
+                                localMs = localMs,
+                                clipDurationMs = clipDurationMs,
                             )
                         }
                     }

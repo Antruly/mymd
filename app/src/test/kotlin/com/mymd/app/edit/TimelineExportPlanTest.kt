@@ -505,6 +505,98 @@ class TimelineExportPlanTest {
     }
 
     @Test
+    fun animatedTextSplitsAnimatedSpansIntoDrawtextSteps() {
+        fun clipWith(enter: String, exit: String, loop: String = "NONE") =
+            textClip("t1", 0, 2_000).let { clip ->
+                clip.copy(
+                    text = clip.text!!.copy(
+                        enterAnim = enter,
+                        exitAnim = exit,
+                        loopAnim = loop,
+                        animMs = 400,
+                    ),
+                )
+            }
+        fun drawtextCount(enter: String, exit: String, loop: String = "NONE"): Int {
+            val project = project(
+                listOf(
+                    Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                    Track("t", TrackKind.TEXT, listOf(clipWith(enter, exit, loop))),
+                ),
+            )
+            val filter = filterOf(
+                TimelineExportPlan.build(
+                    project,
+                    "/out.mp4",
+                    mapOf("t1" to "/work/t.txt"),
+                    "/system/fonts/font.ttf",
+                ),
+            )
+            return Regex("drawtext=").findAll(filter).count()
+        }
+
+        // No animation stays a single segment so old projects export the same.
+        assertEquals(1, drawtextCount("NONE", "NONE"))
+        // One ramp is six animMs/6 steps plus a rest step (#17); a loop-only
+        // overlay samples the whole window in six.
+        assertEquals(7, drawtextCount("FADE_TYPEWRITER", "NONE"))
+        assertEquals(7, drawtextCount("RISE", "NONE"))
+        assertEquals(7, drawtextCount("NONE", "FADE"))
+        assertEquals(6, drawtextCount("NONE", "NONE", "BREATH"))
+        // Segments chain through named pads and end at the mapped label.
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                Track("t", TrackKind.TEXT, listOf(clipWith("RISE", "FADE"))),
+            ),
+        )
+        val filter = filterOf(
+            TimelineExportPlan.build(
+                project,
+                "/out.mp4",
+                mapOf("t1" to "/work/t.txt"),
+                "/system/fonts/font.ttf",
+            ),
+        )
+        assertTrue(filter.contains("[dt1]drawtext="))
+        assertTrue(filter.contains("[dt12]drawtext="))
+        assertTrue(!filter.contains("[dt13]"))
+        assertTrue(filter.contains("[vo0];"))
+    }
+
+    @Test
+    fun animatedTextStepsCoverTheWindowWithoutGaps() {
+        val steps = textAnimSteps(
+            1_000, 2_200, 400,
+            enter = true, exit = false, loop = false,
+        ) { _, _ ->
+            com.mymd.app.model.TextAnimFrame()
+        }
+        // animMs 400 over a 1.2 s window: 6 enter steps + 1 rest = 7 segments.
+        assertEquals(7, steps.size)
+        assertEquals(1_000L, steps.first().startMs)
+        assertEquals(2_200L, steps.last().endMs)
+        steps.zipWithNext().forEach { (a, b) -> assertEquals(a.endMs, b.startMs) }
+
+        val both = textAnimSteps(
+            1_000, 4_000, 400,
+            enter = true, exit = true, loop = false,
+        ) { _, _ -> com.mymd.app.model.TextAnimFrame() }
+        // 1.2 s enter + 1.2 s exit + rest = 13 segments over 3 s.
+        assertEquals(13, both.size)
+        assertEquals(4_000L, both.last().endMs)
+        // A static window is one step over the whole range.
+        val single = textAnimSteps(
+            1_000, 2_200, 400,
+            enter = false, exit = false, loop = false,
+        ) { _, _ ->
+            com.mymd.app.model.TextAnimFrame()
+        }
+        assertEquals(1, single.size)
+        assertEquals(1_000L to 2_200L, single.first().startMs to single.first().endMs)
+    }
+
+    @Test
     fun emptyTextIsNotDrawn() {
         val empty = textClip("t1", 0, 2_000).let { clip ->
             clip.copy(text = clip.text!!.copy(text = ""))

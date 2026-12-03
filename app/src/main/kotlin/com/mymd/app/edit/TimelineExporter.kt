@@ -168,21 +168,52 @@ object TimelineExportPlan {
                     val file = textFiles[clip.id]
                     require(!file.isNullOrBlank()) { "missing text file for clip ${clip.id}" }
                     val end = clip.durationMs()
+                    val spec = TextSpec(
+                        text = text.text,
+                        cx = 0.5f + clip.transform.x,
+                        cy = 0.5f + clip.transform.y,
+                        sizePx = text.sizePx,
+                        colorHex = text.colorHex,
+                        alpha = clip.transform.alpha,
+                        startMs = clip.timelineStartMs,
+                        endMs = clip.timelineStartMs + end,
+                        textFile = file,
+                        fontFamily = text.fontFamily,
+                        bold = text.bold,
+                        italic = text.italic,
+                        strokePx = text.strokePx,
+                        strokeColor = text.strokeColor,
+                        shadowPx = text.shadowPx,
+                        shadowColor = text.shadowColor,
+                        boxColor = text.boxColor,
+                        boxPaddingPx = text.boxPaddingPx,
+                        align = text.align,
+                        lineSpacing = text.lineSpacing,
+                        frameWidth = project.width,
+                        enterAnim = text.enterAnim,
+                        exitAnim = text.exitAnim,
+                        loopAnim = text.loopAnim,
+                        animMs = text.animMs,
+                    )
+                    // Animated text becomes a chain of drawtext segments; each
+                    // one feeds the next through an intermediate pad (issue #17).
+                    val steps = textAnimSteps(
+                        windowStartMs = clip.timelineStartMs,
+                        windowEndMs = clip.timelineStartMs + end,
+                        animMs = text.animMs,
+                        enter = text.enterAnim != "NONE",
+                        exit = text.exitAnim != "NONE",
+                        loop = text.loopAnim != "NONE",
+                    ) { localMs, duration -> spec.animFrameAt(localMs, duration) }
                     graph.append("[$current]")
                     graph.append(
-                        drawtext(
-                            textFile = file,
+                        drawtextChain(
+                            spec = spec,
                             fontFile = clipFonts[clip.id] ?: fontFile,
-                            text = text,
-                            cx = 0.5f + clip.transform.x,
-                            cy = 0.5f + clip.transform.y,
-                            startMs = clip.timelineStartMs,
-                            endMs = clip.timelineStartMs + end,
-                            alpha = clip.transform.alpha,
-                            frameWidth = project.width,
+                            steps = steps,
+                            label = next,
                         ),
                     )
-                    graph.append("[$next];")
                 }
                 clip.stickerPath != null || clip.stickerAsset != null -> {
                     val input = stickerInputs.getValue(clip.id)
@@ -431,21 +462,45 @@ object TimelineExportPlan {
         return out
     }
 
-    private fun drawtext(
-        textFile: String,
+    /**
+     * One or more `drawtext` segments ending with the `label` pad. A static overlay
+     * is a single segment; an animated one chains [TextAnimStep]s through
+     * `[dtN]` pads (issue #17). The caller writes the input pad before it.
+     */
+    private fun drawtextChain(
+        spec: TextSpec,
         fontFile: String,
-        text: com.mymd.app.model.TextOverlay,
-        cx: Float,
-        cy: Float,
+        steps: List<TextAnimStep>,
+        label: String,
+    ): String {
+        if (steps.size <= 1) {
+            val step = steps.firstOrNull()
+            val start = step?.startMs ?: spec.startMs
+            val end = step?.endMs ?: spec.endMs
+            return drawtext(spec, fontFile, start, end, step) + "[$label];"
+        }
+        val chain = StringBuilder()
+        steps.forEachIndexed { index, step ->
+            if (index > 0) chain.append("[dt$index]")
+            chain.append(drawtext(spec, fontFile, step.startMs, step.endMs, step))
+            if (index < steps.size - 1) chain.append("[dt${index + 1}]")
+            chain.append(if (index < steps.size - 1) ";" else "[$label];")
+        }
+        return chain.toString()
+    }
+
+    private fun drawtext(
+        text: TextSpec,
+        fontFile: String,
         startMs: Long,
         endMs: Long,
-        alpha: Float,
-        frameWidth: Int,
+        step: TextAnimStep? = null,
     ): String {
-        val width = frameWidth.coerceAtLeast(1)
+        val width = text.frameWidth.coerceAtLeast(1)
         val scale = width / 1080f
-        val size = (text.sizePx * scale).roundToInt().coerceIn(8, 256)
-        val a = String.format(Locale.US, "%.2f", alpha.coerceIn(0f, 1f))
+        val stepScale = step?.sizeScale?.coerceIn(0.1f, 3f) ?: 1f
+        val size = (text.sizePx * scale * stepScale).roundToInt().coerceIn(8, 256)
+        val a = String.format(Locale.US, "%.2f", (text.alpha * (step?.alpha ?: 1f)).coerceIn(0f, 1f))
         val align = when (text.align.lowercase()) {
             "left" -> "left"
             "right" -> "right"
@@ -471,12 +526,17 @@ object TimelineExportPlan {
         val spacing = text.lineSpacing.coerceIn(0.8f, 1.6f).let {
             if (it == 1f) "" else ":line_spacing=${decimal(it)}"
         }
+        val offsetX = ((step?.offsetX ?: 0f) * scale).roundToInt()
+        val offsetY = ((step?.offsetY ?: 0f) * scale).roundToInt()
+        val x = if (offsetX == 0) "x=(w*${decimal(text.cx.coerceIn(0f, 1f))})-(text_w/2)"
+        else "x=(w*${decimal(text.cx.coerceIn(0f, 1f))})-(text_w/2)+($offsetX)"
+        val y = if (offsetY == 0) "y=(h*${decimal(text.cy.coerceIn(0f, 1f))})-(text_h/2)"
+        else "y=(h*${decimal(text.cy.coerceIn(0f, 1f))})-(text_h/2)+($offsetY)"
         return "drawtext=fontfile='${quoteFilter(fontFile)}':" +
-            "textfile='${quoteFilter(textFile)}':" +
+            "textfile='${quoteFilter(text.textFile)}':" +
             "fontsize=$size:" +
             "fontcolor=${EditPlan.ffmpegColor(text.colorHex)}@$a:" +
-            "x=(w*${decimal(cx.coerceIn(0f, 1f))})-(text_w/2):" +
-            "y=(h*${decimal(cy.coerceIn(0f, 1f))})-(text_h/2):" +
+            "$x:$y:" +
             "text_align=$align$spacing$border$shadow$box:" +
             "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})'"
     }

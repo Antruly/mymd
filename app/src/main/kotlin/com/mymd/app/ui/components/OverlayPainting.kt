@@ -16,6 +16,7 @@ import com.mymd.app.model.TEXT_REFERENCE_WIDTH_PX
 import com.mymd.app.model.estimatedTextWidth
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
+import com.mymd.app.model.textAnimAt
 import com.mymd.app.model.wrapTextLines
 import kotlin.math.roundToInt
 
@@ -109,6 +110,8 @@ fun textFrameOf(
  *
  * [geometryScale] multiplies every pixel metric; callers pass
  * `frameWidth / 1080` (or let it derive from [frameWidthPx] when 0).
+ * [localMs]/[clipDurationMs] drive the enter/exit/loop animation (issue #17);
+ * passing the default 0/0 draws the resting pose.
  * Returns the laid-out frame for hit-testing and selection handles.
  */
 fun drawTextOverlay(
@@ -122,15 +125,36 @@ fun drawTextOverlay(
     alpha: Float = 1f,
     placeholder: String? = null,
     geometryScale: Float = 0f,
+    localMs: Long = 0L,
+    clipDurationMs: Long = 0L,
 ): TextFrame {
     val frame = textFrameOf(text, centerX, centerY, frameWidthPx, frameHeightPx, placeholder)
     if (frame.isEmpty) return frame
     val scale = if (geometryScale > 0f) geometryScale
     else frameWidthPx / TEXT_REFERENCE_WIDTH_PX
-    val opacity = alpha.coerceIn(0f, 1f)
+    val anim = textAnimAt(text, localMs, clipDurationMs)
+    val opacity = (alpha * anim.alpha).coerceIn(0f, 1f)
     val color = parseColor(text.colorHex) ?: android.graphics.Color.WHITE
+    // Typewriter: reveal only the first [charFraction] of the characters.
+    val lines = if (anim.charFraction >= 1f) {
+        frame.lines
+    } else {
+        revealCharacters(frame.lines, anim.charFraction)
+    }
+    if (lines.all { it.isEmpty() }) return frame
 
     canvas.save()
+    // Animated rise/shake and scale pivot on the text centre. The selection
+    // frame is drawn by the caller from the un-animated [frame], so handles
+    // never scale with the animation.
+    if (anim.scale != 1f) {
+        canvas.scale(anim.scale, anim.scale, frame.centerX, frame.centerY)
+    }
+    val jitterY = anim.riseDp * scale
+    val jitterX = anim.shakeDp * scale
+    if (jitterX != 0f || jitterY != 0f) {
+        canvas.translate(jitterX, jitterY)
+    }
     canvas.rotate(rotation, frame.centerX, frame.centerY)
 
     // Background box first, behind stroke and fill.
@@ -187,7 +211,7 @@ fun drawTextOverlay(
         null
     }
 
-    frame.lines.forEachIndexed { index, line ->
+    lines.forEachIndexed { index, line ->
         if (line.isEmpty()) return@forEachIndexed
         val baseline = frame.top + index * frame.lineStep +
             (frame.lineStep - frame.fontPx * TEXT_LINE_HEIGHT_RATIO) / 2f +
@@ -203,6 +227,24 @@ fun drawTextOverlay(
 
     canvas.restore()
     return frame
+}
+
+/**
+ * Keeps the first `fraction` of the characters in [lines] (counted across
+ * line breaks), blanking the rest. Used by the typewriter enter preset.
+ */
+private fun revealCharacters(lines: List<String>, fraction: Float): List<String> {
+    var remaining = (lines.sumOf { it.length } * fraction).toInt()
+    return lines.map { line ->
+        if (remaining <= 0) {
+            ""
+        } else if (line.length <= remaining) {
+            remaining -= line.length
+            line
+        } else {
+            line.take(remaining).also { remaining = 0 }
+        }
+    }
 }
 
 private fun textPaint(
@@ -238,6 +280,8 @@ fun DrawScope.drawTextOverlay(
     alpha: Float,
     rotation: Float = 0f,
     placeholder: String? = null,
+    localMs: Long = 0L,
+    clipDurationMs: Long = 0L,
 ): TextFrame = drawTextOverlay(
     canvas = drawContext.canvas.nativeCanvas,
     text = text,
@@ -248,6 +292,8 @@ fun DrawScope.drawTextOverlay(
     rotation = rotation,
     alpha = alpha,
     placeholder = placeholder,
+    localMs = localMs,
+    clipDurationMs = clipDurationMs,
 )
 
 /**

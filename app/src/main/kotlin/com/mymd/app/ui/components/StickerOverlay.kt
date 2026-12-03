@@ -45,6 +45,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.mymd.app.model.MAX_TEXT_ANIM_MS
+import com.mymd.app.model.MIN_TEXT_ANIM_MS
+import com.mymd.app.model.TextAnim
 import com.mymd.app.ui.theme.Palette
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -660,11 +663,77 @@ fun TextStyleBar(
             onEnd = onEditEnd,
             onChange = { onChange(overlay.copy(lineSpacing = it.coerceIn(0.8f, 1.6f))) },
         )
+        AnimPillRow("入场", TextAnim.ENTER, overlay.enterAnim) { value ->
+            onChange(overlay.copy(enterAnim = value))
+        }
+        AnimPillRow("出场", TextAnim.EXIT, overlay.exitAnim) { value ->
+            onChange(overlay.copy(exitAnim = value))
+        }
+        AnimPillRow("循环", TextAnim.LOOP, overlay.loopAnim) { value ->
+            onChange(overlay.copy(loopAnim = value))
+        }
+        TextSlider(
+            label = String.format(
+                java.util.Locale.US,
+                "动画时长 %.1f s",
+                overlay.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS) / 1000f,
+            ),
+            value = overlay.animMs.toFloat(),
+            range = MIN_TEXT_ANIM_MS.toFloat()..MAX_TEXT_ANIM_MS.toFloat(),
+            steps = (MAX_TEXT_ANIM_MS - MIN_TEXT_ANIM_MS) / 50 - 1,
+            onStart = onEditStart,
+            onEnd = onEditEnd,
+            onChange = {
+                onChange(overlay.copy(animMs = it.roundToInt().coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS)))
+            },
+        )
         HexColorField(
             label = "文字色",
             value = overlay.colorHex,
             onValue = { onChange(overlay.copy(colorHex = it)) },
         )
+    }
+}
+
+/**
+ * One `入场/出场/循环` capsule row (EDITOR-SPEC §6.3, issue #17). The label
+ * sits on the left and the presets scroll sideways on narrow screens.
+ */
+@Composable
+private fun AnimPillRow(
+    label: String,
+    options: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+            modifier = Modifier.width(32.dp),
+        )
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            options.forEach { value ->
+                PillButton(
+                    label = TextAnim.label(value),
+                    active = selected == value,
+                    onClick = { onSelect(value) },
+                )
+            }
+        }
     }
 }
 

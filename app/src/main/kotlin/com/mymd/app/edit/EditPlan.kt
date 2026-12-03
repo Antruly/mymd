@@ -21,13 +21,100 @@ data class StickerSpec(
     val alpha: Float,
 )
 
+/** One `drawtext` step of an animated text window: the sub-window it is
+ * shown in plus the alpha, font scale and pixel offsets that step uses. */
+data class TextAnimStep(
+    val startMs: Long,
+    val endMs: Long,
+    val alpha: Float,
+    val sizeScale: Float,
+    val offsetX: Float,
+    val offsetY: Float,
+)
+
 /**
- * Text overlay in normalised picture coordinates. The centre is 0..1 of the
- * frame; [sizePx] and the style pixel sizes are relative to a 1080-wide frame
- * (SPEC §6.1), [frameWidth] the actual output width, [colorHex] is `#RRGGBB`
- * and [textFile] is a temporary UTF-8 file holding the literal text so quotes
- * and colons in user input can never break the filter graph.
+ * Splits a text window into `drawtext` steps sampled from the animation curve
+ * (issue #17). The ffmpeg `drawtext` path cannot animate scale per frame
+ * cheaply, so the enter span gets [TEXT_ANIM_STEPS] steps of `animMs/6` each,
+ * the exit span gets the same, and one static step fills any middle. Overlapping
+ * (very short) windows fall back to six equal steps. Windows without animation
+ * return a single rest step.
+ *
+ * [resolve] maps a local time to the animation frame for that moment, which
+ * keeps this pure and lets tests drive a fixed curve.
  */
+fun textAnimSteps(
+    windowStartMs: Long,
+    windowEndMs: Long,
+    animMs: Int,
+    enter: Boolean,
+    exit: Boolean,
+    loop: Boolean,
+    resolve: (localMs: Long, durationMs: Long) -> com.mymd.app.model.TextAnimFrame,
+): List<TextAnimStep> {
+    val start = windowStartMs.coerceAtLeast(0L)
+    val end = windowEndMs.coerceAtLeast(start)
+    val duration = end - start
+    if (duration <= 0L) return emptyList()
+    if (!enter && !exit && !loop) {
+        return listOf(TextAnimStep(start, end, 1f, 1f, 0f, 0f))
+    }
+    if (!enter && !exit) {
+        // Loop only: sample the whole window so breath/shake are visible.
+        return splitSpan(start, end, TEXT_ANIM_STEPS, duration, resolve)
+    }
+    val anim = animMs.coerceIn(200, 1_500).toLong().coerceAtMost(duration)
+    val enterEnd = if (enter) anim else 0L
+    val exitStart = if (exit) (duration - anim).coerceAtLeast(enterEnd) else duration
+    if (exitStart <= enterEnd) {
+        // Too short for separate enter and exit ramps: approximate uniformly.
+        return splitSpan(start, end, TEXT_ANIM_STEPS, duration, resolve)
+    }
+    val steps = mutableListOf<TextAnimStep>()
+    if (enterEnd > 0L) {
+        steps += splitSpan(start, start + enterEnd, TEXT_ANIM_STEPS, duration, resolve)
+    }
+    if (exitStart > enterEnd) {
+        // Rest between the ramps keeps the middle of the clip at full opacity;
+        // a loop still needs samples there, otherwise it would freeze.
+        val restSteps = if (loop) TEXT_ANIM_STEPS else 1
+        steps += splitSpan(start + enterEnd, start + exitStart, restSteps, duration, resolve)
+    }
+    if (exitStart < duration) {
+        steps += splitSpan(start + exitStart, end, TEXT_ANIM_STEPS, duration, resolve)
+    }
+    return steps.ifEmpty { listOf(TextAnimStep(start, end, 1f, 1f, 0f, 0f)) }
+}
+
+/** Splits `[startMs, endMs]` into [count] equal steps, sampling each midpoint. */
+private fun splitSpan(
+    startMs: Long,
+    endMs: Long,
+    count: Int,
+    durationMs: Long,
+    resolve: (localMs: Long, durationMs: Long) -> com.mymd.app.model.TextAnimFrame,
+): List<TextAnimStep> {
+    val span = (endMs - startMs).toDouble() / count
+    return (0 until count).map { index ->
+        val stepStart = startMs + (span * index).toLong()
+        val stepEnd = if (index == count - 1) endMs else startMs + (span * (index + 1)).toLong()
+        val mid = startMs + (span * (index + 0.5)).toLong()
+        val frame = resolve(mid, durationMs)
+        TextAnimStep(
+            startMs = stepStart,
+            endMs = stepEnd.coerceAtLeast(stepStart + 1L),
+            alpha = frame.alpha,
+            sizeScale = frame.scale,
+            offsetX = frame.shakeDp,
+            offsetY = frame.riseDp,
+        )
+    }
+}
+
+/** Steps used to approximate an animated text window in the export. */
+const val TEXT_ANIM_STEPS = 6
+
+/** One text overlay's styling for the export. [textFile] holds the literal. */
 data class TextSpec(
     val text: String,
     val cx: Float,
@@ -50,7 +137,31 @@ data class TextSpec(
     val align: String = "center",
     val lineSpacing: Float = 1.0f,
     val frameWidth: Int = 1080,
-)
+    /** Enter/exit/loop presets and length, animated in the timeline export (#17). */
+    val enterAnim: String = "NONE",
+    val exitAnim: String = "NONE",
+    val loopAnim: String = "NONE",
+    val animMs: Int = 400,
+) {
+
+    /** True when the overlay has any preset that changes over time. */
+    val animated: Boolean
+        get() = enterAnim != "NONE" || exitAnim != "NONE" || loopAnim != "NONE"
+
+    /** The animation frame at [localMs] into a clip of [clipDurationMs]. */
+    fun animFrameAt(localMs: Long, clipDurationMs: Long): com.mymd.app.model.TextAnimFrame =
+        com.mymd.app.model.textAnimAt(
+            com.mymd.app.model.TextOverlay(
+                text = text,
+                enterAnim = enterAnim,
+                exitAnim = exitAnim,
+                loopAnim = loopAnim,
+                animMs = animMs,
+            ),
+            localMs,
+            clipDurationMs,
+        )
+}
 
 /**
  * Font file mapping shared by the exporter and the preview: the same three
@@ -280,6 +391,10 @@ object EditPlan {
      * [TextSpec.textFile] so quotes/colons in user input never reach the
      * filter graph. Font and temp file paths are single-quoted inside the
      * filter, which survives ffmpeg-kit's argument parser intact.
+     *
+     * Animated overlays (issue #17) are split into [TEXT_ANIM_STEPS] chained
+     * `drawtext` segments with an interpolated alpha, size and position; the
+     * 6-step approximation is documented in [textAnimSteps].
      */
     fun textArgs(
         input: String,
@@ -290,8 +405,41 @@ object EditPlan {
     ): List<String> {
         requirePaths(input, output)
         val (start, end) = window(text.startMs, text.endMs, durationMs)
-        val filter = "${drawtext(text, fontFile, start, end)}[v]"
+        val filter = "${textFilterChain(text, fontFile, start, end)}[v]"
         return filterArgs(input, filter, output)
+    }
+
+    /**
+     * The chained `drawtext` segments for [text]'s window `[startMs, endMs]`,
+     * with intermediate pads between them. One segment when the overlay has no
+     * animation; up to [TEXT_ANIM_STEPS] otherwise.
+     */
+    private fun textFilterChain(
+        text: TextSpec,
+        fontFile: String,
+        startMs: Long,
+        endMs: Long,
+    ): String {
+        val duration = endMs - startMs
+        val steps = textAnimSteps(
+            windowStartMs = startMs,
+            windowEndMs = endMs,
+            animMs = text.animMs,
+            enter = text.enterAnim != "NONE",
+            exit = text.exitAnim != "NONE",
+            loop = text.loopAnim != "NONE",
+        ) { localMs, _ -> text.animFrameAt(localMs, duration) }
+        if (steps.size <= 1) {
+            val step = steps.firstOrNull()
+            return drawtext(text, fontFile, startMs, endMs, step)
+        }
+        // `[d1]drawtext=...[d2];[d2]drawtext=...`; the caller supplies the
+        // input pad in front of the first segment and the output label after.
+        return steps.mapIndexed { index, step ->
+            val inputPad = if (index == 0) "" else "[d$index]"
+            val segment = drawtext(text, fontFile, step.startMs, step.endMs, step)
+            if (index < steps.size - 1) "$inputPad$segment[d${index + 1}]" else "$inputPad$segment"
+        }.joinToString(";")
     }
 
     /**
@@ -360,7 +508,13 @@ object EditPlan {
     }
 
     /** The `drawtext` segment (without the trailing output label). */
-    private fun drawtext(text: TextSpec, fontFile: String, startMs: Long, endMs: Long): String {
+    private fun drawtext(
+        text: TextSpec,
+        fontFile: String,
+        startMs: Long,
+        endMs: Long,
+        step: TextAnimStep? = null,
+    ): String {
         require(text.text.isNotBlank()) { "text must not be blank" }
         require(text.textFile.isNotBlank()) { "textFile must not be blank" }
         require(fontFile.isNotBlank()) { "fontFile must not be blank" }
@@ -369,13 +523,21 @@ object EditPlan {
         require(text.cx.isFinite() && text.cy.isFinite()) { "centre must be finite" }
         val frameWidth = text.frameWidth.coerceAtLeast(1)
         val scale = frameWidth / 1080f
-        val size = (text.sizePx * scale).roundToInt().coerceIn(8, 256)
+        val stepScale = step?.sizeScale?.coerceIn(0.1f, 3f) ?: 1f
+        val size = (text.sizePx * scale * stepScale).roundToInt().coerceIn(8, 256)
         val cx = text.cx.coerceIn(0f, 1f)
         val cy = text.cy.coerceIn(0f, 1f)
         val color = ffmpegColor(requireColor(text.colorHex))
         val filterPath = filterQuote(text.textFile)
         val font = filterQuote(fontFile)
-        val a = alphaText(text.alpha)
+        val a = alphaText(text.alpha * (step?.alpha ?: 1f))
+        // Animation offsets are in design dp at preview scale (issue #17).
+        val offsetX = ((step?.offsetX ?: 0f) * scale).roundToInt()
+        val offsetY = ((step?.offsetY ?: 0f) * scale).roundToInt()
+        val x = if (offsetX == 0) "x=(w*${decimal(cx)})-(text_w/2)"
+        else "x=(w*${decimal(cx)})-(text_w/2)+($offsetX)"
+        val y = if (offsetY == 0) "y=(h*${decimal(cy)})-(text_h/2)"
+        else "y=(h*${decimal(cy)})-(text_h/2)+($offsetY)"
         val align = when (text.align.lowercase()) {
             "left" -> "left"
             "right" -> "right"
@@ -403,7 +565,7 @@ object EditPlan {
         }
         return "drawtext=fontfile='$font':textfile='$filterPath':fontsize=$size:" +
             "fontcolor=$color@$a:" +
-            "x=(w*${decimal(cx)})-(text_w/2):y=(h*${decimal(cy)})-(text_h/2):" +
+            "$x:$y:" +
             "text_align=$align$lineSpacing$border$shadow$box:" +
             "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})'"
     }

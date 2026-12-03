@@ -29,6 +29,8 @@ sealed interface Screen {
     data object Vault : Screen
     data object Settings : Screen
     data object About : Screen
+    /** Hidden GPU-compositor test page (issue #8); no user-facing entry. */
+    data object DebugRender : Screen
 }
 
 /** Screens that live inside the vault and must keep its session alive. */

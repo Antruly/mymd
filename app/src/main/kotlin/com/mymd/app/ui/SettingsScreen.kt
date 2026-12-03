@@ -98,6 +98,9 @@ fun SettingsScreen(
     var taps by remember { mutableIntStateOf(0) }
     var firstTapAt by remember { mutableLongStateOf(0L) }
     var themeDialog by remember { mutableStateOf(false) }
+    var hiddenMenu by remember { mutableStateOf(false) }
+    val vaultUi = remember { com.mymd.app.data.VaultUiPrefs(context) }
+    val vaultHidden by vaultUi.hidden.collectAsState()
 
 
     fun openVault() {
@@ -106,7 +109,8 @@ fun SettingsScreen(
         state.go(Screen.Vault)
     }
 
-    // Silent hidden trigger: 7 taps within 3 s, no toast or visual change.
+    // Silent hidden trigger: 7 taps within 3 s, no toast or visual change until
+    // the menu opens. It hosts the vault and the GPU render test (issue #8).
     fun registerVersionTap() {
         val now = System.currentTimeMillis()
         if (now - firstTapAt > HIDDEN_TAP_WINDOW_MS) {
@@ -115,7 +119,11 @@ fun SettingsScreen(
         } else {
             taps += 1
         }
-        if (taps >= HIDDEN_TAP_COUNT) openVault()
+        if (taps >= HIDDEN_TAP_COUNT) {
+            taps = 0
+            firstTapAt = 0L
+            hiddenMenu = true
+        }
     }
 
     Box(
@@ -173,7 +181,6 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 val vaultUi = remember { com.mymd.app.data.VaultUiPrefs(context) }
-                val vaultHidden by vaultUi.hidden.collectAsState()
                 if (!vaultHidden) {
                     SettingRow(
                         icon = Icons.Filled.Lock,
@@ -249,6 +256,69 @@ fun SettingsScreen(
                 themeDialog = false
             },
             onDismiss = { themeDialog = false },
+        )
+    }
+
+    if (hiddenMenu) {
+        HiddenMenuDialog(
+            showVault = !vaultHidden,
+            onVault = {
+                hiddenMenu = false
+                state.go(Screen.Vault)
+            },
+            onRenderTest = {
+                hiddenMenu = false
+                state.go(Screen.DebugRender)
+            },
+            onDismiss = { hiddenMenu = false },
+        )
+    }
+}
+
+/** Destinations behind the version-number entrance; not linked from the UI. */
+@Composable
+private fun HiddenMenuDialog(
+    showVault: Boolean,
+    onVault: () -> Unit,
+    onRenderTest: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.SurfaceHi,
+        titleContentColor = Palette.Ink,
+        textContentColor = Palette.Ink,
+        title = { Text(text = "隐藏入口", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(Modifier.fillMaxWidth()) {
+                if (showVault) {
+                    HiddenMenuRow(text = "保险箱", onClick = onVault)
+                }
+                HiddenMenuRow(text = "渲染测试", onClick = onRenderTest)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消", color = Palette.Muted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun HiddenMenuRow(text: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyLarge,
+            color = Palette.Ink,
         )
     }
 }

@@ -1,0 +1,580 @@
+package com.mymd.app.render
+
+import android.graphics.Bitmap
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES30
+import android.opengl.GLUtils
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Minimal EGL14 / GLES3 compositor. All GL work happens on a private
+ * [HandlerThread]; every public method may be called from any thread.
+ *
+ * The caller owns [output] and must not release it while the compositor is
+ * running. A renderer is bound to one [Surface]: when the `SurfaceView`
+ * destroys its surface, call [stop] and create a new instance once the next
+ * surface exists.
+ *
+ * Drawing clears to opaque black, then blends each [Layer] in list order using
+ * straight (non-premultiplied) alpha. Textures uploaded with [upload] keep
+ * their numeric id across EGL context loss: the same name is re-bound and the
+ * retained [Bitmap] re-uploaded after the context is rebuilt, so callers never
+ * have to re-map layer texture ids.
+ */
+class GlCompositor(private val output: Surface) {
+
+    /** One textured quad in NDC; [matrix] maps `[-1, 1]` frame space to NDC. */
+    interface Layer {
+        val textureId: Int
+        val matrix: FloatArray
+        val alpha: Float
+    }
+
+    private class LayerSnapshot(
+        override val textureId: Int,
+        override val matrix: FloatArray,
+        override val alpha: Float,
+    ) : Layer
+
+    private class FrameRequest(val layers: List<Layer>, val timeMs: Long)
+
+    private val thread = HandlerThread("GlCompositor").apply { start() }
+    private val handler = Handler(thread.looper)
+
+    private val stopped = AtomicBoolean(false)
+    private val frameQueued = AtomicBoolean(false)
+    private val pendingFrame = AtomicReference<FrameRequest?>(null)
+
+    // ---- render-thread state -------------------------------------------------
+
+    private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var program = 0
+    private var vao = 0
+    private var vbo = 0
+    private var mvpLocation = -1
+    private var tintLocation = -1
+    private var textureLocation = -1
+
+    private var viewportWidth = 0
+    private var viewportHeight = 0
+
+    /** Bitmaps backing uploaded textures, kept so a lost context can be rebuilt. */
+    private val uploaded = LinkedHashMap<Int, Bitmap>()
+    private var nextTextureId = 1
+
+    // -------------------------------------------------------------------------
+
+    /**
+     * Sets the output viewport in pixels. Safe to call whenever the surface
+     * resizes; the most recent size wins. Does nothing after [stop].
+     */
+    fun start(width: Int, height: Int) {
+        if (stopped.get()) return
+        handler.post {
+            if (stopped.get()) return@post
+            if (!ensureEgl()) return@post
+            viewportWidth = if (width > 0) width else querySurfaceWidth()
+            viewportHeight = if (height > 0) height else querySurfaceHeight()
+            GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        }
+    }
+
+    /**
+     * Submits a frame. The request is coalesced: if frames are produced faster
+     * than they render, only the latest one is drawn. [timeMs] is reserved for
+     * time-dependent layer animation.
+     */
+    fun drawFrame(layers: List<Layer>, timeMs: Long) {
+        if (stopped.get()) return
+        // Copy matrices now: callers are free to mutate or reuse their arrays.
+        val snapshot = layers.map {
+            LayerSnapshot(it.textureId, it.matrix.copyOf(), it.alpha)
+        }
+        pendingFrame.set(FrameRequest(snapshot, timeMs))
+        if (frameQueued.compareAndSet(false, true)) {
+            val posted = handler.post(renderRunnable)
+            if (!posted) {
+                frameQueued.set(false)
+                stopped.set(true)
+            }
+        }
+    }
+
+    /**
+     * Uploads [bitmap] as an RGBA texture and returns its id, or -1 on failure.
+     * Blocks the calling thread until the GL thread has done the upload; never
+     * call it from a GL callback. The bitmap must stay unmodified (not
+     * recycled) until [stop], because it is retained for context-loss recovery.
+     */
+    fun upload(bitmap: Bitmap): Int {
+        if (stopped.get()) return -1
+        if (Looper.myLooper() == thread.looper) return uploadOnGlThread(bitmap)
+        val latch = CountDownLatch(1)
+        var result = -1
+        val posted = handler.post {
+            result = uploadOnGlThread(bitmap)
+            latch.countDown()
+        }
+        if (!posted) return -1
+        return try {
+            if (latch.await(5, TimeUnit.SECONDS)) result else -1
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            -1
+        }
+    }
+
+    /**
+     * Tears the GL context down and quits the render thread. Idempotent, and
+     * safe to call from any thread (including inside a GL callback). The output
+     * [Surface] is left untouched for its owner.
+     */
+    fun stop() {
+        if (!stopped.compareAndSet(false, true)) return
+        val onRenderThread = Looper.myLooper() == thread.looper
+        if (onRenderThread) {
+            releaseGl()
+            thread.quitSafely()
+        } else {
+            val latch = CountDownLatch(1)
+            if (handler.post {
+                    releaseGl()
+                    latch.countDown()
+                }
+            ) {
+                try {
+                    // Bounded so a wedged driver cannot ANR the caller (the main
+                    // thread calls stop() from SurfaceHolder.Callback).
+                    latch.await(1_500, TimeUnit.MILLISECONDS)
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            thread.quitSafely()
+            try {
+                thread.join(500)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        pendingFrame.set(null)
+    }
+
+    // ---- frame loop ----------------------------------------------------------
+
+    private val renderRunnable = Runnable {
+        frameQueued.set(false)
+        val frame = pendingFrame.getAndSet(null) ?: return@Runnable
+        if (stopped.get()) return@Runnable
+        if (!ensureEgl()) return@Runnable
+        render(frame)
+    }
+
+    private fun render(frame: FrameRequest) {
+        if (viewportWidth <= 0 || viewportHeight <= 0) {
+            viewportWidth = querySurfaceWidth()
+            viewportHeight = querySurfaceHeight()
+            if (viewportWidth <= 0 || viewportHeight <= 0) return
+        }
+        GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        // Straight alpha: the fragment shader multiplies by a tint that only
+        // scales alpha, and the blend expects non-premultiplied source colour.
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFuncSeparate(
+            GLES30.GL_SRC_ALPHA,
+            GLES30.GL_ONE_MINUS_SRC_ALPHA,
+            GLES30.GL_ONE,
+            GLES30.GL_ONE_MINUS_SRC_ALPHA,
+        )
+
+        GLES30.glUseProgram(program)
+        GLES30.glBindVertexArray(vao)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(textureLocation, 0)
+
+        frame.layers.forEach { layer ->
+            if (layer.textureId <= 0 || layer.matrix.size != 16) return@forEach
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
+            GLES30.glUniform4f(tintLocation, 1f, 1f, 1f, layer.alpha.coerceIn(0f, 1f))
+            GLES30.glUniformMatrix4fv(mvpLocation, 1, false, layer.matrix, 0)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        }
+
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        if (logGlErrors("draw")) {
+            // A lost context cannot be recovered in place; drop it and let the
+            // next frame rebuild the EGL state and re-upload the textures.
+            teardownEgl()
+            return
+        }
+
+        if (!EGL14.eglSwapBuffers(display, eglSurface)) {
+            val error = EGL14.eglGetError()
+            when (error) {
+                EGL14.EGL_CONTEXT_LOST,
+                EGL14.EGL_BAD_CONTEXT,
+                EGL14.EGL_BAD_SURFACE,
+                EGL14.EGL_BAD_NATIVE_WINDOW,
+                -> {
+                    Log.w(TAG, "swap failed (0x${Integer.toHexString(error)}), rebuilding")
+                    teardownEgl()
+                }
+                else -> Log.w(TAG, "eglSwapBuffers failed 0x${Integer.toHexString(error)}")
+            }
+        }
+    }
+
+    // ---- EGL lifecycle -------------------------------------------------------
+
+    private fun ensureEgl(): Boolean {
+        if (context != EGL14.EGL_NO_CONTEXT && eglSurface != EGL14.EGL_NO_SURFACE) {
+            // The context is current on this thread until we tear it down, so a
+            // cheap check is enough; a lost context fails the next GL call and
+            // is handled by the error paths instead of stalling every frame.
+            return true
+        }
+        return createEgl()
+    }
+
+    private fun createEgl(): Boolean {
+        if (!output.isValid) {
+            Log.w(TAG, "output surface is not valid")
+            return false
+        }
+        display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (display == EGL14.EGL_NO_DISPLAY) {
+            logEglError("eglGetDisplay")
+            return false
+        }
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
+            logEglError("eglInitialize")
+            display = EGL14.EGL_NO_DISPLAY
+            return false
+        }
+
+        val es3Attribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_DEPTH_SIZE, 0,
+            EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_NONE,
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        var chosen = EGL14.eglChooseConfig(
+            display, es3Attribs, 0, configs, 0, configs.size, numConfigs, 0,
+        )
+        if (!chosen || numConfigs[0] == 0) {
+            // Older drivers may not advertise the ES3 renderable bit even when
+            // an ES3 context can be created; retry without constraining it.
+            val fallback = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, 0,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_NONE,
+            )
+            chosen = EGL14.eglChooseConfig(
+                display, fallback, 0, configs, 0, configs.size, numConfigs, 0,
+            )
+        }
+        if (!chosen || numConfigs[0] == 0) {
+            logEglError("eglChooseConfig")
+            teardownEgl()
+            return false
+        }
+        val eglConfig = configs[0] ?: run {
+            teardownEgl()
+            return false
+        }
+
+        val contextAttribs = intArrayOf(
+            EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
+            EGL14.EGL_NONE,
+        )
+        context = EGL14.eglCreateContext(
+            display, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0,
+        )
+        if (context == EGL14.EGL_NO_CONTEXT) {
+            logEglError("eglCreateContext")
+            teardownEgl()
+            return false
+        }
+
+        eglSurface = EGL14.eglCreateWindowSurface(
+            display, eglConfig, output, intArrayOf(EGL14.EGL_NONE), 0,
+        )
+        if (eglSurface == EGL14.EGL_NO_SURFACE) {
+            logEglError("eglCreateWindowSurface")
+            teardownEgl()
+            return false
+        }
+        if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
+            logEglError("eglMakeCurrent")
+            teardownEgl()
+            return false
+        }
+        EGL14.eglSwapInterval(display, 1)
+
+        if (!buildProgram()) {
+            teardownEgl()
+            return false
+        }
+        if (viewportWidth <= 0 || viewportHeight <= 0) {
+            viewportWidth = querySurfaceWidth()
+            viewportHeight = querySurfaceHeight()
+        }
+        GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        // The old context's texture objects died with it; re-upload everything.
+        uploaded.forEach { (id, bitmap) -> uploadTexture(id, bitmap) }
+        Log.i(TAG, "EGL ready ${viewportWidth}x$viewportHeight")
+        return true
+    }
+
+    private fun teardownEgl() {
+        if (display != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(
+                display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
+            )
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(display, eglSurface)
+            }
+            if (context != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(display, context)
+            }
+            EGL14.eglTerminate(display)
+        }
+        eglSurface = EGL14.EGL_NO_SURFACE
+        context = EGL14.EGL_NO_CONTEXT
+        display = EGL14.EGL_NO_DISPLAY
+        program = 0
+        vao = 0
+        vbo = 0
+        mvpLocation = -1
+        tintLocation = -1
+        textureLocation = -1
+    }
+
+    private fun releaseGl() {
+        if (display != EGL14.EGL_NO_DISPLAY) {
+            if (program != 0) GLES30.glDeleteProgram(program)
+            if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+            if (vbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+        }
+        teardownEgl()
+        uploaded.clear()
+    }
+
+    // ---- shaders / geometry --------------------------------------------------
+
+    private fun buildProgram(): Boolean {
+        val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+        if (vertexShader == 0) return false
+        val fragmentShader = compileShader(GLES30.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        if (fragmentShader == 0) {
+            GLES30.glDeleteShader(vertexShader)
+            return false
+        }
+        val created = GLES30.glCreateProgram()
+        GLES30.glAttachShader(created, vertexShader)
+        GLES30.glAttachShader(created, fragmentShader)
+        GLES30.glLinkProgram(created)
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(created, GLES30.GL_LINK_STATUS, status, 0)
+        GLES30.glDeleteShader(vertexShader)
+        GLES30.glDeleteShader(fragmentShader)
+        if (status[0] == 0) {
+            Log.e(TAG, "program link failed: ${GLES30.glGetProgramInfoLog(created)}")
+            GLES30.glDeleteProgram(created)
+            return false
+        }
+        program = created
+        mvpLocation = GLES30.glGetUniformLocation(program, "uMvp")
+        tintLocation = GLES30.glGetUniformLocation(program, "uTint")
+        textureLocation = GLES30.glGetUniformLocation(program, "uTex")
+
+        val data = floatArrayOf(
+            -1f, -1f, 0f, 1f,
+            1f, -1f, 1f, 1f,
+            -1f, 1f, 0f, 0f,
+            1f, 1f, 1f, 0f,
+        )
+        val buffer = ByteBuffer.allocateDirect(data.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(data)
+                position(0)
+            }
+        val buffers = IntArray(1)
+        GLES30.glGenBuffers(1, buffers, 0)
+        vbo = buffers[0]
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, data.size * 4, buffer, GLES30.GL_STATIC_DRAW)
+
+        val arrays = IntArray(1)
+        GLES30.glGenVertexArrays(1, arrays, 0)
+        vao = arrays[0]
+        GLES30.glBindVertexArray(vao)
+        GLES30.glEnableVertexAttribArray(POSITION_LOCATION)
+        GLES30.glVertexAttribPointer(
+            POSITION_LOCATION, 2, GLES30.GL_FLOAT, false, STRIDE_BYTES, 0,
+        )
+        GLES30.glEnableVertexAttribArray(TEXCOORD_LOCATION)
+        GLES30.glVertexAttribPointer(
+            TEXCOORD_LOCATION, 2, GLES30.GL_FLOAT, false, STRIDE_BYTES, 2 * 4,
+        )
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        logGlErrors("buildProgram")
+        return true
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        if (shader == 0) return 0
+        GLES30.glShaderSource(shader, source)
+        GLES30.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            Log.e(TAG, "shader compile failed: ${GLES30.glGetShaderInfoLog(shader)}")
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    // ---- textures ------------------------------------------------------------
+
+    private fun uploadOnGlThread(bitmap: Bitmap): Int {
+        if (stopped.get() || bitmap.isRecycled) return -1
+        if (!ensureEgl()) return -1
+        val id = nextTextureId++
+        uploaded[id] = bitmap
+        if (!uploadTexture(id, bitmap)) {
+            uploaded.remove(id)
+            return -1
+        }
+        return id
+    }
+
+    private fun uploadTexture(id: Int, bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled) return false
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        val ok = hasGlError().not()
+        if (!ok) Log.w(TAG, "texture upload $id failed")
+        return ok
+    }
+
+    // ---- helpers -------------------------------------------------------------
+
+    private fun querySurfaceWidth(): Int = querySurface(EGL14.EGL_WIDTH)
+
+    private fun querySurfaceHeight(): Int = querySurface(EGL14.EGL_HEIGHT)
+
+    private fun querySurface(what: Int): Int {
+        if (display == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) return 0
+        val value = IntArray(1)
+        return if (EGL14.eglQuerySurface(display, eglSurface, what, value, 0)) value[0] else 0
+    }
+
+    private fun hasGlError(): Boolean = GLES30.glGetError() != GLES30.GL_NO_ERROR
+
+    private fun logGlErrors(stage: String): Boolean {
+        var code = GLES30.glGetError()
+        var lost = false
+        var guard = 0
+        while (code != GLES30.GL_NO_ERROR && guard++ < 8) {
+            Log.w(TAG, "GL error 0x${Integer.toHexString(code)} at $stage")
+            if (code == GL_CONTEXT_LOST) lost = true
+            code = GLES30.glGetError()
+        }
+        return lost
+    }
+
+    private fun logEglError(stage: String) {
+        Log.w(TAG, "$stage failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+    }
+
+    private companion object {
+        const val TAG = "GlCompositor"
+        const val POSITION_LOCATION = 0
+        const val TEXCOORD_LOCATION = 1
+        const val STRIDE_BYTES = 4 * 4
+
+        /** `EGL_OPENGL_ES3_BIT_KHR`; not exposed as a constant on `EGL14`. */
+        const val EGL_OPENGL_ES3_BIT_KHR = 0x0040
+
+        /** `GL_CONTEXT_LOST` as returned by `glGetError` when the context died. */
+        const val GL_CONTEXT_LOST = 0x0507
+
+        // GLSL ES 3.00. The vertex quad spans NDC and carries UVs with v=0 at
+        // the bitmap's first row, so Android bitmaps appear upright.
+        val VERTEX_SHADER = """
+            #version 300 es
+            layout(location = 0) in vec2 aPosition;
+            layout(location = 1) in vec2 aTexCoord;
+            uniform mat4 uMvp;
+            out vec2 vTexCoord;
+            void main() {
+                gl_Position = uMvp * vec4(aPosition, 0.0, 1.0);
+                vTexCoord = aTexCoord;
+            }
+        """.trimIndent()
+
+        val FRAGMENT_SHADER = """
+            #version 300 es
+            precision mediump float;
+            uniform sampler2D uTex;
+            uniform vec4 uTint;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+            void main() {
+                fragColor = texture(uTex, vTexCoord) * uTint;
+            }
+        """.trimIndent()
+    }
+}

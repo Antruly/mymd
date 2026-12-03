@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
                                 onThemeChange = { themeMode = it },
                             )
                             Screen.About -> AboutScreen()
+                            Screen.DebugRender -> com.mymd.app.ui.DebugRenderScreen()
                         }
                     }
                 }

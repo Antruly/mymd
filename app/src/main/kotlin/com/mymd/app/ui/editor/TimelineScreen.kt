@@ -48,7 +48,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -57,6 +59,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,6 +88,7 @@ import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
 import com.mymd.app.model.Project
@@ -93,13 +97,13 @@ import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.Transform
 import com.mymd.app.model.addClip
+import com.mymd.app.model.deleteClip
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
-import com.mymd.app.model.insertClipAfter
 import com.mymd.app.model.moveTrack
-import com.mymd.app.model.removeClip
 import com.mymd.app.model.reflowTracks
-import com.mymd.app.model.splitClipAt
+import com.mymd.app.model.splitClipDetailed
 import com.mymd.app.model.trackOf
 import com.mymd.app.model.updateClip
 import com.mymd.app.model.updateTrack
@@ -164,6 +168,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var exportResult by remember { mutableStateOf<TimelineExportResult?>(null) }
     var extracting by remember { mutableStateOf(false) }
     val trimShake = remember { Animatable(0f) }
+    val history = remember { TimelineHistory(limit = 50) }
+    // Bumped to recompose the toolbar's undo/redo enabled states.
+    var historyVersion by remember { mutableIntStateOf(0) }
+    // Snapshot taken when a continuous gesture (drag, typing) starts; the
+    // finished state is recorded against it so the whole drag is one undo step.
+    var editBaseline by remember { mutableStateOf<Project?>(null) }
+    var trimDialog by remember { mutableStateOf<TrimDialogState?>(null) }
 
     suspend fun loadProject() {
         loading = true
@@ -171,6 +182,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         project = loaded
         loading = false
         if (loaded != null) {
+            history.reset(loaded)
+            historyVersion++
             // Restore the zoom first so the strip's own restore is a no-op,
             // then seek the playhead to where the project was left.
             playback.seek(loaded, loaded.playheadMs)
@@ -196,6 +209,162 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         }
     }
 
+    fun refreshPlayback() {
+        project?.let { playback.resync(it) }
+    }
+
+    fun showToast(message: String) {
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    /**
+     * Applies a one-shot edit and pushes it onto the undo stack. Use
+     * [beginEdit]/[finishEdit] around continuous changes instead.
+     */
+    fun commitEdit(change: (Project) -> Project) {
+        val base = project ?: return
+        val next = change(base)
+        if (next == base) return
+        project = next
+        history.record(next, previous = base)
+        historyVersion++
+        refreshPlayback()
+    }
+
+    /** Remembers the pre-gesture project; the drag itself edits state freely. */
+    fun beginEdit() {
+        if (editBaseline == null) editBaseline = project
+    }
+
+    /** Records everything since [beginEdit] as one undo step. */
+    fun finishEdit() {
+        val base = editBaseline ?: return
+        editBaseline = null
+        val now = project ?: return
+        if (now != base) {
+            history.record(now, previous = base)
+            historyVersion++
+        }
+    }
+
+    /** Applies an undo/redo result, keeping playback and selection consistent. */
+    fun restore(next: Project) {
+        project = next
+        if (next.tracks.none { track -> track.clips.any { it.id == selectedClipId } }) {
+            selectedClipId = null
+        }
+        historyVersion++
+        refreshPlayback()
+    }
+
+    fun undo(showToast: Boolean = true) {
+        val previous = history.undo() ?: return
+        restore(previous)
+        if (showToast) showToast("已撤销")
+    }
+
+    fun redo(showToast: Boolean = true) {
+        val next = history.redo() ?: return
+        restore(next)
+        if (showToast) showToast("已重做")
+    }
+
+    /** Destructive edits offer a 5 s `撤销` snackbar action (spec §5.4). */
+    fun showUndoable(message: String) {
+        scope.launch {
+            val result = snackbarHostState.showSnackbar(
+                message = message,
+                actionLabel = "撤销",
+                withDismissAction = true,
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed) undo(showToast = false)
+        }
+    }
+
+    /** Splits [clip] at the playhead, or toasts when the position is invalid. */
+    fun splitClip(clip: Clip) {
+        val base = project ?: return
+        val atMs = playback.playheadMs
+        val (next, rightId, dropped) = base.splitClipDetailed(
+            clip.id,
+            atMs,
+            UUID.randomUUID().toString(),
+        )
+        if (rightId == null) {
+            showToast("播放头不在可分割的位置")
+            return
+        }
+        commitEdit { next }
+        selectedClipId = rightId
+        refreshPlayback()
+        if (dropped > 0) showUndoable("已裁剪 $dropped 个关键帧") else showUndoable("已分割")
+    }
+
+    /** Toolbar `分割`: the selected clip, else every clip crossing the playhead. */
+    fun splitAtPlayhead() {
+        val base = project ?: return
+        val atMs = playback.playheadMs
+        val selected = base.tracks.flatMap { it.clips }.firstOrNull { it.id == selectedClipId }
+        if (selected != null) {
+            splitClip(selected)
+            return
+        }
+        // No selection: split every clip crossing the playhead, on the track
+        // holding the playhead clip when there is one, else across tracks.
+        val crossing = base.tracks.flatMap { track ->
+            track.clips.filter { atMs > it.timelineStartMs && atMs < it.endMs() }
+        }
+        if (crossing.isEmpty()) {
+            showToast("播放头不在可分割的位置")
+            return
+        }
+        var next = base
+        var lastRight: String? = null
+        var dropped = 0
+        crossing.forEach { clip ->
+            val (after, rightId, lost) = next.splitClipDetailed(
+                clip.id,
+                atMs,
+                UUID.randomUUID().toString(),
+            )
+            if (rightId != null) {
+                next = after
+                lastRight = rightId
+                dropped += lost
+            }
+        }
+        if (next == base) {
+            showToast("播放头不在可分割的位置")
+            return
+        }
+        commitEdit { next }
+        selectedClipId = lastRight
+        refreshPlayback()
+        showUndoable(if (dropped > 0) "已裁剪 $dropped 个关键帧" else "已分割")
+    }
+
+    fun deleteClip(clip: Clip) {
+        val base = project ?: return
+        val next = base.deleteClip(clip.id, ripple = base.rippleDelete)
+        if (next == base) return
+        commitEdit { next }
+        if (selectedClipId == clip.id) selectedClipId = null
+        refreshPlayback()
+        showUndoable(if (base.rippleDelete) "已删除并闭合空隙" else "已删除片段")
+    }
+
+    fun duplicateClip(clip: Clip) {
+        val base = project ?: return
+        val id = UUID.randomUUID().toString()
+        val (next, newId) = base.duplicateClip(clip.id, id)
+        if (newId == null) return
+        commitEdit { next.reflowTracks() }
+        selectedClipId = id
+        refreshPlayback()
+        showToast("已复制片段")
+    }
+
     val pickStickerImage = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -214,29 +383,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 snackbarHostState.showSnackbar("无法读取这张图片")
                 return@launch
             }
-            val current = project
-            if (current != null) {
-                if (target != null) {
-                    project = current.updateClip(target) { it.copy(stickerPath = saved) }
-                } else {
-                    project = addStickerClip(current, saved)
-                }
+            if (target != null) {
+                commitEdit { p -> p.updateClip(target) { it.copy(stickerPath = saved) } }
+            } else {
+                val base = project ?: return@launch
+                commitEdit { addStickerClip(base, saved) }
             }
         }
-    }
-
-    fun refreshPlayback() {
-        project?.let { playback.resync(it) }
-    }
-
-    /** Applies a project edit without losing the persisted UI state fields. */
-    fun applyProject(next: Project) {
-        project = next
-        refreshPlayback()
-    }
-
-    fun showToast(message: String) {
-        scope.launch { snackbarHostState.showSnackbar(message) }
     }
 
     // Debounced autosave: any structural change lands within 400 ms, stamping
@@ -358,9 +511,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 onSeekEnd = { playback.endScrub(current) },
                 onEditClip = { updated ->
                     val base = project ?: return@TimelineStrip
+                    if (editBaseline == null) editBaseline = base
                     project = base.updateClip(updated.id) { updated }
                     refreshPlayback()
                 },
+                onEditStart = { beginEdit() },
+                onEditEnd = { finishEdit() },
                 onTrimRejected = {
                     showToast("至少保留 0.1 秒")
                     scope.launch {
@@ -373,23 +529,29 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         trimShake.animateTo(0f, tween(durationMillis = 120))
                     }
                 },
+                onEdgeDoubleTap = { clip, handle ->
+                    trimDialog = TrimDialogState(
+                        clipId = clip.id,
+                        handle = handle,
+                        value = formatTrimTime(
+                            if (handle == TrimHandle.LEFT) clip.timelineStartMs else clip.endMs(),
+                        ),
+                    )
+                },
                 onLongPressClip = { longPressClip = it },
                 onToggleMute = { track ->
-                    updateProject { p -> p.updateTrack(track.id) { it.copy(muted = !it.muted) } }
-                    refreshPlayback()
+                    commitEdit { p -> p.updateTrack(track.id) { it.copy(muted = !it.muted) } }
                 },
                 onToggleVisible = { track ->
-                    updateProject { p -> p.updateTrack(track.id) { it.copy(visible = !it.visible) } }
-                    refreshPlayback()
+                    commitEdit { p -> p.updateTrack(track.id) { it.copy(visible = !it.visible) } }
                 },
                 onToggleLock = { track ->
-                    updateProject { p -> p.updateTrack(track.id) { it.copy(locked = !it.locked) } }
+                    commitEdit { p -> p.updateTrack(track.id) { it.copy(locked = !it.locked) } }
                 },
                 onTrackReorder = { ids ->
-                    updateProject { p ->
+                    commitEdit { p ->
                         ids.fold(p) { acc, id -> acc.moveTrack(id, ids.indexOf(id)) }
                     }
-                    refreshPlayback()
                 },
                 onToggleSnap = {
                     updateProject { p -> p.copy(snapEnabled = !p.snapEnabled) }
@@ -408,23 +570,42 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
     val addRowSlot: @Composable () -> Unit = {
         if (current != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AccentFab(
-                    text = "添加",
-                    icon = Icons.Filled.Add,
-                    onClick = { addSheet = true },
+            Column(Modifier.fillMaxWidth()) {
+                // historyVersion is the recomposition trigger; the history
+                // itself is plain Kotlin and not observable.
+                val canUndo = remember(historyVersion) { history.canUndo }
+                val canRedo = remember(historyVersion) { history.canRedo }
+                ClipToolbar(
+                    canUndo = canUndo,
+                    canRedo = canRedo,
+                    ripple = current.rippleDelete,
+                    hasSelection = selectedClipId != null,
+                    onUndo = { undo() },
+                    onRedo = { redo() },
+                    onSplit = { splitAtPlayhead() },
+                    onToggleRipple = {
+                        commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
+                    },
                 )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = "${formatDuration(playback.playheadMs)} / " +
-                        formatDuration(current.durationMs()),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Muted,
-                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AccentFab(
+                        text = "添加",
+                        icon = Icons.Filled.Add,
+                        onClick = { addSheet = true },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = "${formatDuration(playback.playheadMs)} / " +
+                            formatDuration(current.durationMs()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted,
+                    )
+                }
             }
         }
     }
@@ -562,31 +743,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                     clip = selected,
                                     repository = repository,
                                     onClipChange = { updated ->
-                                        project = current.updateClip(updated.id) { updated }.reflowTracks()
-                                        refreshPlayback()
+                                        commitEdit { p -> p.updateClip(updated.id) { updated } }
                                     },
+                                    onEditStart = { beginEdit() },
+                                    onEditEnd = { finishEdit() },
                                     onPickSticker = { stickerSheetFor = selected.id },
-                                    onDelete = {
-                                        project = current.removeClip(selected.id)
-                                        selectedClipId = null
-                                        refreshPlayback()
-                                    },
-                                    onDuplicate = {
-                                        val id = UUID.randomUUID().toString()
-                                        val kind = current.trackOf(selected.id)?.kind
-                                            ?: trackKindOf(selected)
-                                        val base = current.insertClipAfter(
-                                            selected.id,
-                                            selected.copy(id = id),
-                                        ).reflowTracks()
-                                        project = if (base.trackOf(id) == null) {
-                                            current.addClip(kind, selected.copy(id = id)).reflowTracks()
-                                        } else {
-                                            base
-                                        }
-                                        selectedClipId = id
-                                        refreshPlayback()
-                                    },
+                                    onDelete = { deleteClip(selected) },
+                                    onDuplicate = { duplicateClip(selected) },
                                 )
                             }
                             Spacer(Modifier.height(96.dp))
@@ -626,7 +789,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     outMs = duration,
                     timelineStartMs = playback.playheadMs,
                 )
-                project = project?.addClip(TrackKind.VIDEO, clip)?.reflowTracks()
+                commitEdit { p -> p.addClip(TrackKind.VIDEO, clip).reflowTracks() }
                 selectedClipId = clip.id
                 refreshPlayback()
             },
@@ -640,7 +803,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     outMs = 3_000L,
                     timelineStartMs = playback.playheadMs,
                 )
-                project = project?.addClip(TrackKind.VIDEO, clip)?.reflowTracks()
+                commitEdit { p -> p.addClip(TrackKind.VIDEO, clip).reflowTracks() }
                 selectedClipId = clip.id
                 refreshPlayback()
             },
@@ -648,7 +811,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 addSheet = false
                 val base = project ?: return@AddClipSheet
                 val clip = newTextClip(base, playback.playheadMs)
-                project = base.addClip(TrackKind.TEXT, clip)
+                commitEdit { p -> p.addClip(TrackKind.TEXT, clip) }
                 selectedClipId = clip.id
                 refreshPlayback()
             },
@@ -684,12 +847,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         snackbarHostState.showSnackbar("无法生成贴纸")
                         return@launch
                     }
-                    val currentProject = project ?: return@launch
                     if (target != null) {
-                        project = currentProject.updateClip(target) { it.copy(stickerPath = saved) }
-                        refreshPlayback()
+                        commitEdit { p -> p.updateClip(target) { it.copy(stickerPath = saved) } }
                     } else {
-                        project = addStickerClip(currentProject, saved)
+                        val base = project ?: return@launch
+                        commitEdit { addStickerClip(base, saved) }
                     }
                 }
             },
@@ -707,8 +869,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         val canCopySplitDelete = true
         val canMute = kind == TrackKind.VIDEO || kind == TrackKind.AUDIO
         val canExtractAudio = kind == TrackKind.VIDEO && clip.sourcePath.isNotBlank()
-        val canSplit = base != null && playback.playheadMs > clip.timelineStartMs &&
-            playback.playheadMs < clip.endMs()
+        val canSplit = base != null && playback.playheadMs - clip.timelineStartMs >= MIN_CLIP_MS &&
+            clip.endMs() - playback.playheadMs >= MIN_CLIP_MS
         fun withEdit(change: (Project) -> Project) {
             val p = project ?: return
             project = change(p)
@@ -732,8 +894,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             },
             confirmButton = {
                 TextButton(onClick = {
-                    withEdit { p -> p.removeClip(clip.id) }
-                    if (selectedClipId == clip.id) selectedClipId = null
+                    deleteClip(clip)
+                    longPressClip = null
                 }) {
                     Text("删除", color = Palette.Danger)
                 }
@@ -742,32 +904,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 Row {
                     if (canCopySplitDelete) {
                         TextButton(onClick = {
-                            val p = project ?: return@TextButton
-                            val copy = clip.copy(id = UUID.randomUUID().toString())
-                            val sameTrack = p.insertClipAfter(clip.id, copy).reflowTracks()
-                            project = if (sameTrack.trackOf(copy.id) == null) {
-                                p.addClip(kind, copy).reflowTracks()
-                            } else {
-                                sameTrack
-                            }
-                            selectedClipId = copy.id
                             longPressClip = null
-                            refreshPlayback()
+                            duplicateClip(clip)
                         }) {
                             Text("复制", color = Palette.Accent)
                         }
                         TextButton(
                             enabled = canSplit,
                             onClick = {
-                                val p = project ?: return@TextButton
-                                val rightId = UUID.randomUUID().toString()
-                                val (next, splitId) = p.splitClipAt(clip.id, playback.playheadMs, rightId)
-                                if (splitId != null) {
-                                    project = next
-                                    selectedClipId = splitId
-                                }
                                 longPressClip = null
-                                refreshPlayback()
+                                splitClip(clip)
                             },
                         ) {
                             Text(
@@ -817,6 +963,31 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         )
     }
 
+    trimDialog?.let { dialog ->
+        TrimTimeDialog(
+            state = dialog,
+            onValueChange = { trimDialog = dialog.copy(value = it, error = false) },
+            onDismiss = { trimDialog = null },
+            onConfirm = {
+                val target = parseTrimTimeMs(dialog.value)
+                val base = project
+                val clip = base?.tracks?.flatMap { it.clips }
+                    ?.firstOrNull { it.id == dialog.clipId }
+                if (target == null || base == null || clip == null) {
+                    trimDialog = dialog.copy(error = true)
+                    return@TrimTimeDialog
+                }
+                val updated = trimClipTo(clip, dialog.handle, target)
+                if (updated == clip) {
+                    trimDialog = dialog.copy(error = true)
+                } else {
+                    commitEdit { p -> p.updateClip(updated.id) { updated } }
+                    trimDialog = null
+                }
+            },
+        )
+    }
+
     export?.let { state ->
         ExportDialog(
             state = state,
@@ -847,6 +1018,131 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             },
         )
     }
+}
+
+@Composable
+private fun ClipToolbar(
+    canUndo: Boolean,
+    canRedo: Boolean,
+    ripple: Boolean,
+    hasSelection: Boolean,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onSplit: () -> Unit,
+    onToggleRipple: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ToolbarChip(label = "撤销", enabled = canUndo, onClick = onUndo)
+        ToolbarChip(label = "重做", enabled = canRedo, onClick = onRedo)
+        ToolbarChip(label = "分割", enabled = true, onClick = onSplit)
+        ToolbarChip(
+            label = "闭合空隙",
+            enabled = true,
+            active = ripple,
+            onClick = onToggleRipple,
+        )
+        Spacer(Modifier.weight(1f))
+        if (hasSelection) {
+            Text(
+                text = "已选中片段",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolbarChip(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    active: Boolean = false,
+) {
+    val shape = RoundedCornerShape(percent = 50)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(
+                when {
+                    !enabled -> Palette.SurfaceHi.copy(alpha = 0.4f)
+                    active -> Palette.Accent.copy(alpha = 0.2f)
+                    else -> Palette.SurfaceHi
+                },
+            )
+            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = when {
+                !enabled -> Palette.Muted.copy(alpha = 0.5f)
+                active -> Palette.Accent
+                else -> Palette.Ink
+            },
+        )
+    }
+}
+
+/** State of the numeric trim dialog opened by double-tapping a handle. */
+private data class TrimDialogState(
+    val clipId: String,
+    val handle: TrimHandle,
+    val value: String,
+    val error: Boolean = false,
+)
+
+@Composable
+private fun TrimTimeDialog(
+    state: TrimDialogState,
+    onValueChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.SurfaceHi,
+        titleContentColor = Palette.Ink,
+        textContentColor = Palette.Muted,
+        title = {
+            Text(if (state.handle == TrimHandle.LEFT) "精确入点" else "精确出点")
+        },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = state.value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    isError = state.error,
+                    label = { Text("mm:ss.S") },
+                    supportingText = {
+                        Text(
+                            if (state.error) "请输入 mm:ss.S，且至少保留 0.1 秒"
+                            else "例如 12.5、0:12.5、00:12.5",
+                        )
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Palette.Ink,
+                        unfocusedTextColor = Palette.Ink,
+                        focusedBorderColor = Palette.Accent,
+                        unfocusedBorderColor = Palette.Line,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text("确定", color = Palette.Accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = Palette.Muted) }
+        },
+    )
 }
 
 @Composable
@@ -1123,6 +1419,8 @@ private fun ClipInspector(
     clip: Clip,
     repository: MediaRepository,
     onClipChange: (Clip) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
     onPickSticker: () -> Unit,
     onDelete: () -> Unit,
     onDuplicate: () -> Unit,
@@ -1158,7 +1456,12 @@ private fun ClipInspector(
                 }
             }
             when (kind) {
-                TrackKind.TEXT -> TextInspector(clip) { onClipChange(it) }
+                TrackKind.TEXT -> TextInspector(
+                    clip = clip,
+                    onEditStart = onEditStart,
+                    onEditEnd = onEditEnd,
+                    onClipChange = onClipChange,
+                )
                 TrackKind.STICKER -> StickerInspector(clip, onPickSticker, onClipChange)
                 else -> VideoInspector(clip, repository, onClipChange)
             }
@@ -1167,7 +1470,12 @@ private fun ClipInspector(
 }
 
 @Composable
-private fun TextInspector(clip: Clip, onClipChange: (Clip) -> Unit) {
+private fun TextInspector(
+    clip: Clip,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onClipChange: (Clip) -> Unit,
+) {
     val text = clip.text ?: TextOverlay("")
     val state = TextState(
         text = text.text,
@@ -1177,6 +1485,14 @@ private fun TextInspector(clip: Clip, onClipChange: (Clip) -> Unit) {
         colorHex = text.colorHex,
         alpha = clip.transform.alpha,
     )
+    // Typing settles after a short pause: close the undo step so the next edit
+    // starts a fresh one. The key names the inspector instance so switching
+    // clips also closes the step.
+    LaunchedEffect(clip.id, text.text, text.sizePx, text.colorHex, clip.transform.alpha) {
+        onEditStart()
+        delay(700L)
+        onEditEnd()
+    }
     TextControls(
         state = state,
         onStateChange = { next ->

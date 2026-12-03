@@ -3,7 +3,9 @@ package com.mymd.app.ui.editor
 import android.graphics.Bitmap
 import android.graphics.Paint
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -18,8 +20,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,13 +32,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,19 +47,23 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
@@ -77,24 +84,53 @@ private const val TRACK_GAP_DP = 4f
 private const val HEADER_WIDTH_DP = 132f
 private const val MIN_CLIP_WIDTH_DP = 24f
 private const val SNAP_THRESHOLD_DP = 8f
-private const val TRIM_THUMB_WIDTH_DP = 78f
-private const val TRIM_THUMB_HEIGHT_DP = 44f
+private const val TRIM_THUMB_DP = 48f
 private const val LONG_PRESS_MS = 480L
 private const val THUMB_DEBOUNCE_MS = 80L
-internal const val MIN_CLIP_DURATION_MS = 100L
+private const val THUMB_CACHE_STEP_MS = 100L
+private const val THUMB_CACHE_LIMIT = 32
+internal const val MIN_CLIP_DURATION_MS = MIN_CLIP_MS
 
 internal enum class DragMode { PAN, SEEK, MOVE, TRIM_LEFT, TRIM_RIGHT }
 
+/** Which trim handle a gesture or the numeric dialog targets. */
+enum class TrimHandle { LEFT, RIGHT }
+
 /** The frame to preview while trimming; [atMs] is a source position. */
 internal data class TrimPreview(val clipId: String, val atMs: Long, val sourceMs: Long)
+
+/** Where a trim preview sits: [centerX]/[topY] are window pixels of the strip. */
+internal data class TrimAnchor(val centerX: Float, val topY: Float)
 
 /** Decodes one frame of [path] at [atMs]; `null` when the frame is unavailable. */
 internal typealias ThumbnailLoader = suspend (path: String, atMs: Long) -> Bitmap?
 
 /**
+ * Bounded LRU of trim frames keyed by (path, source time rounded to 100 ms),
+ * so scrubbing an edge back and forth does not decode the same frame twice.
+ */
+internal class TrimFrameCache(private val limit: Int = THUMB_CACHE_LIMIT) {
+    private val entries = object : LinkedHashMap<String, Bitmap>(limit, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
+            size > limit
+    }
+
+    private fun key(path: String, atMs: Long): String =
+        "$path@${(atMs.coerceAtLeast(0L) / THUMB_CACHE_STEP_MS) * THUMB_CACHE_STEP_MS}"
+
+    @Synchronized
+    fun get(path: String, atMs: Long): Bitmap? = entries[key(path, atMs)]
+
+    @Synchronized
+    fun put(path: String, atMs: Long, bitmap: Bitmap) {
+        entries[key(path, atMs)] = bitmap
+    }
+}
+
+/**
  * Canvas timeline: ruler, one header row per track (icon, name, `M`, `👁`,
  * `🔒`), pinch zoom anchored on the centroid, flick pan, clip move/trim with
- * snapping, ruler scrub and long-press menus.
+ * snapping, ruler scrub and long-press/tap gestures.
  */
 @Composable
 fun TimelineStrip(
@@ -106,7 +142,10 @@ fun TimelineStrip(
     onSeekStart: () -> Unit = {},
     onSeekEnd: () -> Unit = {},
     onEditClip: (Clip) -> Unit,
+    onEditStart: () -> Unit = {},
+    onEditEnd: () -> Unit = {},
     onTrimRejected: () -> Unit = {},
+    onEdgeDoubleTap: (Clip, TrimHandle) -> Unit = { _, _ -> },
     onLongPressClip: (Clip) -> Unit,
     onToggleMute: (Track) -> Unit = {},
     onToggleVisible: (Track) -> Unit = {},
@@ -122,9 +161,12 @@ fun TimelineStrip(
     var snapGuide by remember { mutableStateOf<SnapResult?>(null) }
     var zoomLabel by remember { mutableStateOf("") }
     var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
+    var trimAnchor by remember { mutableStateOf<TrimAnchor?>(null) }
+    var stripSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     val haptics = LocalHapticFeedback.current
     val densityPx = LocalDensity.current.density
     val thresholdPx = SNAP_THRESHOLD_DP * densityPx
+    val frameCache = remember { TrimFrameCache() }
     val scope = rememberCoroutineScope()
     var flingJob by remember { mutableStateOf<Job?>(null) }
     val projectState by rememberUpdatedState(project)
@@ -146,7 +188,10 @@ fun TimelineStrip(
     val onSeekState by rememberUpdatedState(onSeek)
     val onSeekStartState by rememberUpdatedState(onSeekStart)
     val onSeekEndState by rememberUpdatedState(onSeekEnd)
+    val onEditStartState by rememberUpdatedState(onEditStart)
+    val onEditEndState by rememberUpdatedState(onEditEnd)
     val onTrimRejectedState by rememberUpdatedState(onTrimRejected)
+    val onEdgeDoubleTapState by rememberUpdatedState(onEdgeDoubleTap)
     val onLongPressState by rememberUpdatedState(onLongPressClip)
 
     // Restore the persisted zoom when the project is (re)opened.
@@ -168,117 +213,141 @@ fun TimelineStrip(
     val trackGap = TRACK_GAP_DP.dp
     val viewportHeight = rulerHeight + (trackHeight + trackGap) * project.tracks.size + 4.dp
 
-    Column(modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(viewportHeight),
-        ) {
-            TrackHeaders(
-                tracks = project.tracks,
-                headerWidth = HEADER_WIDTH_DP.dp,
-                trackHeight = trackHeight,
-                trackGap = trackGap,
-                rulerHeight = rulerHeight,
-                densityPx = densityPx,
-                haptics = haptics,
-                onToggleMute = onToggleMute,
-                onToggleVisible = onToggleVisible,
-                onToggleLock = onToggleLock,
-                onReorder = onTrackReorder,
-            )
-            Canvas(
+    Box(modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Palette.SurfaceHi.copy(alpha = 0.45f))
-                    .pointerInput(Unit) {
-                        timelineGestures(
-                            ppsProvider = { pps },
-                            setPps = {
-                                pps = it
-                                onZoomChangeState(it)
-                            },
-                            offsetProvider = { offsetSec },
-                            setOffset = { offsetSec = it },
-                            projectProvider = { projectState },
-                            selectedClipId = { selectedState },
-                            playheadProvider = { playheadState },
-                            snapEnabled = { projectState.snapEnabled },
-                            thresholdPx = thresholdPx,
-                            onSelect = { onSelectState(it) },
-                            onSeek = { onSeekState(it) },
-                            onSeekStart = { onSeekStartState() },
-                            onSeekEnd = { onSeekEndState() },
-                            onEditClip = { onEditClipState(it) },
-                            onTrimPreview = { trimPreview = it },
-                            onTrimRejected = { onTrimRejectedState() },
-                            onLongPressClip = { onLongPressState(it) },
-                            onPanEnd = { velocityPx ->
-                                // Fling settles with animateScrollBy, bounded to 0..duration+2s.
-                                val pps = pps
-                                val maxOffset = TimelineZoom.maxOffsetSec(projectState.durationMs())
-                                val target = (offsetSec - velocityPx / pps).coerceIn(0f, maxOffset)
-                                flingJob?.cancel()
-                                flingJob = scope.launch {
-                                    // The host clamps every step to 0..duration+2s.
-                                    flingState.animateScrollBy((offsetSec - target) * pps)
-                                }
-                            },
-                            onSnap = { result ->
-                                snapGuide = result
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            },
-                            onClearSnap = { snapGuide = null },
-                            onZoomLabel = { zoomLabel = it },
-                        )
-                    },
+                    .fillMaxWidth()
+                    .height(viewportHeight),
             ) {
-                drawStrip(
-                    project = project,
-                    playheadMs = playheadMs,
-                    selectedClipId = selectedClipId,
-                    pps = pps,
-                    offsetSec = offsetSec,
-                    snapGuide = snapGuide,
+                TrackHeaders(
+                    tracks = project.tracks,
+                    headerWidth = HEADER_WIDTH_DP.dp,
+                    trackHeight = trackHeight,
+                    trackGap = trackGap,
+                    rulerHeight = rulerHeight,
                     densityPx = densityPx,
+                    haptics = haptics,
+                    onToggleMute = onToggleMute,
+                    onToggleVisible = onToggleVisible,
+                    onToggleLock = onToggleLock,
+                    onReorder = onTrackReorder,
+                )
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Palette.SurfaceHi.copy(alpha = 0.45f))
+                            .onSizeChanged { stripSize = it }
+                            .pointerInput(Unit) {
+                                timelineGestures(
+                                    ppsProvider = { pps },
+                                    setPps = {
+                                        pps = it
+                                        onZoomChangeState(it)
+                                    },
+                                    offsetProvider = { offsetSec },
+                                    setOffset = { offsetSec = it },
+                                    projectProvider = { projectState },
+                                    selectedClipId = { selectedState },
+                                    playheadProvider = { playheadState },
+                                    snapEnabled = { projectState.snapEnabled },
+                                    thresholdPx = thresholdPx,
+                                    onSelect = { onSelectState(it) },
+                                    onSeek = { onSeekState(it) },
+                                    onSeekStart = { onSeekStartState() },
+                                    onSeekEnd = { onSeekEndState() },
+                                    onEditClip = { onEditClipState(it) },
+                                    onTrimPreview = { preview, anchor ->
+                                        trimPreview = preview
+                                        trimAnchor = anchor?.let { a ->
+                                            val half = TRIM_THUMB_DP * densityPx / 2f
+                                            // Keep the 48 dp box inside the strip.
+                                            a.copy(
+                                                centerX = a.centerX.coerceIn(
+                                                    half,
+                                                    (stripSize.width - half).coerceAtLeast(half),
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    onEditStart = { onEditStartState() },
+                                    onEditEnd = { onEditEndState() },
+                                    onTrimRejected = { onTrimRejectedState() },
+                                    onEdgeDoubleTap = { clip, handle -> onEdgeDoubleTapState(clip, handle) },
+                                    onLongPressClip = { onLongPressState(it) },
+                                    onPanEnd = { velocityPx ->
+                                        // Fling settles with animateScrollBy, bounded to 0..duration+2s.
+                                        val pps = pps
+                                        val maxOffset = TimelineZoom.maxOffsetSec(projectState.durationMs())
+                                        val target = (offsetSec - velocityPx / pps).coerceIn(0f, maxOffset)
+                                        flingJob?.cancel()
+                                        flingJob = scope.launch {
+                                            // The host clamps every step to 0..duration+2s.
+                                            flingState.animateScrollBy((offsetSec - target) * pps)
+                                        }
+                                    },
+                                    onSnap = { result ->
+                                        snapGuide = result
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    },
+                                    onClearSnap = { snapGuide = null },
+                                    onZoomLabel = { zoomLabel = it },
+                                )
+                            },
+                    ) {
+                        drawStrip(
+                            project = project,
+                            playheadMs = playheadMs,
+                            selectedClipId = selectedClipId,
+                            pps = pps,
+                            offsetSec = offsetSec,
+                            snapGuide = snapGuide,
+                            rowCount = project.tracks.size,
+                            densityPx = densityPx,
+                        )
+                    }
+                    trimPreview?.let { preview ->
+                        val clip = project.tracks.flatMap { it.clips }.firstOrNull { it.id == preview.clipId }
+                        val anchor = trimAnchor
+                        TrimThumbnail(
+                            clip = clip,
+                            atMs = preview.sourceMs,
+                            anchor = anchor,
+                            loader = thumbnailLoader,
+                            cache = frameCache,
+                            densityPx = densityPx,
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SnapChip(label = "磁吸", active = project.snapEnabled, onClick = onToggleSnap)
+                Text(
+                    text = if (zoomLabel.isEmpty()) "双指缩放时间轴" else zoomLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted.copy(alpha = if (zoomLabel.isEmpty()) 0.7f else 1f),
                 )
             }
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SnapChip(active = project.snapEnabled, onClick = onToggleSnap)
-            Text(
-                text = if (zoomLabel.isEmpty()) "双指缩放时间轴" else zoomLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = Palette.Muted.copy(alpha = if (zoomLabel.isEmpty()) 0.7f else 1f),
-            )
-        }
-        trimPreview?.let { preview ->
-            val clip = project.tracks.flatMap { it.clips }.firstOrNull { it.id == preview.clipId }
-            TrimThumbnail(
-                clip = clip,
-                atMs = preview.sourceMs,
-                loader = thumbnailLoader,
-                modifier = Modifier.padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp),
-            )
         }
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStrip(
+private fun DrawScope.drawStrip(
     project: Project,
     playheadMs: Long,
     selectedClipId: String?,
     pps: Float,
     offsetSec: Float,
     snapGuide: SnapResult?,
+    rowCount: Int,
     densityPx: Float,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
@@ -327,6 +396,10 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStrip(
         tick += step
     }
 
+    val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFECF4FF.toInt()
+        textSize = 10.sp.toPx()
+    }
     project.tracks.forEachIndexed { index, track ->
         val top = rulerPx + index * (lanePx + gapPx)
         val laneColor = laneColor(track.kind)
@@ -363,10 +436,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStrip(
                 style = Stroke(width = (if (selected) 2f else 1f) * densityPx),
             )
             if (clipWidth > 26f * densityPx) {
-                val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = 0xFFECF4FF.toInt()
-                    textSize = 10.sp.toPx()
-                }
                 drawContext.canvas.nativeCanvas.save()
                 drawContext.canvas.nativeCanvas.clipRect(
                     x + 4f * densityPx,
@@ -385,15 +454,19 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStrip(
             // Trim handles only on wide enough clips (spec §4.1 / issue #2).
             if (selected && clipWidth >= MIN_CLIP_WIDTH_DP * densityPx && !track.locked) {
                 val handleW = 3f * densityPx
-                drawRect(
+                val handleH = clipHeight * 0.6f
+                val handleTop = clipTop + clipHeight * 0.2f
+                drawRoundRect(
                     color = Palette.Accent,
-                    topLeft = Offset(x, clipTop + clipHeight * 0.2f),
-                    size = Size(handleW, clipHeight * 0.6f),
+                    topLeft = Offset(x, handleTop),
+                    size = Size(handleW * 1.6f, handleH),
+                    cornerRadius = CornerRadius(1.5f * densityPx),
                 )
-                drawRect(
+                drawRoundRect(
                     color = Palette.Accent,
-                    topLeft = Offset(x + clipWidth - handleW, clipTop + clipHeight * 0.2f),
-                    size = Size(handleW, clipHeight * 0.6f),
+                    topLeft = Offset(x + clipWidth - handleW * 1.6f, handleTop),
+                    size = Size(handleW * 1.6f, handleH),
+                    cornerRadius = CornerRadius(1.5f * densityPx),
                 )
             }
         }
@@ -428,6 +501,15 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStrip(
             color = Palette.Accent,
             radius = 4f * densityPx,
             center = Offset(playheadX, 4f * densityPx),
+        )
+    }
+    // No tracks yet: the canvas keeps some height so the ruler stays usable.
+    if (rowCount == 0) {
+        drawLine(
+            color = Palette.Muted.copy(alpha = 0.2f),
+            start = Offset(0f, rulerPx),
+            end = Offset(width, rulerPx),
+            strokeWidth = 1f,
         )
     }
 }
@@ -540,7 +622,7 @@ private fun TrackHeaderCell(
         HeaderToggle(
             label = if (track.locked) "🔒" else "🔓",
             active = track.locked,
-            description = if (track.locked) "解锁轨道" else "锁定轨道",
+            description = if (track.locked) "锁定轨道" else "锁定轨道",
             onClick = onToggleLock,
         )
     }
@@ -564,7 +646,7 @@ private fun HeaderToggle(label: String, active: Boolean, description: String, on
 }
 
 @Composable
-private fun SnapChip(active: Boolean, onClick: () -> Unit) {
+private fun SnapChip(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(percent = 50))
@@ -573,37 +655,75 @@ private fun SnapChip(active: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Text(
-            text = "磁吸",
+            text = label,
             style = MaterialTheme.typography.labelSmall,
             color = if (active) Palette.Accent else Palette.Muted,
         )
     }
 }
 
+/**
+ * 48 dp first/last-frame preview anchored above the handle being dragged. The
+ * frame is debounced 80 ms and decoded off the main thread through [loader],
+ * with [cache] keyed on 100 ms buckets.
+ */
 @Composable
 private fun TrimThumbnail(
     clip: Clip?,
     atMs: Long,
+    anchor: TrimAnchor?,
     loader: ThumbnailLoader?,
-    modifier: Modifier = Modifier,
+    cache: TrimFrameCache,
+    densityPx: Float,
 ) {
     val path = clip?.sourcePath.orEmpty()
     if (clip == null || path.isBlank() || loader == null || isImagePath(path)) return
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(path, atMs) {
+        val hit = cache.get(path, atMs)
+        if (hit != null) {
+            bitmap = hit
+            return@LaunchedEffect
+        }
         bitmap = null
         delay(THUMB_DEBOUNCE_MS)
-        bitmap = withTimeoutOrNull(1_500L) { loader(path, atMs) }
+        val frame = withTimeoutOrNull(1_500L) { loader(path, atMs) }
+        if (frame != null) {
+            cache.put(path, atMs, frame)
+            bitmap = frame
+        }
     }
-    bitmap?.let { frame ->
-        androidx.compose.foundation.Image(
-            bitmap = frame.asImageBitmap(),
-            contentDescription = "裁剪帧预览",
-            contentScale = ContentScale.Crop,
-            modifier = modifier
-                .size(TRIM_THUMB_WIDTH_DP.dp, TRIM_THUMB_HEIGHT_DP.dp)
-                .clip(RoundedCornerShape(8.dp)),
-        )
+    if (anchor == null) return
+    val thumbPx = TRIM_THUMB_DP * densityPx
+    val density = LocalDensity.current
+    // Centre the preview on the handle, just above its lane; on the first
+    // lane clamp to the strip's top edge instead of clipping above it.
+    val x = anchor.centerX - thumbPx / 2f
+    val y = (anchor.topY - thumbPx - 6f * densityPx).coerceAtLeast(0f)
+    Box(
+        modifier = Modifier
+            .offset(x = with(density) { x.toDp() }, y = with(density) { y.toDp() })
+            .size(TRIM_THUMB_DP.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(Palette.SurfaceHi)
+            .border(1.dp, Palette.Accent.copy(alpha = 0.7f), RoundedCornerShape(6.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val frame = bitmap
+        if (frame != null) {
+            Image(
+                bitmap = frame.asImageBitmap(),
+                contentDescription = "裁剪帧预览",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                text = formatTrimTime(atMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
     }
 }
 
@@ -638,6 +758,49 @@ internal fun laneColor(kind: TrackKind): Color = when (kind) {
     TrackKind.STICKER -> Palette.Audio
 }
 
+/**
+ * Moves one clip edge to an absolute timeline time from the numeric trim
+ * dialog. Returns the clip unchanged when the result would be shorter than
+ * [MIN_CLIP_DURATION_MS], leaves the timeline before 0, or moves the in-point
+ * past the media's out-point. Unlike dragging this does not snap: the user
+ * typed an exact time.
+ */
+internal fun trimClipTo(clip: Clip, handle: TrimHandle, targetMs: Long): Clip {
+    val speed = clip.speed.coerceAtLeast(0.25f)
+    val end = clip.endMs()
+    return when (handle) {
+        TrimHandle.LEFT -> {
+            if (targetMs < 0L || end - targetMs < MIN_CLIP_DURATION_MS) return clip
+            if (clip.sourcePath.isBlank()) {
+                clip.copy(timelineStartMs = targetMs, outMs = clip.inMs + (end - targetMs))
+            } else {
+                val deltaSource = ((targetMs - clip.timelineStartMs) * speed).roundToLong()
+                val newIn = clip.inMs + deltaSource
+                if (newIn < 0L || clip.outMs - newIn < MIN_CLIP_DURATION_MS) return clip
+                val effectiveStart = clip.timelineStartMs +
+                    ((newIn - clip.inMs) / speed.toDouble()).roundToLong()
+                clip.copy(timelineStartMs = effectiveStart, inMs = newIn)
+            }
+        }
+        TrimHandle.RIGHT -> {
+            if (targetMs - clip.timelineStartMs < MIN_CLIP_DURATION_MS) return clip
+            if (clip.sourcePath.isBlank()) {
+                clip.copy(outMs = clip.inMs + (targetMs - clip.timelineStartMs))
+            } else {
+                val deltaSource = ((targetMs - end) * speed).roundToLong()
+                val newOut = clip.outMs + deltaSource
+                if (newOut - clip.inMs < MIN_CLIP_DURATION_MS) return clip
+                if (clip.sourceDurationMs > 0L && newOut > clip.sourceDurationMs) return clip
+                clip.copy(outMs = newOut)
+            }
+        }
+    }
+}
+
+/** Lays out [project] as one list of [ProjectEdit] entries per track (spec §17). */
+fun Project.mediaClipsInOrder(): List<Clip> =
+    tracks.flatMap { track -> track.clips.sortedBy { it.timelineStartMs } }
+
 private enum class Zone { LEFT, MIDDLE, RIGHT }
 
 /**
@@ -660,8 +823,11 @@ private suspend fun PointerInputScope.timelineGestures(
     onSeekStart: () -> Unit,
     onSeekEnd: () -> Unit,
     onEditClip: (Clip) -> Unit,
-    onTrimPreview: (TrimPreview?) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onTrimPreview: (TrimPreview?, TrimAnchor?) -> Unit,
     onTrimRejected: () -> Unit,
+    onEdgeDoubleTap: (Clip, TrimHandle) -> Unit,
     onLongPressClip: (Clip) -> Unit,
     onSnap: (SnapResult) -> Unit,
     onClearSnap: () -> Unit,
@@ -673,7 +839,12 @@ private suspend fun PointerInputScope.timelineGestures(
     val gapPx = TRACK_GAP_DP.dp.toPx()
     val edgePx = 14.dp.toPx()
     val minClipPx = MIN_CLIP_WIDTH_DP.dp.toPx()
+    val thumbPx = TRIM_THUMB_DP.dp.toPx()
     val slop = viewConfiguration.touchSlop
+    // Persists across gestures so two quick taps on the same handle count as
+    // a double tap, which opens the numeric trim dialog.
+    var lastHandleTapMs = 0L
+    var lastHandleTapKey: String? = null
 
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
@@ -692,6 +863,16 @@ private suspend fun PointerInputScope.timelineGestures(
         fun timeAt(x: Float): Long =
             ((offsetAtDown + x / ppsAtDown) * 1000f).roundToLong().coerceAtLeast(0L)
 
+        fun edgeX(clip: Clip, handle: TrimHandle): Float = when (handle) {
+            TrimHandle.LEFT -> (clip.timelineStartMs / 1000f - offsetAtDown) * ppsAtDown
+            TrimHandle.RIGHT -> (clip.endMs() / 1000f - offsetAtDown) * ppsAtDown
+        }
+
+        fun anchorFor(edgePxX: Float, laneY: Float): TrimAnchor = TrimAnchor(
+            centerX = edgePxX.coerceIn(thumbPx / 2f, size.width - thumbPx / 2f),
+            topY = laneY,
+        )
+
         val track = trackAt(down.position.y)
         val hit: Clip? = track?.let { t ->
             val tMs = timeAt(down.position.x)
@@ -699,8 +880,8 @@ private suspend fun PointerInputScope.timelineGestures(
         }
         val locked = track?.locked == true
         val zone: Zone? = if (hit != null && !locked) {
-            val left = (hit.timelineStartMs / 1000f - offsetAtDown) * ppsAtDown
-            val right = (hit.endMs() / 1000f - offsetAtDown) * ppsAtDown
+            val left = edgeX(hit, TrimHandle.LEFT)
+            val right = edgeX(hit, TrimHandle.RIGHT)
             when {
                 right - left < minClipPx -> Zone.MIDDLE
                 abs(down.position.x - left) <= edgePx -> Zone.LEFT
@@ -717,6 +898,20 @@ private suspend fun PointerInputScope.timelineGestures(
             hit != null -> DragMode.MOVE
             else -> DragMode.PAN
         }
+        val trimHandle: TrimHandle? = when (mode) {
+            DragMode.TRIM_LEFT -> TrimHandle.LEFT
+            DragMode.TRIM_RIGHT -> TrimHandle.RIGHT
+            else -> null
+        }
+        // Lane row's top edge (window pixels), used to hoist the thumbnail.
+        val laneTop: Float = when {
+            down.position.y < rulerPx -> rulerPx
+            else -> {
+                val index = ((down.position.y - rulerPx) / (trackPx + gapPx)).toInt()
+                rulerPx + index * (trackPx + gapPx)
+            }
+        }
+
         var origin = hit
         var last = down.position
         var totalDx = 0f
@@ -724,6 +919,7 @@ private suspend fun PointerInputScope.timelineGestures(
         var zoomed = false
         var seekNotified = false
         var trimRejected = false
+        var editStarted = false
         val velocityTracker = VelocityTracker()
         velocityTracker.addPosition(down.uptimeMillis, down.position)
 
@@ -743,7 +939,7 @@ private suspend fun PointerInputScope.timelineGestures(
             return@awaitEachGesture
         }
 
-        var event: androidx.compose.ui.input.pointer.PointerEvent = first
+        var event: PointerEvent = first
         while (true) {
             val pressed = event.changes.filter { it.pressed }
             if (pressed.isEmpty()) break
@@ -790,6 +986,18 @@ private suspend fun PointerInputScope.timelineGestures(
                     onSeekStart()
                     seekNotified = true
                 }
+                // Show the edge frame as soon as the trim starts moving.
+                if (origin != null && trimHandle != null) {
+                    val c = origin!!
+                    onTrimPreview(
+                        TrimPreview(c.id, c.timelineStartMs, if (trimHandle == TrimHandle.LEFT) c.inMs else c.outMs),
+                        anchorFor(edgeX(c, trimHandle), laneTop),
+                    )
+                }
+                if ((mode == DragMode.MOVE || trimHandle != null) && origin != null) {
+                    editStarted = true
+                    onEditStart()
+                }
             }
             if (moved) {
                 when (mode) {
@@ -804,17 +1012,15 @@ private suspend fun PointerInputScope.timelineGestures(
                     DragMode.MOVE, DragMode.TRIM_LEFT, DragMode.TRIM_RIGHT -> {
                         val base = origin
                         if (base != null && projectProvider().trackOf(base.id)?.locked != true) {
-                            val maySnap = snapEnabled() &&
-                                (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT ||
-                                    mode == DragMode.TRIM_RIGHT)
-                            val snap = if (maySnap) {
-                                val edgeMs = when (mode) {
-                                    DragMode.TRIM_RIGHT -> base.endMs() + pxToMs(totalDx, ppsProvider())
-                                    DragMode.TRIM_LEFT -> base.timelineStartMs + pxToMs(totalDx, ppsProvider())
-                                    else -> base.timelineStartMs + pxToMs(totalDx, ppsProvider())
-                                }
+                            // Every mode snaps its own leading edge to targets
+                            // (spec §4.2); a trim follows the dragged edge.
+                            val rawEdgeMs = when (mode) {
+                                DragMode.TRIM_RIGHT -> base.endMs()
+                                else -> base.timelineStartMs
+                            } + pxToMs(totalDx, ppsProvider())
+                            val snap = if (snapEnabled()) {
                                 SnapEngine.snap(
-                                    timeMs = edgeMs,
+                                    timeMs = rawEdgeMs,
                                     project = projectProvider(),
                                     playheadMs = playheadProvider(),
                                     thresholdPx = thresholdPx,
@@ -833,6 +1039,8 @@ private suspend fun PointerInputScope.timelineGestures(
                                 snapTarget = snap,
                             )
                             if (updated == base) {
+                                // The drag crossed the 100 ms floor: keep the last
+                                // valid value and flag the rejection visibly.
                                 if (mode != DragMode.MOVE && !trimRejected) {
                                     trimRejected = true
                                     onTrimRejected()
@@ -842,13 +1050,21 @@ private suspend fun PointerInputScope.timelineGestures(
                                 origin = updated
                                 totalDx = 0f
                                 onEditClip(updated)
-                                if (mode != DragMode.MOVE) {
+                                if (trimHandle != null) {
+                                    val halfPx = thumbPx / 2f
+                                    val rawEdgeX = when (trimHandle) {
+                                        TrimHandle.LEFT -> edgeX(updated, TrimHandle.LEFT)
+                                        TrimHandle.RIGHT -> edgeX(updated, TrimHandle.RIGHT)
+                                    }
+                                    val centerX = rawEdgeX.coerceIn(halfPx, size.width - halfPx)
                                     onTrimPreview(
                                         TrimPreview(
                                             clipId = updated.id,
                                             atMs = updated.timelineStartMs,
-                                            sourceMs = if (mode == DragMode.TRIM_LEFT) updated.inMs else updated.outMs,
+                                            sourceMs = if (trimHandle == TrimHandle.LEFT) updated.inMs
+                                            else updated.outMs,
                                         ),
+                                        TrimAnchor(centerX, laneTop),
                                     )
                                 }
                                 // Haptic on entering a new target, not on every
@@ -870,14 +1086,30 @@ private suspend fun PointerInputScope.timelineGestures(
         if (mode == DragMode.PAN && moved) {
             onPanEnd(velocityTracker.calculateVelocity().x)
         }
-        onTrimPreview(null)
+        if (editStarted) onEditEnd()
+        onTrimPreview(null, null)
         onClearSnap()
 
         if (!moved) {
             when {
                 mode == DragMode.SEEK ->
                     onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
-                hit != null -> onSelect(hit)
+                hit != null -> {
+                    // Double tap on a handle opens the numeric trim dialog
+                    // (spec §5.2); a single tap just selects the clip.
+                    val tapKey = trimHandle?.let { "${hit.id}:$it" }
+                    val now = down.uptimeMillis
+                    val doubleTap = tapKey != null && lastHandleTapKey == tapKey &&
+                        now - lastHandleTapMs <= 320L
+                    if (doubleTap) {
+                        lastHandleTapKey = null
+                        onEdgeDoubleTap(hit, trimHandle!!)
+                    } else {
+                        lastHandleTapKey = tapKey
+                        lastHandleTapMs = now
+                        onSelect(hit)
+                    }
+                }
                 else -> {
                     onSelect(null)
                     onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
@@ -892,9 +1124,10 @@ private suspend fun PointerInputScope.timelineGestures(
 
 /**
  * Applies one pointer delta to [clip]. [snapTarget], when present, is where the
- * moving edge should land (computed by the gesture through [SnapEngine]);
+ * dragged edge should land (computed by the gesture through [SnapEngine]);
  * trims keep the opposite edge fixed and return [clip] unchanged when the
- * result would be shorter than 100 ms (the UI bounces and toasts).
+ * result would be shorter than 100 ms (the UI bounces and keeps the last
+ * valid value).
  */
 internal fun dragClip(
     clip: Clip,
@@ -914,17 +1147,21 @@ internal fun dragClip(
             clip.copy(timelineStartMs = start)
         }
         DragMode.TRIM_LEFT -> {
+            // Timeline duration of the clip once its in-point moves; TEXT and
+            // STICKER clips have no source, so the start simply moves.
             val requested = clip.timelineStartMs + dtMs
             if (clip.endMs() - requested < minDuration) return clip
             val newStart = snapTime(requested).coerceIn(0L, clip.endMs() - minDuration)
             if (clip.sourcePath.isBlank()) {
                 val end = clip.endMs()
+                if (end - newStart < minDuration) return clip
                 clip.copy(timelineStartMs = newStart, outMs = end - newStart)
             } else {
                 val deltaSource = ((newStart - clip.timelineStartMs) * speed).roundToLong()
                 val newIn = (clip.inMs + deltaSource).coerceIn(0L, clip.outMs - minDuration)
                 val effectiveStart = clip.timelineStartMs +
                     ((newIn - clip.inMs) / speed.toDouble()).roundToLong()
+                if (clip.endMs() - effectiveStart < minDuration) return clip
                 clip.copy(timelineStartMs = effectiveStart, inMs = newIn)
             }
         }

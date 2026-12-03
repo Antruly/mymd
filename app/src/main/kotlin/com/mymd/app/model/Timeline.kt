@@ -9,6 +9,9 @@ const val DEFAULT_ZOOM_PX_PER_SEC = 80f
 const val MIN_ZOOM_PX_PER_SEC = 20f
 const val MAX_ZOOM_PX_PER_SEC = 640f
 
+/** Shortest clip a trim or split may leave behind (spec §3, §5.2). */
+const val MIN_CLIP_MS = 100L
+
 /** One multitrack editing project. Times are milliseconds on the timeline. */
 data class Project(
     val id: String,
@@ -25,6 +28,8 @@ data class Project(
     val zoomPxPerSec: Float = DEFAULT_ZOOM_PX_PER_SEC,
     /** `磁吸` toggle: whether clip drags snap to targets. */
     val snapEnabled: Boolean = true,
+    /** `闭合空隙`: deleting a clip shifts the following clips left (spec §3). */
+    val rippleDelete: Boolean = false,
     /** Preview share of the editor height, 0.30..0.70 (SPEC §2.2). */
     val previewRatio: Float = 0.45f,
     /** Pause playback while the ruler is being scrubbed (SPEC §4.3). */
@@ -65,6 +70,16 @@ data class Clip(
     val transform: Transform = Transform(),
     val text: TextOverlay? = null,
     val stickerPath: String? = null,
+    /** Animation keys, positioned relative to the clip's timeline start. */
+    val keyframes: List<Keyframe> = emptyList(),
+)
+
+/** One animation key (spec §8): value of [property] at [atMs] into the clip. */
+data class Keyframe(
+    val atMs: Long,
+    val property: String,
+    val value: Float,
+    val easing: String = "LINEAR",
 )
 
 /**
@@ -148,12 +163,30 @@ fun Project.insertClipAfter(clipId: String, newClip: Clip): Project = copy(
 /**
  * Splits the clip at [atMs] (a timeline position) into two clips and returns
  * the project plus the id of the right-hand clip, or null when [atMs] is not
- * strictly inside the clip. Both halves keep every other property.
+ * strictly inside the clip or either half would be shorter than [MIN_CLIP_MS].
+ * Both halves keep every other property.
  */
 fun Project.splitClipAt(clipId: String, atMs: Long, newId: String): Pair<Project, String?> {
-    val track = trackOf(clipId) ?: return this to null
-    val clip = track.clips.firstOrNull { it.id == clipId } ?: return this to null
-    if (atMs <= clip.timelineStartMs || atMs >= clip.endMs()) return this to null
+    val (project, rightId, _) = splitClipDetailed(clipId, atMs, newId)
+    return project to rightId
+}
+
+/**
+ * Like [splitClipAt] but also reports how many keyframes fell outside the new
+ * windows and were dropped (the editor toasts that count, spec §8.2).
+ * Keyframes are clip-relative, so the right half shifts them back by the
+ * split offset; the left half keeps only those within the new window.
+ */
+fun Project.splitClipDetailed(
+    clipId: String,
+    atMs: Long,
+    newId: String,
+): Triple<Project, String?, Int> {
+    val track = trackOf(clipId) ?: return Triple(this, null, 0)
+    val clip = track.clips.firstOrNull { it.id == clipId } ?: return Triple(this, null, 0)
+    // Both sides must stay on the timeline for at least MIN_CLIP_MS.
+    if (atMs - clip.timelineStartMs < MIN_CLIP_MS) return Triple(this, null, 0)
+    if (clip.endMs() - atMs < MIN_CLIP_MS) return Triple(this, null, 0)
     val speed = clip.speed.coerceAtLeast(0.25f)
     val offsetMs = if (clip.sourcePath.isBlank()) {
         atMs - clip.timelineStartMs
@@ -161,16 +194,74 @@ fun Project.splitClipAt(clipId: String, atMs: Long, newId: String): Pair<Project
         ((atMs - clip.timelineStartMs) * speed).roundToLong()
     }
     val splitOut = clip.inMs + offsetMs
-    if (splitOut <= clip.inMs || splitOut >= clip.outMs) return this to null
-    val left = clip.copy(outMs = splitOut)
-    val right = clip.copy(id = newId, inMs = splitOut, timelineStartMs = atMs)
+    if (splitOut - clip.inMs < MIN_CLIP_MS || clip.outMs - splitOut < MIN_CLIP_MS) {
+        return Triple(this, null, 0)
+    }
+    val splitOffset = atMs - clip.timelineStartMs
+    // Keys are clip-relative. A key outside the clip's own span is stale (the
+    // clip was trimmed earlier) and gets dropped; the rest are split by the
+    // cut, and the right half shifts them back by the in-point delta.
+    val clipDuration = clip.durationMs()
+    val usable = clip.keyframes.filter { it.atMs in 0..clipDuration }
+    val dropped = clip.keyframes.size - usable.size
+    val leftKeys = usable.filter { it.atMs < splitOffset }
+    val rightKeys = usable
+        .filter { it.atMs >= splitOffset }
+        .map { it.copy(atMs = it.atMs - splitOffset) }
+    val left = clip.copy(outMs = splitOut, keyframes = leftKeys)
+    val right = clip.copy(
+        id = newId,
+        inMs = splitOut,
+        timelineStartMs = atMs,
+        keyframes = rightKeys,
+    )
     val index = track.clips.indexOfFirst { it.id == clipId }
     val clips = track.clips.toMutableList().apply {
         this[index] = left
         add(index + 1, right)
     }
-    return copy(tracks = tracks.map { if (it.id == track.id) it.copy(clips = clips) else it }) to newId
+    val next = copy(tracks = tracks.map { if (it.id == track.id) it.copy(clips = clips) else it })
+    return Triple(next, newId, dropped)
 }
+
+/**
+ * Deletes [clipId]; with [ripple] the following clips of the same track slide
+ * left by its duration so no gap is left behind (spec §3, §5.4).
+ */
+fun Project.deleteClip(clipId: String, ripple: Boolean = false): Project {
+    val track = trackOf(clipId) ?: return this
+    val clip = track.clips.firstOrNull { it.id == clipId } ?: return this
+    val gap = clip.durationMs()
+    val remaining = track.clips.filterNot { it.id == clipId }
+    val shifted = if (!ripple) {
+        remaining
+    } else {
+        remaining.map { other ->
+            if (other.timelineStartMs >= clip.timelineStartMs) {
+                other.copy(timelineStartMs = (other.timelineStartMs - gap).coerceAtLeast(0L))
+            } else {
+                other
+            }
+        }
+    }
+    return copy(
+        tracks = tracks.map { if (it.id == track.id) it.copy(clips = shifted) else it },
+    )
+}
+
+/**
+ * Duplicates [clipId] right after the source clip on the same track, selecting
+ * nothing here (the caller selects [newId]). The copy starts where the source
+ * ends and later clips stay put, so reflow the track at the call site when
+ * needed.
+ */
+fun Project.duplicateClip(clipId: String, newId: String): Pair<Project, String?> {
+    val track = trackOf(clipId) ?: return this to null
+    val clip = track.clips.firstOrNull { it.id == clipId } ?: return this to null
+    val copy = clip.copy(id = newId, timelineStartMs = clip.endMs())
+    return insertClipAfter(clipId, copy) to newId
+}
+
 
 /** Replaces one clip in place, keeping track order. */
 fun Project.updateClip(clipId: String, change: (Clip) -> Clip): Project = copy(
@@ -240,6 +331,7 @@ object TimelineJson {
         root.put("playheadMs", project.playheadMs)
         root.put("zoomPxPerSec", project.zoomPxPerSec.toDouble())
         root.put("snapEnabled", project.snapEnabled)
+        root.put("rippleDelete", project.rippleDelete)
         root.put("previewRatio", project.previewRatio.toDouble())
         root.put("pauseOnScrub", project.pauseOnScrub)
         root.put("tracks", JSONArray().apply {
@@ -292,6 +384,7 @@ object TimelineJson {
                 .toFloat()
                 .let { if (it.isFinite()) it.coerceIn(MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC) else DEFAULT_ZOOM_PX_PER_SEC },
             snapEnabled = root.optBoolean("snapEnabled", true),
+            rippleDelete = root.optBoolean("rippleDelete", false),
             previewRatio = root.optDouble("previewRatio", 0.45).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(0.30f, 0.70f) else 0.45f },
             pauseOnScrub = root.optBoolean("pauseOnScrub", true),
@@ -323,6 +416,18 @@ object TimelineJson {
             })
         }
         clip.stickerPath?.let { put("stickerPath", it) }
+        if (clip.keyframes.isNotEmpty()) {
+            put("keyframes", JSONArray().apply {
+                clip.keyframes.forEach { key ->
+                    put(JSONObject().apply {
+                        put("atMs", key.atMs)
+                        put("property", key.property)
+                        put("value", key.value.toDouble())
+                        put("easing", key.easing)
+                    })
+                }
+            })
+        }
     }
 
     private fun decodeClip(json: JSONObject): Clip {
@@ -353,6 +458,17 @@ object TimelineJson {
                 )
             },
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
+            keyframes = json.optJSONArray("keyframes")?.let { array ->
+                (0 until array.length()).map { i ->
+                    val key = array.getJSONObject(i)
+                    Keyframe(
+                        atMs = key.optLong("atMs", 0L),
+                        property = key.optString("property", ""),
+                        value = key.optDouble("value", 0.0).toFloat(),
+                        easing = key.optString("easing", "LINEAR"),
+                    )
+                }
+            }.orEmpty(),
         )
     }
 }

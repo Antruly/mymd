@@ -52,6 +52,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -354,6 +355,20 @@ fun VaultScreen(store: VaultStore, @Suppress("UNUSED_PARAMETER") repository: Med
                 )
                 !unlocked -> LockedVaultContent(
                     localKey = localKey,
+                    autoLoad = localKey,
+                    onToggleAutoLoad = { enabled ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                if (enabled) {
+                                    store.setLocalKeyEnabled(true)
+                                } else {
+                                    store.clearLocalKey()
+                                }
+                            }
+                            localKey = store.localKeyAvailable()
+                            if (!enabled) snackbarHostState.showSnackbar("已关闭本机保存，下次需导入密钥")
+                        }
+                    },
                     onChooseKeyFile = {
                         awaitingPicker = true
                         keyFileLauncher.launch(
@@ -596,6 +611,8 @@ private fun CreateVaultContent(onCreate: (String) -> Unit) {
 @Composable
 private fun LockedVaultContent(
     localKey: Boolean,
+    autoLoad: Boolean,
+    onToggleAutoLoad: (Boolean) -> Unit,
     onChooseKeyFile: () -> Unit,
     onPasteKey: (String) -> Unit,
     onUnlock: (password: String, onWrong: () -> Unit) -> Unit,
@@ -669,6 +686,40 @@ private fun LockedVaultContent(
                     Text("更换", color = Palette.Accent)
                 }
             }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Palette.Surface)
+                .border(1.dp, Palette.Line, RoundedCornerShape(12.dp))
+                .padding(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "本机保存密钥",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.Ink,
+                )
+                Text(
+                    text = "开启后自动加载，仍需输入密码",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+            }
+            Switch(
+                checked = autoLoad,
+                onCheckedChange = onToggleAutoLoad,
+                colors = androidx.compose.material3.SwitchDefaults.colors(
+                    checkedThumbColor = Palette.OnAccent,
+                    checkedTrackColor = Palette.Accent,
+                    uncheckedThumbColor = Palette.Muted,
+                    uncheckedTrackColor = Palette.SurfaceHi,
+                ),
+            )
         }
 
         if (!localKey) {

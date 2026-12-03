@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Storage
@@ -83,46 +84,14 @@ fun SettingsScreen(store: VaultStore) {
     val scrollState = rememberScrollState()
     val pullThresholdPx = with(LocalDensity.current) { PULL_OPEN_DP.dp.toPx() }
 
-    var entryCount by remember { mutableIntStateOf(0) }
-    var keyLoaded by remember { mutableStateOf(store.hasMasterKey()) }
-    var autoLoad by remember { mutableStateOf(store.localKeyAvailable()) }
     var taps by remember { mutableIntStateOf(0) }
     var firstTapAt by remember { mutableLongStateOf(0L) }
-    var showKeyUnavailable by remember { mutableStateOf(false) }
 
-    suspend fun refresh() {
-        entryCount = runCatching { store.entries().size }.getOrDefault(0)
-        keyLoaded = withContext(Dispatchers.IO) { store.hasMasterKey() }
-        autoLoad = withContext(Dispatchers.IO) { store.localKeyAvailable() }
-    }
-
-    LaunchedEffect(Unit) { refresh() }
-    OnResume { scope.launch { refresh() } }
-
-    val keyExporter = rememberKeyExporter(store, snackbarHostState)
 
     fun openVault() {
         taps = 0
         firstTapAt = 0L
         state.go(Screen.Vault)
-    }
-
-    val keyFileLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val text = withContext(Dispatchers.IO) { readKeyDocument(context, uri) }
-            val imported = text != null && withContext(Dispatchers.IO) {
-                store.importKeyText(text)
-            }
-            if (imported) {
-                snackbarHostState.showSnackbar("密钥已导入")
-            } else {
-                snackbarHostState.showSnackbar("密钥文件无效")
-            }
-            refresh()
-        }
     }
 
     // Silent hidden trigger: 7 taps within 3 s, no toast or visual change.
@@ -204,80 +173,15 @@ fun SettingsScreen(store: VaultStore) {
                         scope.launch { snackbarHostState.showSnackbar("已复制") }
                     },
                 )
-                SettingRow(
-                    icon = Icons.Filled.Lock,
-                    title = "密文条目",
-                    value = "$entryCount 个",
-                )
-                SettingRow(
-                    icon = Icons.Filled.Key,
-                    title = "密钥",
-                    value = if (keyLoaded) "已加载" else "未加载",
-                    valueColor = if (keyLoaded) Palette.Accent else Palette.Danger,
-                )
-
-                // Auto-load switch: binds to localKeyAvailable / setLocalKeyEnabled.
-                SettingRow(
-                    icon = Icons.Filled.Key,
-                    title = "本机保存密钥（自动加载）",
-                    value = if (autoLoad) "已开启" else "已关闭",
-                    trailing = {
-                        Switch(
-                            checked = autoLoad,
-                            onCheckedChange = { enabled ->
-                                if (enabled && store.session == null) {
-                                    showKeyUnavailable = true
-                                } else {
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            if (enabled) store.setLocalKeyEnabled(true)
-                                            else store.setLocalKeyEnabled(false)
-                                        }
-                                        refresh()
-                                    }
-                                }
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Palette.OnAccent,
-                                checkedTrackColor = Palette.Accent,
-                                uncheckedThumbColor = Palette.Muted,
-                                uncheckedTrackColor = Palette.SurfaceHi,
-                            ),
-                        )
-                    },
-                )
-
-                SettingRow(
-                    icon = Icons.Filled.Key,
-                    title = "导出密钥",
-                    value = if (keyLoaded) "写入下载目录" else "需要先加载密钥",
-                    onClick = {
-                        if (store.exportKeyText() == null) {
-                            scope.launch { snackbarHostState.showSnackbar("未加载密钥") }
-                        } else {
-                            keyExporter(null)
-                        }
-                    },
-                )
-                SettingRow(
-                    icon = Icons.Filled.Key,
-                    title = "导入密钥",
-                    value = "选择 .mymdkey 文件",
-                    onClick = {
-                        keyFileLauncher.launch(
-                            arrayOf("text/*", "application/octet-stream"),
-                        )
-                    },
-                )
                 Text(
-                    text = "本版本不支持更换密码。若加密时使用的密码遗失，文件同样无法恢复。",
+                    text = "MyMD · 视频、照片与音频都保存在本机，不上传任何位置。",
                     style = MaterialTheme.typography.bodySmall,
                     color = Palette.Muted,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 )
                 Spacer(Modifier.height(4.dp))
                 SettingRow(
-                    icon = Icons.Filled.Key,
+                    icon = Icons.Filled.Info,
                     title = "版本",
                     value = APP_VERSION,
                     onClick = { registerVersionTap() },
@@ -300,21 +204,6 @@ fun SettingsScreen(store: VaultStore) {
         }
     }
 
-    if (showKeyUnavailable) {
-        AlertDialog(
-            onDismissRequest = { showKeyUnavailable = false },
-            containerColor = Palette.Surface,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("无法开启自动加载") },
-            text = { Text("需要先解锁保险箱并加载密钥，才能在本机保存。") },
-            confirmButton = {
-                TextButton(onClick = { showKeyUnavailable = false }) {
-                    Text("知道了", color = Palette.Accent)
-                }
-            },
-        )
-    }
 }
 
 /** One settings line; supports tap and long-press, with an optional trailing slot. */

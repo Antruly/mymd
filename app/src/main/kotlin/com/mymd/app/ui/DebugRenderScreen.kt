@@ -60,6 +60,7 @@ import com.mymd.app.model.TrackKind
 import com.mymd.app.model.durationMs
 import com.mymd.app.render.FrameClock
 import com.mymd.app.render.GlCompositor
+import com.mymd.app.render.GlLayer
 import com.mymd.app.render.GlMatrix
 import com.mymd.app.render.RenderTimeline
 import com.mymd.app.render.TrackDecoder
@@ -78,21 +79,44 @@ import kotlin.math.sin
 /** How the hidden render test draws its surface. */
 private enum class RenderMode(val label: String) {
     TEXTURES("贴图"),
+    THREE("三轨"),
     SINGLE("单路视频"),
     PIP("双路视频(PIP)"),
     ;
 
-    val isVideo: Boolean get() = this != TEXTURES
+    val isVideo: Boolean get() = this == SINGLE || this == PIP
 }
+
+/** Names of the three layers drawn in [RenderMode.THREE], bottom to top. */
+private val LayerNames = listOf("渐变", "棋盘", "照片")
+
+/** Per-layer transform edited by the 三轨 sliders. */
+private data class TriLayerParams(
+    val scale: Float,
+    val x: Float,
+    val y: Float,
+    val rotation: Float,
+    val alpha: Float,
+    val z: Int,
+)
+
+private fun defaultTriLayers(): List<TriLayerParams> = listOf(
+    TriLayerParams(scale = 1f, x = 0f, y = 0f, rotation = 0f, alpha = 1f, z = 0),
+    TriLayerParams(scale = 0.6f, x = -0.1f, y = 0.05f, rotation = 20f, alpha = 0.5f, z = 1),
+    TriLayerParams(scale = 0.35f, x = 0.35f, y = -0.25f, rotation = -8f, alpha = 1f, z = 2),
+)
 
 /**
  * Hidden hardware test for the GL compositor (issues #8 and #9). Reachable only
  * through 设置 → 版本 seven taps.
  *
- * 贴图 draws two uploaded bitmaps. 单路视频 and 双路视频(PIP) decode real video
- * frames through [TrackDecoder] into OES textures and present them with
- * [GlCompositor], driven by [FrameClock] at display refresh. The editor preview
- * stays on ExoPlayer until issue #12; this screen is a harness only.
+ * 贴图 draws two uploaded bitmaps. 三轨 draws a gradient, a checkerboard at
+ * 50 % alpha and a photo as three independent layers with per-layer transform
+ * sliders, to check z ordering and halo-free blending. 单路视频 and
+ * 双路视频(PIP) decode real video frames through [TrackDecoder] into OES
+ * textures and present them with [GlCompositor], driven by [FrameClock] at
+ * display refresh. The editor preview stays on ExoPlayer until issue #12; this
+ * screen is a harness only.
  */
 @Composable
 fun DebugRenderScreen() {
@@ -104,6 +128,13 @@ fun DebugRenderScreen() {
     var mode by remember { mutableStateOf(RenderMode.TEXTURES) }
     var rotationDeg by remember { mutableIntStateOf(90) }
     var alpha by remember { mutableStateOf(0.85f) }
+    var triLayers by remember { mutableStateOf(defaultTriLayers()) }
+    var triTrack by remember { mutableIntStateOf(1) }
+    var triCount by remember { mutableIntStateOf(3) }
+    val triCurrent = triLayers[triTrack]
+    fun updateTri(change: (TriLayerParams) -> TriLayerParams) {
+        triLayers = triLayers.mapIndexed { i, p -> if (i == triTrack) change(p) else p }
+    }
     var fps by remember { mutableIntStateOf(0) }
     var decodedFrames by remember { mutableLongStateOf(0L) }
     var seekLatencyMs by remember { mutableLongStateOf(-1L) }
@@ -227,6 +258,8 @@ fun DebugRenderScreen() {
                 v.playing = playing
                 v.rotationDeg = rotationDeg.toFloat()
                 v.overlayAlpha = alpha
+                v.triLayers = triLayers
+                v.triCount = triCount
             },
             modifier = Modifier
                 .weight(1f)
@@ -381,6 +414,107 @@ fun DebugRenderScreen() {
                     ),
                     color = Palette.Muted,
                 )
+            } else if (mode == RenderMode.THREE) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "显示轨道数",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Palette.Muted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "$triCount",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = Palette.Ink,
+                    )
+                }
+                GlassSlider(
+                    value = triCount.toFloat(),
+                    onValueChange = { triCount = it.toInt().coerceIn(1, LayerNames.size) },
+                    onValueChangeFinished = {},
+                    valueRange = 1f..LayerNames.size.toFloat(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LayerNames.forEachIndexed { index, name ->
+                        ModeChip(
+                            label = name,
+                            selected = triTrack == index,
+                            onClick = { triTrack = index },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                SliderRow(label = "图层 z", valueText = "${triCurrent.z}") {
+                    GlassSlider(
+                        value = triCurrent.z.toFloat(),
+                        onValueChange = { v -> updateTri { it.copy(z = v.toInt()) } },
+                        onValueChangeFinished = {},
+                        valueRange = 0f..(LayerNames.size - 1).toFloat(),
+                    )
+                }
+                SliderRow(
+                    label = "缩放",
+                    valueText = String.format(Locale.US, "%.2f", triCurrent.scale),
+                ) {
+                    GlassSlider(
+                        value = triCurrent.scale,
+                        onValueChange = { v -> updateTri { it.copy(scale = v) } },
+                        onValueChangeFinished = {},
+                        valueRange = 0.2f..1.2f,
+                    )
+                }
+                SliderRow(
+                    label = "X",
+                    valueText = String.format(Locale.US, "%+.2f", triCurrent.x),
+                ) {
+                    GlassSlider(
+                        value = triCurrent.x,
+                        onValueChange = { v -> updateTri { it.copy(x = v) } },
+                        onValueChangeFinished = {},
+                        valueRange = -0.5f..0.5f,
+                    )
+                }
+                SliderRow(
+                    label = "Y",
+                    valueText = String.format(Locale.US, "%+.2f", triCurrent.y),
+                ) {
+                    GlassSlider(
+                        value = triCurrent.y,
+                        onValueChange = { v -> updateTri { it.copy(y = v) } },
+                        onValueChangeFinished = {},
+                        valueRange = -0.5f..0.5f,
+                    )
+                }
+                SliderRow(
+                    label = "旋转",
+                    valueText = String.format(Locale.US, "%.0f°", triCurrent.rotation),
+                ) {
+                    GlassSlider(
+                        value = triCurrent.rotation,
+                        onValueChange = { v -> updateTri { it.copy(rotation = v) } },
+                        onValueChangeFinished = {},
+                        valueRange = -180f..180f,
+                    )
+                }
+                SliderRow(
+                    label = "透明度",
+                    valueText = String.format(Locale.US, "%.0f%%", triCurrent.alpha * 100f),
+                ) {
+                    GlassSlider(
+                        value = triCurrent.alpha,
+                        onValueChange = { v -> updateTri { it.copy(alpha = v) } },
+                        onValueChangeFinished = {},
+                        valueRange = 0f..1f,
+                    )
+                }
+                Text(
+                    text = "渐变 / 棋盘 / 照片各为一层：调整 z 验证叠放顺序，" +
+                        "透明度 50% 不应出现暗边。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -432,6 +566,30 @@ fun DebugRenderScreen() {
             }
         }
     }
+}
+
+@Composable
+private fun SliderRow(
+    label: String,
+    valueText: String,
+    content: @Composable () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Palette.Muted,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = valueText,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            color = Palette.Ink,
+        )
+    }
+    content()
 }
 
 @Composable
@@ -499,7 +657,24 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         }
     var overlayAlpha: Float = 0.85f
         set(value) {
+            if (field == value) return
             field = value
+            clock.requestFrame()
+        }
+
+    /** 三轨 mode: per-layer transform, drawn in z order by the compositor. */
+    var triLayers: List<TriLayerParams> = defaultTriLayers()
+        set(value) {
+            field = value
+            clock.requestFrame()
+        }
+
+    /** How many of the three texture layers are visible (1..3). */
+    var triCount: Int = 3
+        set(value) {
+            val count = value.coerceIn(1, LayerNames.size)
+            if (field == count) return
+            field = count
             clock.requestFrame()
         }
 
@@ -509,6 +684,19 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
             if (field == value) return
             field = value
             pipelineKey = null
+            // The content projection depends on the mode (surface aspect vs a
+            // letterboxed project frame); re-apply it now, not on next resize.
+            val holderFrame = holder.surfaceFrame
+            val frameWidth = if (holderFrame.width() > 0) holderFrame.width() else width
+            val frameHeight = if (holderFrame.height() > 0) holderFrame.height() else height
+            compositor?.let { c ->
+                if (value == RenderMode.TEXTURES || value == RenderMode.THREE) {
+                    c.setContentSize(0, 0)
+                } else {
+                    c.setContentSize(TEST_PROJECT_WIDTH, TEST_PROJECT_HEIGHT)
+                }
+                c.start(frameWidth, frameHeight)
+            }
             clock.requestFrame()
         }
 
@@ -533,11 +721,14 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
     // 2:1 so a 90° rotation visibly swaps its long and short axes.
     private val checker: Bitmap = makeCheckerBitmap(640, 320)
     private val placeholder: Bitmap = makePlaceholderBitmap(480, 270)
+    // A photo-like texture with soft alpha edges, so alpha 0.5 shows any halo.
+    private val photo: Bitmap = makePhotoBitmap(720, 480)
 
     private var compositor: GlCompositor? = null
     private var gradientTexture = 0
     private var checkerTexture = 0
     private var placeholderTexture = 0
+    private var photoTexture = 0
 
     private var timelineDurationMs = 0L
     private var pipelineKey: String? = null
@@ -547,7 +738,11 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
 
     private val clock = FrameClock(
         durationMs = {
-            if (mode == RenderMode.TEXTURES) TEXTURE_CLOCK_MS else timelineDurationMs
+            if (mode == RenderMode.TEXTURES || mode == RenderMode.THREE) {
+                TEXTURE_CLOCK_MS
+            } else {
+                timelineDurationMs
+            }
         },
     )
 
@@ -581,10 +776,14 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         gradientTexture = c.upload(gradient)
         checkerTexture = c.upload(checker)
         placeholderTexture = c.upload(placeholder)
+        photoTexture = c.upload(photo)
         pipelineKey = null
         animating = true
         fpsWindowStartNs = 0L
         frameCount = 0
+        // surfaceDestroyed pauses the clock; resume whatever the UI shows as
+        // playing, otherwise the harness stays black after backgrounding.
+        if (playing) clock.play() else clock.pause()
         clock.requestFrame()
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
@@ -607,6 +806,7 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         gradientTexture = 0
         checkerTexture = 0
         placeholderTexture = 0
+        photoTexture = 0
     }
 
     fun play() {
@@ -685,7 +885,15 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         val frame = holder.surfaceFrame
         val width = if (frame.width() > 0) frame.width() else this.width
         val height = if (frame.height() > 0) frame.height() else this.height
-        compositor?.start(width, height)
+        val c = compositor ?: return
+        // 贴图 and 三轨 draw in the surface's own aspect; video modes keep the
+        // 16:9-ish decoded aspect letterboxed inside the surface.
+        if (mode == RenderMode.TEXTURES || mode == RenderMode.THREE) {
+            c.setContentSize(0, 0)
+        } else {
+            c.setContentSize(TEST_PROJECT_WIDTH, TEST_PROJECT_HEIGHT)
+        }
+        c.start(width, height)
     }
 
     private fun doFrame(frameTimeNanos: Long) {
@@ -698,10 +906,10 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         // from its sync point over several calls to renderFrameAt.
         val settling = settleUntilNs != 0L && videoTracks.any { it.decoder.seekPending }
         if ((tick != null || settling) && c != null) {
-            val drawn = if (mode == RenderMode.TEXTURES) {
-                drawTextures(c, frameTimeNanos)
-            } else {
-                drawVideo(c, frameTimeNanos)
+            val drawn = when (mode) {
+                RenderMode.TEXTURES -> drawTextures(c, frameTimeNanos)
+                RenderMode.THREE -> drawThreeLayers(c, frameTimeNanos)
+                else -> drawVideo(c, frameTimeNanos)
             }
             if (drawn && tick != null) countFrame(frameTimeNanos)
             if (settling) reportStats(frameTimeNanos / 1_000_000L)
@@ -714,11 +922,11 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
     private fun selectedFilesForMode(): List<File> = when (mode) {
         RenderMode.SINGLE -> videoFiles.take(1)
         RenderMode.PIP -> videoFiles.take(MAX_FILES)
-        RenderMode.TEXTURES -> emptyList()
+        RenderMode.TEXTURES, RenderMode.THREE -> emptyList()
     }
 
     private fun ensurePipeline() {
-        if (mode == RenderMode.TEXTURES) {
+        if (mode == RenderMode.TEXTURES || mode == RenderMode.THREE) {
             if (videoTracks.isNotEmpty() || overflowTracks.isNotEmpty()) releaseVideoPipeline()
             return
         }
@@ -829,11 +1037,13 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
     }
 
     private fun drawVideo(c: GlCompositor, frameTimeNanos: Long): Boolean {
-        val frameWidth = width.coerceAtLeast(1)
-        val frameHeight = height.coerceAtLeast(1)
+        // Letterbox within the surface happens in the compositor; layers are
+        // authored against the project frame.
+        val frameWidth = TEST_PROJECT_WIDTH
+        val frameHeight = TEST_PROJECT_HEIGHT
         val nowMs = frameTimeNanos / 1_000_000L
         val timelineMs = clock.positionMs
-        val layers = ArrayList<GlCompositor.Layer>(videoTracks.size + overflowTracks.size)
+        val layers = ArrayList<GlLayer>(videoTracks.size + overflowTracks.size)
         val texMatrix = FloatArray(16)
 
         videoTracks.forEachIndexed { index, video ->
@@ -865,7 +1075,16 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
                 fit
             }
             video.external.surfaceTexture.getTransformMatrix(texMatrix)
-            layers += ExternalLayer(video.external.handle, matrix, 1f, texMatrix.copyOf())
+            layers += GlLayer(
+                textureId = video.external.handle,
+                matrix = matrix,
+                alpha = 1f,
+                // In PIP the second track is an inset drawn over the first, so
+                // it needs the higher z; in SINGLE there is only one layer.
+                z = if (mode == RenderMode.PIP) index else 0,
+                external = true,
+                texMatrix = texMatrix.copyOf(),
+            )
         }
 
         overflowTracks.forEach { overflow ->
@@ -873,10 +1092,11 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
             if (slice == null || placeholderTexture <= 0) return@forEach
             val widthPx = frameWidth * PLACEHOLDER_SCALE
             val heightPx = widthPx * placeholder.height / placeholder.width
-            layers += BitmapLayer(
+            layers += GlLayer(
                 textureId = placeholderTexture,
                 matrix = GlMatrix.pixelMatrix(frameWidth, frameHeight, widthPx, heightPx, 0f),
                 alpha = 0.9f,
+                z = -1,
             )
         }
 
@@ -886,16 +1106,60 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         return true
     }
 
+    /**
+     * 三轨 mode: gradient, checkerboard and photo as three independent layers.
+     * Each layer carries its own transform and alpha, and the compositor sorts
+     * by z, so dragging the z slider reorders them live. Alpha 0.5 on the
+     * checkerboard must show the gradient through it with no dark halo.
+     */
+    private fun drawThreeLayers(c: GlCompositor, frameTimeNanos: Long): Boolean {
+        if (gradientTexture == 0 || checkerTexture == 0 || photoTexture == 0) return false
+        val frameWidth = width.coerceAtLeast(1)
+        val frameHeight = height.coerceAtLeast(1)
+        val textures = intArrayOf(gradientTexture, checkerTexture, photoTexture)
+        val bitmaps = arrayOf(gradient, checker, photo)
+        val layers = ArrayList<GlLayer>(triCount)
+        for (index in 0 until triCount) {
+            val params = triLayers.getOrNull(index) ?: continue
+            // The three textures have different sizes; scale them to a common
+            // nominal box so each layer's own scale reads clearly.
+            val boxWidth = frameWidth * THREE_BASE_FRACTION
+            val boxHeight = boxWidth * bitmaps[index].height / bitmaps[index].width
+            val scaledWidth = boxWidth * params.scale
+            val scaledHeight = boxHeight * params.scale
+            val matrix = GlMatrix.multiply(
+                translation(params.x, params.y),
+                GlMatrix.pixelMatrix(
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    widthPx = scaledWidth,
+                    heightPx = scaledHeight,
+                    rotationDeg = params.rotation,
+                ),
+            )
+            layers += GlLayer(
+                textureId = textures[index],
+                matrix = matrix,
+                alpha = params.alpha.coerceIn(0f, 1f),
+                z = params.z,
+            )
+        }
+        c.drawFrame(layers, frameTimeNanos / 1_000_000L)
+        reportStats(frameTimeNanos / 1_000_000L)
+        return true
+    }
+
     private fun drawTextures(c: GlCompositor, frameTimeNanos: Long): Boolean {
         if (gradientTexture == 0 || checkerTexture == 0) return false
         val frameWidth = width.coerceAtLeast(1)
         val frameHeight = height.coerceAtLeast(1)
-        val background = BitmapLayer(
+        val background = GlLayer(
             textureId = gradientTexture,
             matrix = GlMatrix.fitMatrix(
                 gradient.width, gradient.height, frameWidth, frameHeight,
             ),
             alpha = 1f,
+            z = 0,
         )
         val radians = Math.toRadians(rotationDeg.toDouble())
         val axisX = abs(cos(radians)).toFloat()
@@ -907,7 +1171,7 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         val heightFit = 0.8f * frameHeight / (axisY + axisX * aspect)
         val boardWidthPx = minOf(widthFit, heightFit)
         val boardHeightPx = boardWidthPx * aspect
-        val overlay = BitmapLayer(
+        val overlay = GlLayer(
             textureId = checkerTexture,
             matrix = GlMatrix.pixelMatrix(
                 frameWidth = frameWidth,
@@ -917,6 +1181,7 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
                 rotationDeg = rotationDeg,
             ),
             alpha = overlayAlpha,
+            z = 1,
         )
         c.drawFrame(listOf(background, overlay), frameTimeNanos / 1_000_000L)
         reportStats(frameTimeNanos / 1_000_000L)
@@ -1013,21 +1278,6 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
 
     private class OverflowTrack(val track: Track, val map: TimelineMap)
 
-    private class BitmapLayer(
-        override val textureId: Int,
-        override val matrix: FloatArray,
-        override val alpha: Float,
-    ) : GlCompositor.Layer
-
-    private class ExternalLayer(
-        override val textureId: Int,
-        override val matrix: FloatArray,
-        override val alpha: Float,
-        override val texMatrix: FloatArray,
-    ) : GlCompositor.Layer {
-        override val external: Boolean get() = true
-    }
-
     private companion object {
         const val TAG = "GlDebugView"
         const val MAX_FILES = 4
@@ -1035,6 +1285,13 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         const val MIN_TEST_CLIP_MS = 1_000L
         const val TEXTURE_CLOCK_MS = 8_000L
         const val PROGRESS_INTERVAL_MS = 250L
+
+        /** Project frame the video harness draws into (letterboxed by GL). */
+        const val TEST_PROJECT_WIDTH = 1920
+        const val TEST_PROJECT_HEIGHT = 1080
+
+        /** Nominal box for the 三轨 textures before their per-layer scale. */
+        const val THREE_BASE_FRACTION = 0.7f
 
         /** How long the render loop keeps pumping after a paused seek. */
         const val SEEK_SETTLE_NANOS = 3_000_000_000L
@@ -1094,8 +1351,7 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
         }
 
         /** Stand-in for a third video track: says why it is not decoded. */
-        fun makePlaceholderBitmap(width: Int, height: Int): Bitmap {
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        fun makePlaceholderBitmap(width: Int, height: Int): Bitmap {            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             val fill = Paint().apply { color = Color.argb(0xD0, 0x16, 0x23, 0x3A) }
             canvas.drawRoundRect(
@@ -1116,6 +1372,42 @@ private class GlDebugView(context: Context) : SurfaceView(context), SurfaceHolde
             text.textSize = height * 0.09f
             text.color = Color.rgb(0x93, 0xA4, 0xBE)
             canvas.drawText("第 3 路解码上限", width / 2f, height * 0.66f, text)
+            return bitmap
+        }
+
+        /**
+         * Photo stand-in: a warm disc with a soft (antialiased) edge on a
+         * transparent background. Partial-alpha edges make a premultiply bug
+         * show up as a dark halo at 50 % layer alpha.
+         */
+        fun makePhotoBitmap(width: Int, height: Int): Bitmap {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            val centreX = width / 2f
+            val centreY = height / 2f
+            val radius = minOf(width, height) * 0.46f
+            val disc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    centreX - radius, centreY - radius,
+                    centreX + radius, centreY + radius,
+                    intArrayOf(
+                        Color.rgb(0xFF, 0xD1, 0x66),
+                        Color.rgb(0xF2, 0x7A, 0x4A),
+                        Color.rgb(0x8E, 0x2E, 0x6A),
+                    ),
+                    null,
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawCircle(centreX, centreY, radius, disc)
+            // A bright ring near the edge makes any halo along the soft border
+            // easy to spot.
+            val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(0xCC, 0xFF, 0xFF, 0xFF)
+                style = Paint.Style.STROKE
+                strokeWidth = radius * 0.06f
+            }
+            canvas.drawCircle(centreX, centreY, radius * 0.82f, ring)
             return bitmap
         }
     }

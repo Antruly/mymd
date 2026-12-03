@@ -21,6 +21,31 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.floor
+
+/**
+ * One textured quad drawn by [GlCompositor].
+ *
+ * [matrix] maps the quad's `[-1, 1]` local space to the project frame in NDC.
+ * Layers are drawn in ascending [z] order, so a higher [z] is composited on top
+ * and two layers that share a [z] keep their submission order.
+ *
+ * [texMatrix] is the `SurfaceTexture` transform for a decoded video layer
+ * (sampled through `GL_TEXTURE_EXTERNAL_OES`); [external] must be true for
+ * such ids and false for uploaded bitmaps.
+ *
+ * Alpha is premultiplied on output: textures arrive premultiplied (Android
+ * bitmaps and `SurfaceTexture` frames both are), the shader scales that by
+ * [alpha], and the compositor blends with `ONE, ONE_MINUS_SRC_ALPHA`.
+ */
+data class GlLayer(
+    val textureId: Int,
+    val matrix: FloatArray,
+    val alpha: Float,
+    val z: Int,
+    val external: Boolean = false,
+    val texMatrix: FloatArray? = null,
+)
 
 /**
  * Minimal EGL14 / GLES3 compositor. All GL work happens on a private
@@ -31,11 +56,14 @@ import java.util.concurrent.atomic.AtomicReference
  * destroys its surface, call [stop] and create a new instance once the next
  * surface exists.
  *
- * Drawing clears to opaque black, then blends each [Layer] in list order using
- * straight (non-premultiplied) alpha. Textures uploaded with [upload] keep
- * their numeric id across EGL context loss: the same name is re-bound and the
- * retained [Bitmap] re-uploaded after the context is rebuilt, so callers never
- * have to re-map layer texture ids.
+ * Drawing clears to opaque black, then blends each [GlLayer] in [GlLayer.z]
+ * order. The content frame is letterboxed into the output surface (see
+ * [setContentSize]) so resizing or rotating never stretches the picture, and
+ * every layer is nudged by half an output pixel so content centred on NDC 0
+ * lands on a pixel centre instead of a pixel edge. Textures uploaded with
+ * [upload] keep their numeric id across EGL context loss: the same name is
+ * re-bound and the retained [Bitmap] re-uploaded after the context is rebuilt,
+ * so callers never have to re-map layer texture ids.
  *
  * Video decoding feeds [ExternalTexture]s: a [SurfaceTexture] attached to an
  * OES texture in this context. Those are likewise detached and re-attached
@@ -43,31 +71,12 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class GlCompositor(private val output: Surface) {
 
-    /** One textured quad in NDC; [matrix] maps `[-1, 1]` frame space to NDC. */
-    interface Layer {
-        val textureId: Int
-        val matrix: FloatArray
-        val alpha: Float
-        /** True for [ExternalTexture] ids, false for [upload]ed bitmap ids. */
-        val external: Boolean get() = false
-        /** SurfaceTexture transform (column-major); ignored by bitmap layers. */
-        val texMatrix: FloatArray? get() = null
-    }
-
     /** A video texture fed by a decoder; release it with [releaseExternalTexture]. */
     class ExternalTexture internal constructor(
         /** Handle passed to [Layer.textureId] and [releaseExternalTexture]. */
         val handle: Int,
         val surfaceTexture: SurfaceTexture,
     )
-
-    private class LayerSnapshot(
-        override val textureId: Int,
-        override val matrix: FloatArray,
-        override val alpha: Float,
-        override val external: Boolean,
-        override val texMatrix: FloatArray?,
-    ) : Layer
 
     private class ExternalEntry(
         val handle: Int,
@@ -77,7 +86,7 @@ class GlCompositor(private val output: Surface) {
         var glName: Int = 0
     }
 
-    private class FrameRequest(val layers: List<Layer>, val timeMs: Long)
+    private class FrameRequest(val layers: List<GlLayer>, val timeMs: Long)
 
     private val thread = HandlerThread("GlCompositor").apply { start() }
     private val handler = Handler(thread.looper)
@@ -96,18 +105,22 @@ class GlCompositor(private val output: Surface) {
     private var vao = 0
     private var vbo = 0
     private var mvpLocation = -1
-    private var tintLocation = -1
+    private var alphaLocation = -1
     private var textureLocation = -1
     private var texMatrixLocation = -1
 
     private var externalProgram = 0
     private var externalMvpLocation = -1
-    private var externalTintLocation = -1
+    private var externalAlphaLocation = -1
     private var externalTextureLocation = -1
     private var externalTexMatrixLocation = -1
 
     private var viewportWidth = 0
     private var viewportHeight = 0
+
+    /** Content (project) frame size; letterboxed inside the viewport. */
+    private var contentWidth = 0
+    private var contentHeight = 0
 
     /** Bitmaps backing uploaded textures, kept so a lost context can be rebuilt. */
     private val uploaded = LinkedHashMap<Int, Bitmap>()
@@ -122,16 +135,96 @@ class GlCompositor(private val output: Surface) {
     /**
      * Sets the output viewport in pixels. Safe to call whenever the surface
      * resizes; the most recent size wins. Does nothing after [stop].
+     *
+     * Only the viewport changes: the content projection is derived from
+     * [setContentSize], so a resize or rotation letterboxes the picture instead
+     * of stretching it.
      */
     fun start(width: Int, height: Int) {
         if (stopped.get()) return
         handler.post {
             if (stopped.get()) return@post
             if (!ensureEgl()) return@post
-            viewportWidth = if (width > 0) width else querySurfaceWidth()
-            viewportHeight = if (height > 0) height else querySurfaceHeight()
-            GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+            val nextWidth = if (width > 0) width else querySurfaceWidth()
+            val nextHeight = if (height > 0) height else querySurfaceHeight()
+            applyViewport(nextWidth, nextHeight)
         }
+    }
+
+    /**
+     * Sets the project (content) frame size in pixels. Layers are projected into
+     * this aspect ratio and the result is panned/letterboxed inside the output
+     * viewport, so the picture keeps its proportions on any surface. Pass
+     * non-positive values to fall back to the viewport aspect.
+     */
+    fun setContentSize(width: Int, height: Int) {
+        if (stopped.get()) return
+        handler.post {
+            if (stopped.get()) return@post
+            if (width > 0 && height > 0) {
+                contentWidth = width
+                contentHeight = height
+            } else {
+                contentWidth = 0
+                contentHeight = 0
+            }
+        }
+    }
+
+    /** Applies a viewport size on the render thread without stretching. */
+    private fun applyViewport(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        if (width == viewportWidth && height == viewportHeight) return
+        viewportWidth = width
+        viewportHeight = height
+        GLES30.glViewport(0, 0, width, height)
+    }
+
+    /**
+     * The projection from layer/NCD frame space to the viewport, and the black
+     * bars around it. Layers are authored in the project frame; the frame is
+     * fitted into the viewport (no stretch), leaving black bars. The half-pixel
+     * correction keeps a layer centred on NDC 0 on a pixel centre.
+     */
+    private fun contentProjection(): FloatArray {
+        val vw = viewportWidth
+        val vh = viewportHeight
+        val cw = if (contentWidth > 0) contentWidth else vw
+        val ch = if (contentHeight > 0) contentHeight else vh
+        if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return GlMatrix.identity()
+        // Fit the content aspect into the viewport; the smaller axis wins.
+        val contentAspect = cw.toFloat() / ch
+        val viewportAspect = vw.toFloat() / vh
+        val fitWidthPx: Float
+        val fitHeightPx: Float
+        if (contentAspect >= viewportAspect) {
+            fitWidthPx = vw.toFloat()
+            fitHeightPx = vw / contentAspect
+        } else {
+            fitWidthPx = vh * contentAspect
+            fitHeightPx = vh.toFloat()
+        }
+        val fitX = fitWidthPx / vw
+        val fitY = fitHeightPx / vh
+        // The content rectangle is centred on the viewport. Nudge it (and every
+        // layer with it) by the sub-pixel amount that puts the centre on a
+        // pixel centre, not a pixel boundary: without this a layer centred at
+        // NDC 0 straddles four pixels and shimmers when it moves by fractions
+        // of a pixel in slow motion.
+        val shiftX = 2f * halfPixelDelta(vw / 2f) / vw
+        val shiftY = 2f * halfPixelDelta(vh / 2f) / vh
+        return floatArrayOf(
+            fitX, 0f, 0f, 0f,
+            0f, fitY, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            shiftX, shiftY, 0f, 1f,
+        )
+    }
+
+    /** Distance to the nearest pixel centre (pixel centres sit at `k + 0.5`). */
+    private fun halfPixelDelta(centrePx: Float): Float {
+        val fract = centrePx - floor(centrePx)
+        return 0.5f - fract
     }
 
     /**
@@ -139,18 +232,22 @@ class GlCompositor(private val output: Surface) {
      * than they render, only the latest one is drawn. [timeMs] is reserved for
      * time-dependent layer animation.
      */
-    fun drawFrame(layers: List<Layer>, timeMs: Long) {
+    fun drawFrame(layers: List<GlLayer>, timeMs: Long) {
         if (stopped.get()) return
-        // Copy matrices now: callers are free to mutate or reuse their arrays.
-        val snapshot = layers.map {
-            LayerSnapshot(
-                textureId = it.textureId,
-                matrix = it.matrix.copyOf(),
-                alpha = it.alpha,
-                external = it.external,
-                texMatrix = it.texMatrix?.copyOf(),
-            )
-        }
+        // Copy matrices now: callers are free to mutate or reuse their arrays,
+        // and sort once here so the render thread only walks a stable list.
+        val snapshot = layers
+            .sortedBy { it.z }
+            .map {
+                GlLayer(
+                    textureId = it.textureId,
+                    matrix = it.matrix.copyOf(),
+                    alpha = it.alpha,
+                    z = it.z,
+                    external = it.external,
+                    texMatrix = it.texMatrix?.copyOf(),
+                )
+            }
         pendingFrame.set(FrameRequest(snapshot, timeMs))
         if (frameQueued.compareAndSet(false, true)) {
             val posted = handler.post(renderRunnable)
@@ -287,16 +384,15 @@ class GlCompositor(private val output: Surface) {
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-        // Straight alpha: the fragment shader multiplies by a tint that only
-        // scales alpha, and the blend expects non-premultiplied source colour.
+        // Premultiplied alpha: the fragment shader multiplies colour and alpha
+        // by the layer alpha, and the blend adds the premultiplied source to
+        // the destination scaled by one-minus-alpha. Straight-alpha source
+        // colour with SRC_ALPHA blending would darken the edges, so the same
+        // pair handles both bitmap and video layers.
         GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFuncSeparate(
-            GLES30.GL_SRC_ALPHA,
-            GLES30.GL_ONE_MINUS_SRC_ALPHA,
-            GLES30.GL_ONE,
-            GLES30.GL_ONE_MINUS_SRC_ALPHA,
-        )
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
+        val projection = contentProjection()
         GLES30.glBindVertexArray(vao)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
@@ -322,11 +418,12 @@ class GlCompositor(private val output: Surface) {
                     activeProgram = externalProgram
                 }
                 GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, entry.glName)
-                GLES30.glUniform4f(
-                    externalTintLocation, 1f, 1f, 1f, layer.alpha.coerceIn(0f, 1f),
+                GLES30.glUniform1f(
+                    externalAlphaLocation, layer.alpha.coerceIn(0f, 1f),
                 )
                 GLES30.glUniformMatrix4fv(
-                    externalMvpLocation, 1, false, layer.matrix, 0,
+                    externalMvpLocation, 1, false,
+                    GlMatrix.multiply(projection, layer.matrix), 0,
                 )
                 // Our quad has v=0 on its top edge (bitmap convention); the
                 // SurfaceTexture matrix expects the opposite, so compose with
@@ -344,8 +441,10 @@ class GlCompositor(private val output: Surface) {
                     activeProgram = program
                 }
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
-                GLES30.glUniform4f(tintLocation, 1f, 1f, 1f, layer.alpha.coerceIn(0f, 1f))
-                GLES30.glUniformMatrix4fv(mvpLocation, 1, false, layer.matrix, 0)
+                GLES30.glUniform1f(alphaLocation, layer.alpha.coerceIn(0f, 1f))
+                GLES30.glUniformMatrix4fv(
+                    mvpLocation, 1, false, GlMatrix.multiply(projection, layer.matrix), 0,
+                )
                 GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, IDENTITY, 0)
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             }
@@ -514,11 +613,11 @@ class GlCompositor(private val output: Surface) {
         vao = 0
         vbo = 0
         mvpLocation = -1
-        tintLocation = -1
+        alphaLocation = -1
         textureLocation = -1
         texMatrixLocation = -1
         externalMvpLocation = -1
-        externalTintLocation = -1
+        externalAlphaLocation = -1
         externalTextureLocation = -1
         externalTexMatrixLocation = -1
     }
@@ -548,7 +647,7 @@ class GlCompositor(private val output: Surface) {
         if (bitmapProgram == 0) return false
         program = bitmapProgram
         mvpLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMvp")
-        tintLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTint")
+        alphaLocation = GLES30.glGetUniformLocation(bitmapProgram, "uAlpha")
         textureLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTex")
         texMatrixLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTexMat")
 
@@ -560,7 +659,7 @@ class GlCompositor(private val output: Surface) {
         }
         externalProgram = videoProgram
         externalMvpLocation = GLES30.glGetUniformLocation(videoProgram, "uMvp")
-        externalTintLocation = GLES30.glGetUniformLocation(videoProgram, "uTint")
+        externalAlphaLocation = GLES30.glGetUniformLocation(videoProgram, "uAlpha")
         externalTextureLocation = GLES30.glGetUniformLocation(videoProgram, "uTex")
         externalTexMatrixLocation = GLES30.glGetUniformLocation(videoProgram, "uTexMat")
 
@@ -808,11 +907,18 @@ class GlCompositor(private val output: Surface) {
             #version 300 es
             precision mediump float;
             uniform sampler2D uTex;
-            uniform vec4 uTint;
+            uniform float uAlpha;
             in vec2 vTexCoord;
             out vec4 fragColor;
             void main() {
-                fragColor = texture(uTex, vTexCoord) * uTint;
+                // Android bitmaps and SurfaceTexture frames are premultiplied
+                // (colour already scaled by alpha), as is OES video output. So
+                // the layer alpha scales the premultiplied texel directly and
+                // the result stays premultiplied for GL_ONE blending. Scaling
+                // rgb by c.a again would double-premultiply soft edges and
+                // leave a dark halo at partial alpha.
+                vec4 c = texture(uTex, vTexCoord);
+                fragColor = vec4(c.rgb * uAlpha, c.a * uAlpha);
             }
         """.trimIndent()
 
@@ -821,11 +927,14 @@ class GlCompositor(private val output: Surface) {
             #extension GL_OES_EGL_image_external_essl3 : require
             precision mediump float;
             uniform samplerExternalOES uTex;
-            uniform vec4 uTint;
+            uniform float uAlpha;
             in vec2 vTexCoord;
             out vec4 fragColor;
             void main() {
-                fragColor = texture(uTex, vTexCoord) * uTint;
+                // OES video frames are opaque and premultiplied; see
+                // FRAGMENT_SHADER for why rgb is not scaled by c.a again.
+                vec4 c = texture(uTex, vTexCoord);
+                fragColor = vec4(c.rgb * uAlpha, c.a * uAlpha);
             }
         """.trimIndent()
 

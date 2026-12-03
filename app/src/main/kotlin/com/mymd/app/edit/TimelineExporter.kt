@@ -3,6 +3,7 @@ package com.mymd.app.edit
 import android.media.MediaMetadataRetriever
 import com.mymd.app.data.AppDirs
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.Project
 import com.mymd.app.model.STICKER_SIZE_FRACTION
 import com.mymd.app.model.TrackKind
@@ -13,6 +14,7 @@ import com.mymd.app.model.overlayClipsInDrawOrder
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.model.videoClips
+import com.mymd.app.model.videoTrack
 import com.mymd.app.model.wrapTextLines
 import com.mymd.app.ui.components.renderBuiltinSticker
 import java.io.File
@@ -81,6 +83,21 @@ object TimelineExportPlan {
             inputs += listOf("-i", path)
         }
 
+        // AUDIO tracks come last in input order. Each clip is pre-trimmed at
+        // the demuxer with -ss/-t so the filtergraph only has to delay it to
+        // its timeline position (spec §10, issue #19).
+        val audioClips = project.tracks
+            .filter { it.kind == TrackKind.AUDIO && !it.muted }
+            .flatMap { it.clips }
+            .filter { it.sourcePath.isNotBlank() && !it.muted }
+            .sortedBy { it.timelineStartMs }
+        val audioInputBase = video.size + stickerClips.size
+        audioClips.forEach { clip ->
+            val span = (clip.outMs - clip.inMs).coerceAtLeast(1L)
+            inputs += listOf("-ss", seconds(clip.inMs), "-t", seconds(span))
+            inputs += listOf("-i", clip.sourcePath)
+        }
+
         val segments = segmentFilters(project, video, silentSources, imageSources)
         val graph = StringBuilder()
 
@@ -92,6 +109,34 @@ object TimelineExportPlan {
         }
         val concatInputs = segments.joinToString("") { "[${it.videoLabel}][${it.audioLabel}]" }
         graph.append("${concatInputs}concat=n=${segments.size}:v=1:a=1[vcat][acat];")
+
+        // Audio mix (SPEC §10): the video clips' own sound is already aligned
+        // in [acat], and every AUDIO clip is delayed to its timeline position.
+        // The existing video graph above is left untouched; only the mapped
+        // audio stream changes.
+        val videoOwnAudio = project.originalAudio &&
+            project.videoTrack()?.muted != true &&
+            video.any {
+                !it.muted && it.volume > 0f &&
+                    it.sourcePath !in silentSources && it.sourcePath !in imageSources
+            }
+        val mixInputs = mutableListOf<AudioMix.Input>()
+        if (videoOwnAudio) {
+            mixInputs += AudioMix.Input(label = "acat", timed = true)
+        }
+        audioClips.forEachIndexed { index, clip ->
+            mixInputs += AudioMix.Input(
+                label = "${audioInputBase + index}:a",
+                startMs = clip.timelineStartMs,
+                durationMs = clip.durationMs(),
+                volume = clip.volume,
+                fadeInMs = clip.fadeInMs,
+                fadeOutMs = clip.fadeOutMs,
+                speed = clip.speed,
+            )
+        }
+        val hasAudio = mixInputs.isNotEmpty()
+        if (hasAudio) graph.append(AudioMix.mixGraph(mixInputs))
 
         var current = "vcat"
         // Bottom-most track first, exactly the preview's draw order (issue #6).
@@ -181,7 +226,8 @@ object TimelineExportPlan {
         }
         val args = mutableListOf<String>()
         args += inputs
-        args += listOf("-filter_complex", filter, "-map", "[vout]", "-map", "[acat]")
+        args += listOf("-filter_complex", filter, "-map", "[vout]")
+        if (hasAudio) args += listOf("-map", "[${AudioMix.OUTPUT_LABEL}]")
         args += listOf(
             "-c:v", videoCodec,
             "-preset", "veryfast",
@@ -190,12 +236,13 @@ object TimelineExportPlan {
         )
         // 0 keeps the project frame rate; the concat chain already normalised it.
         if (settings.fps > 0) args += listOf("-r", settings.fps.toString())
-        args += listOf(
-            "-c:a", "aac",
-            "-b:a", "${settings.audioKbps}k",
-            "-movflags", "+faststart",
-            output,
-        )
+        if (hasAudio) {
+            args += listOf("-c:a", "aac", "-b:a", "${settings.audioKbps}k")
+        } else {
+            // Nothing to mix: a silent movie rather than an empty audio track.
+            args += "-an"
+        }
+        args += listOf("-movflags", "+faststart", output)
         return args
     }
 
@@ -248,14 +295,33 @@ object TimelineExportPlan {
             val videoChain = "[$clipIndex:v]$pre" +
                 (if (speed != 1f) ",setpts=PTS/$speedText" else "") +
                 ",$tailTrim"
-            val silent = image || clip.sourcePath in silentSources
+            val silent = image || clip.sourcePath in silentSources ||
+                !project.originalAudio || project.videoTrack()?.muted == true ||
+                clip.muted || clip.volume <= 0f
+            val durationSec = seconds(duration)
             val audioChain = if (silent) {
-                "anullsrc=r=48000:cl=stereo,atrim=duration=${seconds(duration)},asetpts=PTS-STARTPTS"
+                "anullsrc=r=48000:cl=stereo,atrim=duration=$durationSec,asetpts=PTS-STARTPTS"
             } else {
+                val fadeIn = clip.fadeInMs.coerceIn(0, MAX_FADE_MS)
+                val fadeOut = clip.fadeOutMs.coerceIn(0, MAX_FADE_MS)
+                val fadeInFilter = if (fadeIn > 0) {
+                    ",afade=t=in:st=0:d=${seconds(fadeIn.toLong())}"
+                } else {
+                    ""
+                }
+                // The fade-out clock starts at the end of the played range,
+                // which is the timeline duration after atempo.
+                val fadeOutFilter = if (fadeOut > 0) {
+                    val st = (duration - fadeOut).coerceAtLeast(0L)
+                    ",afade=t=out:st=${seconds(st)}:d=${seconds(fadeOut.toLong())}"
+                } else {
+                    ""
+                }
                 "[$clipIndex:a]atrim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)}," +
                     "asetpts=PTS-STARTPTS" +
                     (if (clip.volume != 1f) ",volume=${decimal(clip.volume)}" else "") +
                     (if (speed != 1f) ",atempo=${atempo(speed)}" else "") +
+                    fadeInFilter + fadeOutFilter +
                     ",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
             }
             val index = out.size

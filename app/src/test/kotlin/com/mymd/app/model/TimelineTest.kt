@@ -4,6 +4,7 @@ import com.mymd.app.edit.ExportCodec
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -426,6 +427,53 @@ class TimelineTest {
         assertEquals(listOf("st", "txt"), p.overlayClipsInDrawOrderAt(1_000).map { it.id })
         // The selection/top-first helper keeps track order.
         assertEquals(listOf("txt", "st"), p.overlaysAt(1_000).map { it.id })
+    }
+
+    @Test
+    fun audioFieldsRoundTripThroughJson() {
+        val p = project(
+            Track(
+                "v", TrackKind.VIDEO,
+                listOf(
+                    videoClip("a", 0).copy(
+                        volume = 1.5f,
+                        muted = true,
+                        fadeInMs = 800,
+                        fadeOutMs = 2_500,
+                    ),
+                ),
+            ),
+            Track("a", TrackKind.AUDIO, listOf(videoClip("music", 0, source = "/tmp/m.m4a"))),
+        ).copy(originalAudio = false)
+
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        assertEquals(p, decoded)
+        val clip = decoded.tracks.first().clips.single()
+        assertEquals(1.5f, clip.volume, 0.0001f)
+        assertEquals(true, clip.muted)
+        assertEquals(800, clip.fadeInMs)
+        assertEquals(2_500, clip.fadeOutMs)
+        assertEquals(false, decoded.originalAudio)
+    }
+
+    @Test
+    fun legacyJsonWithoutAudioFieldsLoadsSpecDefaults() {
+        // A project written before issue #19: no originalAudio and no audio
+        // fields on the clip. Decoding must keep the old behaviour (sound on).
+        val legacy = """
+            {"version":1,"id":"old","name":"旧工程","createdAt":1,"updatedAt":2,
+             "tracks":[{"id":"v","kind":"VIDEO","clips":[
+               {"id":"c","sourcePath":"/tmp/c.mp4","sourceDurationMs":5000,
+                "inMs":0,"outMs":5000,"timelineStartMs":0,"speed":1.0,"volume":0.8}]}]}
+        """.trimIndent()
+
+        val p = TimelineJson.decode(legacy)!!
+        assertEquals(true, p.originalAudio)
+        val clip = p.tracks.single().clips.single()
+        assertEquals(0.8f, clip.volume, 0.0001f)
+        assertFalse(clip.muted)
+        assertEquals(0, clip.fadeInMs)
+        assertEquals(0, clip.fadeOutMs)
     }
 
     @Test

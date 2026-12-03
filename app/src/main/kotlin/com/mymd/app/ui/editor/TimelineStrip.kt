@@ -154,6 +154,11 @@ fun TimelineStrip(
     onTrackReorder: (List<String>) -> Unit = {},
     onToggleSnap: () -> Unit = {},
     onZoomChange: (Float) -> Unit = {},
+    /** Project `原声` switch (spec §10, issue #19). */
+    originalAudio: Boolean = true,
+    onToggleOriginalAudio: () -> Unit = {},
+    /** Cached RMS envelopes for AUDIO clips, keyed by clip id. */
+    waveforms: Map<String, FloatArray> = emptyMap(),
     thumbnailLoader: ThumbnailLoader? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -307,6 +312,8 @@ fun TimelineStrip(
                             snapGuide = snapGuide,
                             rowCount = project.tracks.size,
                             densityPx = densityPx,
+                            originalAudio = originalAudio,
+                            waveforms = waveforms,
                         )
                     }
                     trimPreview?.let { preview ->
@@ -331,6 +338,7 @@ fun TimelineStrip(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SnapChip(label = "磁吸", active = project.snapEnabled, onClick = onToggleSnap)
+                SnapChip(label = "原声", active = originalAudio, onClick = onToggleOriginalAudio)
                 Text(
                     text = if (zoomLabel.isEmpty()) "双指缩放时间轴" else zoomLabel,
                     style = MaterialTheme.typography.labelSmall,
@@ -350,6 +358,8 @@ private fun DrawScope.drawStrip(
     snapGuide: SnapResult?,
     rowCount: Int,
     densityPx: Float,
+    originalAudio: Boolean = true,
+    waveforms: Map<String, FloatArray> = emptyMap(),
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = TRACK_HEIGHT_DP * densityPx
@@ -398,6 +408,12 @@ private fun DrawScope.drawStrip(
     }
 
     val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFECF4FF.toInt()
+        textSize = 10.sp.toPx()
+    }
+    // `♪` badge on a video clip's own audio; dimmed when 原声 is off or the
+    // clip is muted (spec §10, issue #19).
+    val soundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFECF4FF.toInt()
         textSize = 10.sp.toPx()
     }
@@ -451,6 +467,34 @@ private fun DrawScope.drawStrip(
                     clipPaint,
                 )
                 drawContext.canvas.nativeCanvas.restore()
+            }
+            if (track.kind == TrackKind.AUDIO) {
+                // Simple RMS envelope sampled 200 times and cached per clip.
+                val points = waveforms[clip.id]
+                if (points != null && points.size > 1 && clipWidth > 10f * densityPx) {
+                    val peak = points.maxOrNull()?.coerceAtLeast(0.0001f) ?: 0.0001f
+                    val midY = clipTop + clipHeight / 2f
+                    val barStep = clipWidth / points.size
+                    points.forEachIndexed { i, value ->
+                        val amplitude = (value / peak).coerceIn(0f, 1f) * clipHeight * 0.36f
+                        val px = x + (i + 0.5f) * barStep
+                        drawLine(
+                            color = Palette.Audio.copy(alpha = 0.85f * trackAlpha),
+                            start = Offset(px, midY - amplitude),
+                            end = Offset(px, midY + amplitude),
+                            strokeWidth = (barStep * 0.7f).coerceAtLeast(1f),
+                        )
+                    }
+                }
+            } else if (track.kind == TrackKind.VIDEO && clipWidth > 22f * densityPx) {
+                val audible = originalAudio && !track.muted && !clip.muted && clip.volume > 0f
+                soundPaint.alpha = if (audible) 255 else 70
+                drawContext.canvas.nativeCanvas.drawText(
+                    "♪",
+                    x + clipWidth - 12f * densityPx,
+                    clipTop + 12f * densityPx,
+                    soundPaint,
+                )
             }
             // Trim handles only on wide enough clips (spec §4.1 / issue #2).
             if (selected && clipWidth >= MIN_CLIP_WIDTH_DP * densityPx && !track.locked) {

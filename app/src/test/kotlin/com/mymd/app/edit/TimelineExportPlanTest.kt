@@ -43,6 +43,26 @@ class TimelineExportPlanTest {
             stickerPath = path,
         )
 
+    private fun audioClip(
+        id: String,
+        start: Long,
+        inMs: Long,
+        outMs: Long,
+        volume: Float = 1f,
+        fadeInMs: Int = 0,
+        fadeOutMs: Int = 0,
+    ) = Clip(
+        id = id,
+        sourcePath = "/audio/$id.m4a",
+        sourceDurationMs = 20_000L,
+        inMs = inMs,
+        outMs = outMs,
+        timelineStartMs = start,
+        volume = volume,
+        fadeInMs = fadeInMs,
+        fadeOutMs = fadeOutMs,
+    )
+
     private fun project(tracks: List<Track>) = Project(
         id = "p",
         name = "测试",
@@ -276,6 +296,70 @@ class TimelineExportPlanTest {
             ),
         )
         assertTrue(filter.contains("fontfile='/system/fonts/NotoSerifCJK-Regular.ttc'"))
+    }
+
+    @Test
+    fun audioTrackClipIsTrimmedDelayedAndMixed() {
+        val music = audioClip(
+            id = "m",
+            start = 1_000,
+            inMs = 500,
+            outMs = 3_500,
+            volume = 0.8f,
+            fadeInMs = 500,
+            fadeOutMs = 800,
+        )
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000))),
+                Track("a", TrackKind.AUDIO, listOf(music)),
+            ),
+        )
+        val args = TimelineExportPlan.build(project, "/out.mp4", emptyMap(), "")
+        val filter = filterOf(args)
+
+        // The audio file is the second input (after the video clip) and is
+        // pre-trimmed with -ss/-t at the demuxer.
+        assertTrue(args.containsAll(listOf("-ss", "0.500", "-t", "3.000", "-i", "/audio/m.m4a")))
+        assertTrue(filter.contains("[1:a]asetpts=PTS-STARTPTS,volume=0.8"))
+        assertTrue(filter.contains("afade=t=in:st=0:d=0.500"))
+        assertTrue(filter.contains("afade=t=out:st=2.200:d=0.800"))
+        assertTrue(filter.contains("adelay=1000|1000"))
+        assertTrue(filter.contains("amix=inputs=2:normalize=0"))
+        assertTrue(filter.contains("alimiter=limit=0.89"))
+        assertTrue(args.contains("[aout]"))
+    }
+
+    @Test
+    fun originalAudioOffFallsBackToAnWhenNothingElsePlays() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        ).copy(originalAudio = false)
+        val args = TimelineExportPlan.build(project, "/out.mp4", emptyMap(), "")
+        val filter = filterOf(args)
+
+        assertTrue(args.contains("-an"))
+        assertTrue(!args.contains("-c:a"))
+        assertTrue(!filter.contains("amix"))
+        // The video segment still provides a silent pad for the concat.
+        assertTrue(filter.contains("anullsrc=r=48000:cl=stereo"))
+    }
+
+    @Test
+    fun originalAudioOffKeepsAudioTracksPlaying() {
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                Track("a", TrackKind.AUDIO, listOf(audioClip("m", 0, 0, 2_000))),
+            ),
+        ).copy(originalAudio = false)
+        val args = TimelineExportPlan.build(project, "/out.mp4", emptyMap(), "")
+        val filter = filterOf(args)
+
+        assertTrue(!args.contains("-an"))
+        assertTrue(filter.contains("amix=inputs=1:normalize=0"))
+        assertTrue(filter.contains("adelay=0|0"))
+        assertTrue(args.contains("[aout]"))
     }
 
     @Test

@@ -89,6 +89,7 @@ import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.edit.EditPlan
+import com.mymd.app.edit.AudioMix
 import com.mymd.app.edit.EXPORT_AUDIO_OPTIONS
 import com.mymd.app.edit.EXPORT_BITRATE_OPTIONS
 import com.mymd.app.edit.EXPORT_FPS_OPTIONS
@@ -104,6 +105,7 @@ import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateKbps
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MIN_CLIP_MS
+import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MediaItem
@@ -128,6 +130,7 @@ import com.mymd.app.model.trackOf
 import com.mymd.app.model.updateClip
 import com.mymd.app.model.updateTrack
 import com.mymd.app.model.videoClips
+import com.mymd.app.media.WaveformCache
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.components.AccentFab
@@ -137,6 +140,7 @@ import com.mymd.app.ui.components.ExportDialog
 import com.mymd.app.ui.components.ExportState
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
+import com.mymd.app.ui.components.GlassSlider
 import com.mymd.app.ui.components.TextControls
 import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.theme.Palette
@@ -145,6 +149,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import java.io.File
 import java.util.Locale
@@ -194,6 +199,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var editBaseline by remember { mutableStateOf<Project?>(null) }
     var trimDialog by remember { mutableStateOf<TrimDialogState?>(null) }
     var showPlaybackStats by remember { mutableStateOf(false) }
+    // RMS envelopes for AUDIO clips, cached in `projects/<id>/waveform/`.
+    var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
 
     suspend fun loadProject() {
         loading = true
@@ -210,6 +217,28 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     LaunchedEffect(projectId) { loadProject() }
+
+    // Waveforms are re-decoded only when an AUDIO clip's source window moves;
+    // the cache in `waveform/<clipId>.json` then wins on later recompositions.
+    val waveformKey = project?.tracks
+        ?.filter { it.kind == TrackKind.AUDIO }
+        ?.flatMap { it.clips }
+        ?.joinToString("|") { "${it.id}:${it.sourcePath}:${it.inMs}:${it.outMs}" }
+        .orEmpty()
+    LaunchedEffect(project?.id, waveformKey) {
+        val loaded = project ?: return@LaunchedEffect
+        val clips = loaded.tracks.filter { it.kind == TrackKind.AUDIO }.flatMap { it.clips }
+        if (clips.isEmpty()) {
+            waveforms = emptyMap()
+            return@LaunchedEffect
+        }
+        val cache = WaveformCache(store.projectDir(loaded.id))
+        waveforms = withContext(Dispatchers.IO) {
+            clips.mapNotNull { clip ->
+                runCatching { cache.get(clip) }.getOrNull()?.let { clip.id to it }
+            }.toMap()
+        }
+    }
 
     // Persist the playhead without putting it in the project state: that would
     // re-identify the project every frame and re-sync playback needlessly.
@@ -682,6 +711,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         )
                     }
                 },
+                originalAudio = current.originalAudio,
+                onToggleOriginalAudio = {
+                    commitEdit { p -> p.copy(originalAudio = !p.originalAudio) }
+                },
+                waveforms = waveforms,
                 thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
                 modifier = slotModifier,
             )
@@ -860,6 +894,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                             if (selected != null) {
                                 ClipInspector(
                                     clip = selected,
+                                    originalAudio = current.originalAudio,
                                     repository = repository,
                                     onClipChange = { updated ->
                                         commitEdit { p -> p.updateClip(updated.id) { updated } }
@@ -1587,6 +1622,7 @@ private suspend fun extractAudio(sourcePath: String, inMs: Long, outMs: Long): S
 @Composable
 private fun ClipInspector(
     clip: Clip,
+    originalAudio: Boolean,
     repository: MediaRepository,
     onClipChange: (Clip) -> Unit,
     onEditStart: () -> Unit,
@@ -1639,7 +1675,22 @@ private fun ClipInspector(
                     onEditTime = onEditTime,
                     onClipChange = onClipChange,
                 )
-                else -> VideoInspector(clip, repository, onClipChange)
+                TrackKind.AUDIO -> AudioClipInspector(
+                    clip = clip,
+                    onClipChange = onClipChange,
+                    onEditStart = onEditStart,
+                    onEditEnd = onEditEnd,
+                )
+                else -> Column {
+                    VideoInspector(clip, repository, onClipChange)
+                    AudioClipInspector(
+                        clip = clip,
+                        originalAudio = originalAudio,
+                        onClipChange = onClipChange,
+                        onEditStart = onEditStart,
+                        onEditEnd = onEditEnd,
+                    )
+                }
             }
         }
     }
@@ -1799,6 +1850,110 @@ private fun VideoInspector(clip: Clip, repository: MediaRepository, onClipChange
         }
     }
 }
+
+@Composable
+private fun AudioClipInspector(
+    clip: Clip,
+    originalAudio: Boolean = true,
+    onClipChange: (Clip) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    Column {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = "音量 ${(clip.volume.coerceIn(0f, 2f) * 100).roundToInt()}%",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            TimeChip(
+                label = if (clip.muted) "取消静音" else "静音",
+                active = clip.muted,
+                onClick = { onClipChange(clip.copy(muted = !clip.muted)) },
+            )
+        }
+        AudioSlider(
+            value = clip.volume.coerceIn(0f, 2f),
+            range = 0f..2f,
+            onValueChange = { onClipChange(clip.copy(volume = it)) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Text(
+            text = "淡入 ${formatFade(clip.fadeInMs)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        AudioSlider(
+            value = (clip.fadeInMs / 1000f).coerceIn(0f, 5f),
+            range = 0f..5f,
+            onValueChange = {
+                onClipChange(clip.copy(fadeInMs = (it * 1000).roundToInt().coerceIn(0, MAX_FADE_MS)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Text(
+            text = "淡出 ${formatFade(clip.fadeOutMs)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        AudioSlider(
+            value = (clip.fadeOutMs / 1000f).coerceIn(0f, 5f),
+            range = 0f..5f,
+            onValueChange = {
+                onClipChange(clip.copy(fadeOutMs = (it * 1000).roundToInt().coerceIn(0, MAX_FADE_MS)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        if (!originalAudio && clip.text == null && !clip.isStickerClip()) {
+            Text(
+                text = "工程「原声」已关闭，片段声音不导出",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+    }
+}
+
+/** One 0..n slider with a single undo step per drag. */
+@Composable
+private fun AudioSlider(
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    var adjusting by remember { mutableStateOf(false) }
+    GlassSlider(
+        value = value.coerceIn(range.start, range.endInclusive),
+        onValueChange = { next ->
+            if (!adjusting) {
+                adjusting = true
+                onEditStart()
+            }
+            onValueChange(next)
+        },
+        onValueChangeFinished = {
+            if (adjusting) {
+                adjusting = false
+                onEditEnd()
+            }
+        },
+        valueRange = range,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+private fun formatFade(ms: Int): String =
+    String.format(Locale.US, "%.1f s", ms.coerceIn(0, MAX_FADE_MS) / 1000f)
 
 @Composable
 private fun TimeChip(label: String, active: Boolean, onClick: () -> Unit) {
@@ -1970,10 +2125,17 @@ private fun ExportSheet(
 ) {
     var settings by remember(project.id) { mutableStateOf(initial.normalized()) }
     val durationMs = project.durationMs()
-    val hasAudio = project.tracks.any { track ->
-        (track.kind == TrackKind.VIDEO || track.kind == TrackKind.AUDIO) &&
-            track.clips.isNotEmpty() && !track.muted
+    val hasAudio = (project.originalAudio && project.videoClips().isNotEmpty()) ||
+        project.tracks.any { track ->
+            track.kind == TrackKind.AUDIO && !track.muted && track.clips.isNotEmpty()
+        }
+    val mixGains = buildList {
+        if (project.originalAudio) project.videoClips().forEach { add(it.volume) }
+        project.tracks.filter { it.kind == TrackKind.AUDIO && !it.muted }
+            .flatMap { it.clips }
+            .forEach { add(it.volume) }
     }
+    val peakWarning = AudioMix.peakWarning(mixGains)
     // Auto bitrate needs the project to resolve; estimate with the same value
     // the exporter will use instead of the generic fallback.
     val estimateBytes = if (settings.bitrateMbps == 0) {
@@ -2069,6 +2231,13 @@ private fun ExportSheet(
                 style = MaterialTheme.typography.bodyMedium,
                 color = Palette.Accent2,
             )
+            if (peakWarning) {
+                Text(
+                    "音量叠加可能削波，导出时会自动限幅到 -1 dB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Audio,
+                )
+            }
 
             Button(
                 onClick = { onStart(settings) },

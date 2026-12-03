@@ -16,6 +16,9 @@ const val MAX_ZOOM_PX_PER_SEC = 640f
 /** Shortest clip a trim or split may leave behind (spec §3, §5.2). */
 const val MIN_CLIP_MS = 100L
 
+/** Longest audio fade the inspector accepts (spec §10: 0–5 s). */
+const val MAX_FADE_MS = 5_000
+
 /** One multitrack editing project. Times are milliseconds on the timeline. */
 data class Project(
     val id: String,
@@ -40,6 +43,11 @@ data class Project(
     val pauseOnScrub: Boolean = true,
     /** Last export preset chosen for this project (SPEC §13.1, issue #21). */
     val exportSettings: ExportSettings = ExportSettings(),
+    /**
+     * `原声` switch (EDITOR-SPEC §10, issue #19): when false every video clip's
+     * own audio is muted while AUDIO tracks keep playing.
+     */
+    val originalAudio: Boolean = true,
 )
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
@@ -72,7 +80,14 @@ data class Clip(
     val outMs: Long,
     val timelineStartMs: Long,
     val speed: Float = 1f,
+    /** 0..2, i.e. 0–200 % (EDITOR-SPEC §10). Kept per clip, not per track. */
     val volume: Float = 1f,
+    /** Mutes this clip's audio without losing its [volume] setting. */
+    val muted: Boolean = false,
+    /** Ramp-in length in timeline milliseconds; 0 disables it (spec §10). */
+    val fadeInMs: Int = 0,
+    /** Ramp-out length in timeline milliseconds; 0 disables it (spec §10). */
+    val fadeOutMs: Int = 0,
     val transform: Transform = Transform(),
     val text: TextOverlay? = null,
     /**
@@ -453,6 +468,7 @@ object TimelineJson {
         root.put("rippleDelete", project.rippleDelete)
         root.put("previewRatio", project.previewRatio.toDouble())
         root.put("pauseOnScrub", project.pauseOnScrub)
+        root.put("originalAudio", project.originalAudio)
         root.put("exportSettings", JSONObject().apply {
             val settings = project.exportSettings
             put("resolution", settings.resolution.name)
@@ -516,6 +532,7 @@ object TimelineJson {
             previewRatio = root.optDouble("previewRatio", 0.45).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(0.30f, 0.70f) else 0.45f },
             pauseOnScrub = root.optBoolean("pauseOnScrub", true),
+            originalAudio = root.optBoolean("originalAudio", true),
             exportSettings = decodeExportSettings(root.optJSONObject("exportSettings")),
         )
     }.getOrNull()
@@ -548,6 +565,9 @@ object TimelineJson {
         put("timelineStartMs", clip.timelineStartMs)
         put("speed", clip.speed.toDouble())
         put("volume", clip.volume.toDouble())
+        put("muted", clip.muted)
+        put("fadeInMs", clip.fadeInMs)
+        put("fadeOutMs", clip.fadeOutMs)
         put("transform", JSONObject().apply {
             put("scale", clip.transform.scale.toDouble())
             put("x", clip.transform.x.toDouble())
@@ -601,7 +621,11 @@ object TimelineJson {
             outMs = json.optLong("outMs", 0L),
             timelineStartMs = json.optLong("timelineStartMs", 0L),
             speed = json.optDouble("speed", 1.0).toFloat().coerceAtLeast(0.1f),
-            volume = json.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f),
+            volume = json.optDouble("volume", 1.0).toFloat()
+                .let { if (it.isFinite()) it.coerceIn(0f, 2f) else 1f },
+            muted = json.optBoolean("muted", false),
+            fadeInMs = json.optInt("fadeInMs", 0).coerceIn(0, MAX_FADE_MS),
+            fadeOutMs = json.optInt("fadeOutMs", 0).coerceIn(0, MAX_FADE_MS),
             transform = Transform(
                 scale = transformJson.optDouble("scale", 1.0).toFloat(),
                 x = transformJson.optDouble("x", 0.0).toFloat(),

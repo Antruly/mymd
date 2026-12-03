@@ -115,7 +115,14 @@ class ProjectStore(
 
     /** Per-project asset directory: `projects/<id>/assets/` (SPEC §17, issue #6). */
     fun assetsDir(projectId: String): File {
-        val dir = File(File(projectsDir, projectId), "assets")
+        val dir = File(projectDir(projectId), "assets")
+        if (!dir.isDirectory) dir.mkdirs()
+        return dir
+    }
+
+    /** Root of one project's auxiliary files (`waveform/`, `assets/`). */
+    fun projectDir(projectId: String): File {
+        val dir = File(projectsDir, projectId)
         if (!dir.isDirectory) dir.mkdirs()
         return dir
     }

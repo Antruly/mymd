@@ -30,6 +30,22 @@
 - 一键备份为 zip（只含密文），换机导入即可恢复；解锁后还会自动把密文备份到 `Downloads/MyMD/`（保留 3 份），卸载后重装只需「导入密钥 + 从备份恢复」。卸载时系统也会询问是否保留应用数据。
 - AES-256-GCM 分块容器，支持随机定位；容器格式已冻结，见 [docs/FORMAT.md](docs/FORMAT.md)。
 
+## 画面
+
+| 工作台 | 设置 |
+| --- | --- |
+| ![工作台](docs/screenshots/01-home.png) | ![设置](docs/screenshots/08-settings.png) |
+
+| 保险箱解锁 | 保险箱条目 |
+| --- | --- |
+| ![保险箱解锁](docs/screenshots/05-vault-locked.png) | ![保险箱条目](docs/screenshots/06-vault-grid.png) |
+
+| 加密照片查看（竖向可左右滑动） | 关于 |
+| --- | --- |
+| ![加密照片](docs/screenshots/07-vault-media.png) | ![关于](docs/screenshots/09-about.png) |
+
+截图来自本机模拟器真机运行（1080×2340），不是渲染稿。
+
 ## 安装
 
 从 [Releases](https://github.com/Antruly/mymd/releases) 下载 `MyMD-<version>.apk` 安装（arm64-v8a / x86_64，Android 8.0+）。

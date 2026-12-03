@@ -68,7 +68,7 @@ class ProjectStoreTest {
         assertEquals(saved, reloaded)
         assertEquals(3, reloaded.tracks.first { it.kind.name == "VIDEO" }.clips.size)
         assertEquals("字幕", reloaded.tracks.first { it.kind.name == "TEXT" }.clips.single().text?.text)
-        assertTrue(File(temp.root, "projects/${saved.id}.json").isFile)
+        assertTrue(File(temp.root, "projects/${saved.id}/project.json").isFile)
     }
 
     @Test
@@ -97,11 +97,151 @@ class ProjectStoreTest {
         val created = store.create("原工程", seedClips = listOf(clip("a", 0L, 2_000L)))
         val copy = store.duplicate(created.id)!!
         assertNotEquals(created.id, copy.id)
-        assertTrue(copy.name.contains("副本"))
+        assertTrue(copy.name.contains("复制"))
         val video = copy.tracks.first { it.kind.name == "VIDEO" }.clips
         assertEquals(listOf("a"), video.map { it.id })
         assertEquals(copy, store.load(copy.id))
         assertNull(store.duplicate("missing"))
+    }
+
+    @Test
+    fun duplicateCopiesProjectMediaAndRepointsClips() {
+        val store = store()
+        val created = store.create("带素材", seedClips = listOf(clip("a", 0L, 2_000L)))
+        val media = File(temp.root, "projects/${created.id}/media")
+        media.mkdirs()
+        val file = File(media, "clip.mp4").apply { writeText("video") }
+        val withMedia = store.save(
+            created.copy(
+                tracks = created.tracks.map { track ->
+                    if (track.kind.name == "VIDEO") {
+                        track.copy(clips = track.clips.map { it.copy(sourcePath = file.absolutePath) })
+                    } else {
+                        track
+                    }
+                },
+            ),
+        )
+        val copy = store.duplicate(withMedia.id)!!
+        val copiedFile = File(temp.root, "projects/${copy.id}/media/clip.mp4")
+        assertTrue(copiedFile.isFile)
+        val source = copy.tracks.first { it.kind.name == "VIDEO" }.clips.single().sourcePath
+        assertEquals(copiedFile.absolutePath, source)
+        assertFalse(source.contains(withMedia.id))
+    }
+
+    @Test
+    fun renameSanitisesSlashesEmojiAndLength() {
+        val store = store()
+        val created = store.create("原名")
+        val slashed = store.rename(created.id, "a/b\\c")!!
+        assertEquals("a b c", slashed.name)
+        val emoji = store.rename(created.id, "夏日🎬vlog")!!
+        assertEquals("夏日vlog", emoji.name)
+        val long = store.rename(created.id, "工".repeat(50))!!
+        assertEquals("工".repeat(40), long.name)
+        assertEquals(40, long.name.codePointCount(0, long.name.length))
+        assertEquals("未命名工程", store.rename(created.id, "   ")!!.name)
+        // Stored, not just returned.
+        assertEquals(long.name, store.rename(created.id, "工".repeat(50))!!.let { store.load(it.id)!!.name })
+    }
+
+    @Test
+    fun deleteMovesToTrashAndRestoreBringsItBack() {
+        val store = store()
+        val created = store.create("待删除", seedClips = listOf(clip("a", 0L, 1_000L)))
+        File(temp.root, "projects/${created.id}/media").mkdirs()
+        val asset = File(temp.root, "projects/${created.id}/media/a.mp4").apply { writeText("x") }
+        assertTrue(store.delete(created.id))
+        assertNull(store.load(created.id))
+        assertTrue(store.list().isEmpty())
+        assertFalse(File(temp.root, "projects/${created.id}").exists())
+        assertTrue(File(temp.root, "projects/.trash/${created.id}/project.json").isFile)
+
+        val trash = store.listTrash()
+        assertEquals(1, trash.size)
+        assertEquals(created.name, trash.single().project.name)
+        assertTrue(trash.single().deletedAt > 0L)
+
+        val restored = store.restore(created.id)!!
+        assertEquals(created.id, restored.id)
+        assertEquals(created.name, restored.name)
+        assertEquals(created.tracks, restored.tracks)
+        assertTrue(asset.isFile)
+        assertTrue(store.listTrash().isEmpty())
+        assertEquals(listOf(created.id), store.list().map { it.id })
+    }
+
+    @Test
+    fun restoreWithACollidingIdUsesAFreshOne() {
+        val store = store()
+        val first = store.create("一")
+        assertTrue(store.delete(first.id))
+        // A project with the same id exists again (e.g. imported while trashed).
+        store.save(first)
+        val restored = store.restore(first.id)!!
+        assertNotEquals(first.id, restored.id)
+        assertEquals(2, store.list().size)
+        assertTrue(store.listTrash().isEmpty())
+    }
+
+    @Test
+    fun purgeRemovesOneEntryAndExpiredEntriesAreDropped() {
+        val store = store()
+        val old = store.create("旧的")
+        val fresh = store.create("新的")
+        assertTrue(store.delete(old.id))
+        assertTrue(store.delete(fresh.id))
+        File(temp.root, "projects/.trash/${old.id}/deletedAt").writeText("${Long.MIN_VALUE / 2}")
+        assertEquals(1, store.purgeExpired())
+        assertTrue(store.listTrash().none { it.id == old.id })
+        assertFalse(File(temp.root, "projects/.trash/${old.id}").exists())
+        assertTrue(store.purge(fresh.id))
+        assertTrue(store.listTrash().isEmpty())
+    }
+
+    @Test
+    fun openingTheStorePurgesExpiredTrash() {
+        var clock = 1_000L
+        val dir = File(temp.root, "projects")
+        val first = ProjectStore(dir) { clock++ }
+        val created = first.create("过期")
+        assertTrue(first.delete(created.id))
+        File(dir, ".trash/${created.id}/deletedAt").writeText("${Long.MIN_VALUE / 2}")
+        val reopened = ProjectStore(dir) { clock++ }
+        assertTrue(reopened.listTrash().isEmpty())
+        assertFalse(File(dir, ".trash/${created.id}").exists())
+    }
+
+    @Test
+    fun crashRecoveryPromotesTheTempFile() {
+        val store = store()
+        val created = store.create("崩溃恢复", seedClips = listOf(clip("a", 0L, 1_000L)))
+        val projectFile = File(temp.root, "projects/${created.id}/project.json")
+        val tempFile = File(temp.root, "projects/${created.id}/project.json.tmp")
+        assertTrue(projectFile.renameTo(tempFile))
+
+        val recovered = store.loadWithRecovery(created.id)!!
+        assertTrue(recovered.recovered)
+        assertEquals(created, recovered.project)
+        assertTrue(projectFile.isFile)
+        assertFalse(tempFile.exists())
+
+        val plain = store.loadWithRecovery(created.id)!!
+        assertFalse(plain.recovered)
+    }
+
+    @Test
+    fun legacyFlatProjectIsMigrated() {
+        val store = store()
+        val created = store.create("旧布局")
+        val dir = File(temp.root, "projects")
+        val flat = File(dir, "${created.id}.json")
+        assertTrue(File(dir, "${created.id}/project.json").renameTo(flat))
+        File(dir, created.id).deleteRecursively()
+        assertEquals(listOf(created.id), store.list().map { it.id })
+        assertTrue(File(dir, "${created.id}/project.json").isFile)
+        assertFalse(flat.exists())
     }
 
     @Test

@@ -198,21 +198,26 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     // finished state is recorded against it so the whole drag is one undo step.
     var editBaseline by remember { mutableStateOf<Project?>(null) }
     var trimDialog by remember { mutableStateOf<TrimDialogState?>(null) }
+    var renameOpen by remember { mutableStateOf(false) }
+    var renameText by remember { mutableStateOf("") }
     var showPlaybackStats by remember { mutableStateOf(false) }
     // RMS envelopes for AUDIO clips, cached in `projects/<id>/waveform/`.
     var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
 
     suspend fun loadProject() {
         loading = true
-        val loaded = withContext(Dispatchers.IO) { store.load(projectId) }
-        project = loaded
+        val loaded = withContext(Dispatchers.IO) { store.loadWithRecovery(projectId) }
+        project = loaded?.project
         loading = false
         if (loaded != null) {
-            history.reset(loaded)
+            history.reset(loaded.project)
             historyVersion++
             // Restore the zoom first so the strip's own restore is a no-op,
             // then seek the playhead to where the project was left.
-            playback.seek(loaded, loaded.playheadMs)
+            playback.seek(loaded.project, loaded.project.playheadMs)
+            if (loaded.recovered) {
+                scope.launch { snackbarHostState.showSnackbar("已恢复上次编辑") }
+            }
         }
     }
 
@@ -263,6 +268,25 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
 
     fun showToast(message: String) {
         scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    /** Opens the rename dialog from the header title. */
+    fun beginRename() {
+        val current = project ?: return
+        renameText = current.name
+        renameOpen = true
+    }
+
+    fun commitRename() {
+        val base = project ?: return
+        val name = ProjectStore.sanitiseName(renameText)
+        renameOpen = false
+        if (name == base.name) return
+        val next = base.copy(name = name)
+        project = next
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching { store.save(next) } }
+        }
     }
 
     /**
@@ -763,6 +787,40 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         }
     }
 
+    if (renameOpen) {
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("重命名工程") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { if (it.length <= 80) renameText = it },
+                    singleLine = true,
+                    label = { Text("名称") },
+                    supportingText = { Text("最多 40 字，路径符号会被忽略") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Palette.Ink,
+                        unfocusedTextColor = Palette.Ink,
+                        focusedBorderColor = Palette.Accent,
+                        unfocusedBorderColor = Palette.Line,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = ::commitRename) { Text("保存", color = Palette.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameOpen = false }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
     Box(Modifier.fillMaxSize()) {
         AuroraBackground {
             when {
@@ -819,6 +877,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                             },
                             onExport = { openExportSheet() },
                             exportEnabled = export?.running != true,
+                            onTitleClick = ::beginRename,
                         )
                     },
                 )
@@ -841,6 +900,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         },
                         onExport = { openExportSheet() },
                         exportEnabled = export?.running != true,
+                        onTitleClick = ::beginRename,
                     )
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         val containerHeight = maxHeight
@@ -1336,6 +1396,7 @@ private fun EditorHeader(
     onBack: () -> Unit,
     onExport: () -> Unit,
     exportEnabled: Boolean,
+    onTitleClick: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -1356,7 +1417,14 @@ private fun EditorHeader(
             color = Palette.Ink,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(
+                    enabled = onTitleClick != null,
+                    onClick = { onTitleClick?.invoke() },
+                )
+                .padding(vertical = 6.dp),
         )
         Spacer(Modifier.width(8.dp))
         ExportPill(enabled = exportEnabled, onClick = onExport)

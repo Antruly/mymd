@@ -40,6 +40,11 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
@@ -51,13 +56,17 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -92,7 +101,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.ProjectBundle
+import com.mymd.app.data.ProjectBundleException
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.data.TrashEntry
 import com.mymd.app.data.VaultStore
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MediaItem
@@ -114,6 +126,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -187,6 +200,13 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var projectSheet by remember { mutableStateOf(false) }
     var projects by remember { mutableStateOf<List<Project>>(emptyList()) }
     val projectStore = remember { ProjectStore(File(context.filesDir, "projects")) }
+    // Projects use the `.mymdproj` zip bundle (edit-spec §14); the launchers
+    // only hand over bytes — all zip work runs on IO.
+    var exportProject by remember { mutableStateOf<Project?>(null) }
+    var renameProject by remember { mutableStateOf<Project?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var trashSheet by remember { mutableStateOf(false) }
+    var trashEntries by remember { mutableStateOf<List<TrashEntry>>(emptyList()) }
 
     suspend fun refresh() {
         val (v, p, a) = coroutineScope {
@@ -282,6 +302,147 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
 
     fun snack(text: String) {
         scope.launch { snackbarHostState.showSnackbar(text) }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val target = exportProject
+        exportProject = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val temp = File(context.cacheDir, "export-${UUID.randomUUID()}.mymdproj")
+                    try {
+                        ProjectBundle.export(target, projectStore, temp)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            temp.inputStream().use { input -> input.copyTo(out) }
+                        } ?: error("cannot open $uri")
+                    } finally {
+                        temp.delete()
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+            snack(if (ok) "已导出「${target.name}」" else "导出失败")
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val temp = File(context.cacheDir, "import-${UUID.randomUUID()}.zip")
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            temp.outputStream().use { out -> input.copyTo(out) }
+                        } ?: error("cannot open $uri")
+                        ProjectBundle.importZip(temp, projectStore)
+                    } finally {
+                        temp.delete()
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = { imported ->
+                    projects = withContext(Dispatchers.IO) { projectStore.list() }
+                    snack("已导入「${imported.project.name}」")
+                },
+                onFailure = { error ->
+                    snack((error as? ProjectBundleException)?.message ?: "导入失败")
+                },
+            )
+        }
+    }
+
+    fun exportProjectTo(project: Project) {
+        exportProject = project
+        exportLauncher.launch("${ProjectStore.sanitiseName(project.name)}.mymdproj")
+    }
+
+    fun importProject() {
+        importLauncher.launch(
+            arrayOf("application/zip", "application/octet-stream", "application/x-zip-compressed"),
+        )
+    }
+
+    /** Moves to the recycle bin; 撤销 restores for five seconds (§14). */
+    fun deleteProject(project: Project) {
+        scope.launch {
+            val moved = withContext(Dispatchers.IO) {
+                runCatching { projectStore.delete(project.id) }.getOrDefault(false)
+            }
+            if (!moved) {
+                snackbarHostState.showSnackbar("删除失败")
+                return@launch
+            }
+            projects = withContext(Dispatchers.IO) { projectStore.list() }
+            val action = withTimeoutOrNull(5_000L) {
+                snackbarHostState.showSnackbar(
+                    message = "已移入回收站",
+                    actionLabel = "撤销",
+                    withDismissAction = false,
+                    duration = SnackbarDuration.Indefinite,
+                )
+            }
+            if (action == SnackbarResult.ActionPerformed) {
+                withContext(Dispatchers.IO) { projectStore.restore(project.id) }
+                projects = withContext(Dispatchers.IO) { projectStore.list() }
+            }
+        }
+    }
+
+    fun duplicateProject(project: Project) {
+        scope.launch {
+            val copy = withContext(Dispatchers.IO) {
+                runCatching { projectStore.duplicate(project.id) }.getOrNull()
+            }
+            if (copy == null) {
+                snack("复制失败")
+            } else {
+                projects = withContext(Dispatchers.IO) { projectStore.list() }
+                snack("已复制为「${copy.name}」")
+            }
+        }
+    }
+
+    fun commitRename(project: Project, name: String) {
+        renameProject = null
+        scope.launch {
+            val renamed = withContext(Dispatchers.IO) { projectStore.rename(project.id, name) }
+            if (renamed == null) {
+                snack("重命名失败")
+            } else {
+                projects = withContext(Dispatchers.IO) { projectStore.list() }
+                snack("已重命名为「${renamed.name}」")
+            }
+        }
+    }
+
+    fun openTrash() {
+        trashSheet = true
+        scope.launch { trashEntries = withContext(Dispatchers.IO) { projectStore.listTrash() } }
+    }
+
+    fun restoreFromTrash(entry: TrashEntry) {
+        scope.launch {
+            val restored = withContext(Dispatchers.IO) { projectStore.restore(entry.id) }
+            trashEntries = withContext(Dispatchers.IO) { projectStore.listTrash() }
+            projects = withContext(Dispatchers.IO) { projectStore.list() }
+            snack(if (restored != null) "已恢复「${restored.name}」" else "恢复失败")
+        }
+    }
+
+    fun purgeFromTrash(entry: TrashEntry) {
+        scope.launch {
+            withContext(Dispatchers.IO) { projectStore.purge(entry.id) }
+            trashEntries = withContext(Dispatchers.IO) { projectStore.listTrash() }
+            snack("已彻底删除")
+        }
     }
 
     fun play(item: MediaItem) {
@@ -530,17 +691,58 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 projectSheet = false
                 state.go(Screen.ProjectEditor(project.id))
             },
-            onDuplicate = { project ->
+            onRename = { project ->
+                renameProject = project
+                renameText = project.name
+            },
+            onDuplicate = ::duplicateProject,
+            onExport = ::exportProjectTo,
+            onDelete = ::deleteProject,
+            onImport = {
                 projectSheet = false
-                scope.launch {
-                    val copy = withContext(Dispatchers.IO) { projectStore.duplicate(project.id) }
-                    if (copy != null) {
-                        state.go(Screen.ProjectEditor(copy.id))
-                    } else {
-                        snackbarHostState.showSnackbar("复制失败")
-                    }
+                importProject()
+            },
+            onOpenTrash = ::openTrash,
+        )
+    }
+
+    renameProject?.let { project ->
+        AlertDialog(
+            onDismissRequest = { renameProject = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("重命名工程") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = renameText,
+                        onValueChange = { if (it.length <= 80) renameText = it },
+                        singleLine = true,
+                        label = { Text("名称") },
+                        supportingText = { Text("最多 40 字") },
+                    )
                 }
             },
+            confirmButton = {
+                TextButton(onClick = { commitRename(project, renameText) }) {
+                    Text("保存", color = Palette.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameProject = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
+    if (trashSheet) {
+        TrashSheet(
+            entries = trashEntries,
+            onDismiss = { trashSheet = false },
+            onRestore = ::restoreFromTrash,
+            onPurge = ::purgeFromTrash,
         )
     }
 
@@ -1436,15 +1638,21 @@ private fun SheetActionRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun ProjectSheet(
     projects: List<Project>,
     onDismiss: () -> Unit,
     onCreate: () -> Unit,
     onOpen: (Project) -> Unit,
+    onRename: (Project) -> Unit,
     onDuplicate: (Project) -> Unit,
+    onExport: (Project) -> Unit,
+    onDelete: (Project) -> Unit,
+    onImport: () -> Unit,
+    onOpenTrash: () -> Unit,
 ) {
+    var menuFor by remember { mutableStateOf<Project?>(null) }
     SheetScaffold(onDismiss = onDismiss) {
         Text(
             text = "多轨编辑",
@@ -1464,6 +1672,13 @@ private fun ProjectSheet(
             subtitle = "从空白时间线开始",
             onClick = onCreate,
         )
+        SheetActionRow(
+            icon = Icons.Filled.FileDownload,
+            tint = Palette.Accent2,
+            title = "导入工程",
+            subtitle = "从 .mymdproj 文件恢复",
+            onClick = onImport,
+        )
         if (projects.isNotEmpty()) {
             Text(
                 text = "继续编辑",
@@ -1478,48 +1693,201 @@ private fun ProjectSheet(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 items(projects, key = { it.id }) { project ->
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .combinedClickable(
+                                    onClick = { onOpen(project) },
+                                    onLongClick = { menuFor = project },
+                                )
+                                .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = project.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Palette.Ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${formatDuration(project.durationMs())} · " +
+                                        formatRelative(project.updatedAt),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Palette.Muted,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { menuFor = project },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.MoreVert,
+                                    contentDescription = "更多操作",
+                                    tint = Palette.Muted,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = menuFor?.id == project.id,
+                            onDismissRequest = { menuFor = null },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("重命名") },
+                                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                                onClick = {
+                                    menuFor = null
+                                    onRename(project)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制") },
+                                leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    menuFor = null
+                                    onDuplicate(project)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导出工程") },
+                                leadingIcon = { Icon(Icons.Filled.FileUpload, contentDescription = null) },
+                                onClick = {
+                                    menuFor = null
+                                    onExport(project)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("删除", color = Palette.Danger) },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.DeleteOutline, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuFor = null
+                                    onDelete(project)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        SheetActionRow(
+            icon = Icons.Filled.DeleteOutline,
+            tint = Palette.Muted,
+            title = "回收站",
+            subtitle = "删除的工程保留 30 天",
+            onClick = onOpenTrash,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TrashSheet(
+    entries: List<TrashEntry>,
+    onDismiss: () -> Unit,
+    onRestore: (TrashEntry) -> Unit,
+    onPurge: (TrashEntry) -> Unit,
+) {
+    var confirmPurge by remember { mutableStateOf<TrashEntry?>(null) }
+    SheetScaffold(onDismiss = onDismiss) {
+        Text(
+            text = "回收站",
+            style = MaterialTheme.typography.titleMedium,
+            color = Palette.Ink,
+        )
+        Text(
+            text = "删除的工程保留 30 天，之后自动清理",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+            modifier = Modifier.padding(top = 3.dp, bottom = 8.dp),
+        )
+        if (entries.isEmpty()) {
+            Text(
+                text = "回收站是空的",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(vertical = 16.dp),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(entries, key = { it.id }) { entry ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable { onOpen(project) }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                text = project.name,
+                                text = entry.project.name,
                                 style = MaterialTheme.typography.titleSmall,
                                 color = Palette.Ink,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${formatDuration(project.durationMs())} · " +
-                                    formatRelative(project.updatedAt),
+                                text = "删除于 ${formatRelative(entry.deletedAt)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Palette.Muted,
                             )
                         }
                         Text(
-                            text = "复制",
+                            text = "恢复",
                             style = MaterialTheme.typography.labelMedium,
                             color = Palette.Accent,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable { onDuplicate(project) }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .clickable { onRestore(entry) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
-                        Icon(
-                            imageVector = Icons.Filled.ChevronRight,
-                            contentDescription = null,
-                            tint = Palette.Muted.copy(alpha = 0.6f),
-                            modifier = Modifier.size(18.dp),
+                        Text(
+                            text = "彻底删除",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Palette.Danger,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { confirmPurge = entry }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
                 }
             }
         }
+    }
+    confirmPurge?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { confirmPurge = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("彻底删除工程") },
+            text = { Text("「${entry.project.name}」及其素材将被永久删除，无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmPurge = null
+                    onPurge(entry)
+                }) { Text("彻底删除", color = Palette.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPurge = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
     }
 }
 

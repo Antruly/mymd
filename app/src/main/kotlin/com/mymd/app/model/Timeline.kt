@@ -447,10 +447,11 @@ fun Track.reflow(): Track {
 /** Reflows every track after a structural edit. */
 fun Project.reflowTracks(): Project = copy(tracks = tracks.map { it.reflow() })
 
-/** Stable JSON for `projects/<id>.json`; round-trips through [decode]. */
+/** Stable JSON for `projects/<id>/project.json`; round-trips through [decode]. */
 object TimelineJson {
 
-    private const val VERSION = 1
+    /** On-disk schema version; readers migrate older files (§17). */
+    const val VERSION = 1
 
     fun encode(project: Project): String {
         val root = JSONObject()

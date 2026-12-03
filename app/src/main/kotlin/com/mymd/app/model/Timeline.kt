@@ -1,5 +1,9 @@
 package com.mymd.app.model
 
+import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportResolution
+import com.mymd.app.edit.ExportSettings
+import com.mymd.app.edit.normalized
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToLong
@@ -34,6 +38,8 @@ data class Project(
     val previewRatio: Float = 0.45f,
     /** Pause playback while the ruler is being scrubbed (SPEC §4.3). */
     val pauseOnScrub: Boolean = true,
+    /** Last export preset chosen for this project (SPEC §13.1, issue #21). */
+    val exportSettings: ExportSettings = ExportSettings(),
 )
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
@@ -447,6 +453,15 @@ object TimelineJson {
         root.put("rippleDelete", project.rippleDelete)
         root.put("previewRatio", project.previewRatio.toDouble())
         root.put("pauseOnScrub", project.pauseOnScrub)
+        root.put("exportSettings", JSONObject().apply {
+            val settings = project.exportSettings
+            put("resolution", settings.resolution.name)
+            put("fps", settings.fps)
+            put("codec", settings.codec.name)
+            put("bitrateMbps", settings.bitrateMbps)
+            put("audioKbps", settings.audioKbps)
+            put("name", settings.name)
+        })
         root.put("tracks", JSONArray().apply {
             project.tracks.forEach { track ->
                 put(JSONObject().apply {
@@ -501,8 +516,28 @@ object TimelineJson {
             previewRatio = root.optDouble("previewRatio", 0.45).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(0.30f, 0.70f) else 0.45f },
             pauseOnScrub = root.optBoolean("pauseOnScrub", true),
+            exportSettings = decodeExportSettings(root.optJSONObject("exportSettings")),
         )
     }.getOrNull()
+
+    /** Old projects have no `exportSettings`; they get the defaults. */
+    private fun decodeExportSettings(json: JSONObject?): ExportSettings {
+        if (json == null) return ExportSettings()
+        return ExportSettings(
+            resolution = runCatching {
+                ExportResolution.valueOf(
+                    json.optString("resolution", ExportResolution.P1080.name),
+                )
+            }.getOrDefault(ExportResolution.P1080),
+            fps = json.optInt("fps", 30),
+            codec = runCatching {
+                ExportCodec.valueOf(json.optString("codec", ExportCodec.H264.name))
+            }.getOrDefault(ExportCodec.H264),
+            bitrateMbps = json.optInt("bitrateMbps", 8),
+            audioKbps = json.optInt("audioKbps", 192),
+            name = json.optString("name", ""),
+        ).normalized()
+    }
 
     private fun encodeClip(clip: Clip): JSONObject = JSONObject().apply {
         put("id", clip.id)

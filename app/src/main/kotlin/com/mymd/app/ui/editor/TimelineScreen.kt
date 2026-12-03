@@ -1,7 +1,9 @@
 package com.mymd.app.ui.editor
 
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.media.MediaCodecList
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -10,9 +12,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,6 +46,8 @@ import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -83,9 +89,19 @@ import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.edit.EditPlan
+import com.mymd.app.edit.EXPORT_AUDIO_OPTIONS
+import com.mymd.app.edit.EXPORT_BITRATE_OPTIONS
+import com.mymd.app.edit.EXPORT_FPS_OPTIONS
+import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportResolution
+import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.TimelineExporter
+import com.mymd.app.edit.estimateBytes
+import com.mymd.app.edit.normalized
+import com.mymd.app.edit.targetSize
+import com.mymd.app.edit.videoBitrateKbps
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
@@ -131,6 +147,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToLong
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -164,6 +181,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var longPressClip by remember { mutableStateOf<Clip?>(null) }
     var export by remember { mutableStateOf<ExportState?>(null) }
     var exportResult by remember { mutableStateOf<TimelineExportResult?>(null) }
+    var exportSheet by remember { mutableStateOf(false) }
+    // Immutable capability probe; drives the HEVC option and its fallback.
+    val hevcSupported = remember { isHevcEncodingSupported() }
     var extracting by remember { mutableStateOf(false) }
     val trimShake = remember { Animatable(0f) }
     val history = remember { TimelineHistory(limit = 50) }
@@ -433,19 +453,44 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         }
     }
 
-    fun startExport() {
+    /** Opens the preset sheet, checking exportability first. */
+    fun openExportSheet() {
         val current = project ?: return
         if (export?.running == true) return
         if (current.videoClips().isEmpty()) {
             scope.launch { snackbarHostState.showSnackbar("先添加至少一个视频片段") }
             return
         }
+        exportSheet = true
+    }
+
+    /**
+     * Runs the export with [settings]: HEVC falls back to H.264 on devices
+     * without an encoder, the choice is persisted on the project and in shared
+     * preferences (the next project's default), then ffmpeg runs single-pass.
+     */
+    fun startExport(settings: ExportSettings) {
+        val current = project ?: return
+        if (export?.running == true) return
+        if (current.videoClips().isEmpty()) {
+            scope.launch { snackbarHostState.showSnackbar("先添加至少一个视频片段") }
+            return
+        }
+        val actual = if (settings.codec == ExportCodec.HEVC && !hevcSupported) {
+            settings.copy(codec = ExportCodec.H264)
+        } else {
+            settings.normalized()
+        }
+        exportSheet = false
+        saveExportPrefs(context, actual)
+        // Autosave already watches the project, so the preset persists with it.
+        project = current.copy(exportSettings = actual)
         playback.pause()
         export = ExportState(running = true, fraction = 0f, label = "正在导出")
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    exporter.export(current, onProgress = { fraction ->
+                    exporter.export(current, actual, onProgress = { fraction ->
                         export = ExportState(true, fraction, "正在导出")
                     })
                 }.getOrElse {
@@ -738,7 +783,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                 }
                                 appState.back()
                             },
-                            onExport = { startExport() },
+                            onExport = { openExportSheet() },
                             exportEnabled = export?.running != true,
                         )
                     },
@@ -760,7 +805,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                             }
                             appState.back()
                         },
-                        onExport = { startExport() },
+                        onExport = { openExportSheet() },
                         exportEnabled = export?.running != true,
                     )
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -1062,6 +1107,29 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     trimDialog = null
                 }
             },
+        )
+    }
+
+    if (exportSheet && current != null) {
+        // A project that never chose a preset (old file or fresh) starts from
+        // the last settings used anywhere in the app (issue #21).
+        val stored = current.exportSettings
+        val remembered = if (stored == ExportSettings()) {
+            loadExportPrefs(context) ?: stored
+        } else {
+            stored
+        }
+        val initial = if (!hevcSupported && remembered.codec == ExportCodec.HEVC) {
+            remembered.copy(codec = ExportCodec.H264)
+        } else {
+            remembered
+        }
+        ExportSheet(
+            project = current,
+            initial = initial,
+            hevcSupported = hevcSupported,
+            onDismiss = { exportSheet = false },
+            onStart = { startExport(it) },
         )
     }
 
@@ -1844,4 +1912,226 @@ private fun trackKindOf(clip: Clip): TrackKind = when {
     clip.text != null -> TrackKind.TEXT
     clip.isStickerClip() -> TrackKind.STICKER
     else -> TrackKind.VIDEO
+}
+
+/** Last export preset used anywhere; new projects open the sheet with it. */
+private const val EXPORT_PREFS = "export_prefs"
+
+private fun loadExportPrefs(context: Context): ExportSettings? {
+    val prefs = context.applicationContext
+        .getSharedPreferences(EXPORT_PREFS, Context.MODE_PRIVATE)
+    if (!prefs.contains("resolution")) return null
+    return ExportSettings(
+        resolution = runCatching {
+            ExportResolution.valueOf(prefs.getString("resolution", "")!!)
+        }.getOrDefault(ExportResolution.P1080),
+        fps = prefs.getInt("fps", 30),
+        codec = runCatching {
+            ExportCodec.valueOf(prefs.getString("codec", "")!!)
+        }.getOrDefault(ExportCodec.H264),
+        bitrateMbps = prefs.getInt("bitrateMbps", 8),
+        audioKbps = prefs.getInt("audioKbps", 192),
+    ).normalized()
+}
+
+private fun saveExportPrefs(context: Context, settings: ExportSettings) {
+    context.applicationContext
+        .getSharedPreferences(EXPORT_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .putString("resolution", settings.resolution.name)
+        .putInt("fps", settings.fps)
+        .putString("codec", settings.codec.name)
+        .putInt("bitrateMbps", settings.bitrateMbps)
+        .putInt("audioKbps", settings.audioKbps)
+        .apply()
+}
+
+/** True when the device exposes an HEVC encoder; otherwise HEVC falls back. */
+private fun isHevcEncodingSupported(): Boolean = runCatching {
+    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+        info.isEncoder &&
+            info.supportedTypes.any { it.equals(ExportCodec.HEVC.mime, ignoreCase = true) }
+    }
+}.getOrDefault(false)
+
+/**
+ * Export preset sheet (SPEC §13.1): resolution, frame rate, codec, video
+ * bitrate and audio bitrate capsules plus an editable file name and a size
+ * estimate. Everything is written back to `Project.exportSettings` on start.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExportSheet(
+    project: Project,
+    initial: ExportSettings,
+    hevcSupported: Boolean,
+    onDismiss: () -> Unit,
+    onStart: (ExportSettings) -> Unit,
+) {
+    var settings by remember(project.id) { mutableStateOf(initial.normalized()) }
+    val durationMs = project.durationMs()
+    val hasAudio = project.tracks.any { track ->
+        (track.kind == TrackKind.VIDEO || track.kind == TrackKind.AUDIO) &&
+            track.clips.isNotEmpty() && !track.muted
+    }
+    // Auto bitrate needs the project to resolve; estimate with the same value
+    // the exporter will use instead of the generic fallback.
+    val estimateBytes = if (settings.bitrateMbps == 0) {
+        val kbps = settings.videoBitrateKbps(project).toLong() +
+            if (hasAudio) settings.audioKbps.toLong() else 0L
+        kbps * durationMs / 8L
+    } else {
+        settings.estimateBytes(durationMs, hasAudio)
+    }
+    val (outWidth, outHeight) = settings.targetSize(project.width, project.height)
+    val estimateMb = estimateBytes / (1024.0 * 1024.0)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Palette.SurfaceHi,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                "导出",
+                style = MaterialTheme.typography.titleLarge,
+                color = Palette.Ink,
+            )
+            Text(
+                "$outWidth×$outHeight · ${formatDuration(durationMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+
+            ExportOptionRow(
+                label = "分辨率",
+                options = ExportResolution.entries.map { it.label to it },
+                selected = settings.resolution,
+                onSelect = { settings = settings.copy(resolution = it) },
+            )
+            ExportOptionRow(
+                label = "帧率",
+                options = EXPORT_FPS_OPTIONS.map { value ->
+                    (if (value == 0) "原始" else value.toString()) to value
+                },
+                selected = settings.fps,
+                onSelect = { settings = settings.copy(fps = it) },
+            )
+            ExportOptionRow(
+                label = "编码",
+                options = listOf(
+                    "H.264" to ExportCodec.H264,
+                    (if (hevcSupported) "HEVC" else "HEVC（不支持）") to ExportCodec.HEVC,
+                ),
+                selected = settings.codec,
+                enabled = { it != ExportCodec.HEVC || hevcSupported },
+                onSelect = { settings = settings.copy(codec = it) },
+            )
+            ExportOptionRow(
+                label = "码率",
+                options = EXPORT_BITRATE_OPTIONS.map { value ->
+                    (if (value == 0) "自动" else "$value Mbps") to value
+                },
+                selected = settings.bitrateMbps,
+                onSelect = { settings = settings.copy(bitrateMbps = it) },
+            )
+            ExportOptionRow(
+                label = "音频",
+                options = EXPORT_AUDIO_OPTIONS.map { "$it kbps" to it },
+                selected = settings.audioKbps,
+                onSelect = { settings = settings.copy(audioKbps = it) },
+            )
+
+            OutlinedTextField(
+                value = settings.name,
+                onValueChange = { settings = settings.copy(name = it) },
+                singleLine = true,
+                label = { Text("文件名") },
+                placeholder = { Text(project.name) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Palette.Ink,
+                    unfocusedTextColor = Palette.Ink,
+                    focusedBorderColor = Palette.Accent,
+                    unfocusedBorderColor = Palette.Line,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Text(
+                "预估 ≈ ${String.format(Locale.US, "%.1f", estimateMb)} MB",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.Accent2,
+            )
+
+            Button(
+                onClick = { onStart(settings) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Palette.Accent,
+                    contentColor = Palette.OnAccent,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("开始导出")
+            }
+        }
+    }
+}
+
+/** One `label` + horizontally scrollable capsule choices. */
+@Composable
+private fun <T> ExportOptionRow(
+    label: String,
+    options: List<Pair<String, T>>,
+    selected: T,
+    enabled: (T) -> Boolean = { true },
+    onSelect: (T) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = Palette.Muted,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            options.forEach { (text, value) ->
+                val active = value == selected
+                val clickable = enabled(value)
+                val shape = RoundedCornerShape(999.dp)
+                Box(
+                    modifier = Modifier
+                        .clip(shape)
+                        .background(if (active) Palette.Accent else Palette.Surface)
+                        .border(
+                            width = 1.dp,
+                            color = if (active) Palette.Accent else Palette.Line,
+                            shape = shape,
+                        )
+                        .clickable(enabled = clickable) { onSelect(value) }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when {
+                            !clickable -> Palette.Muted.copy(alpha = 0.5f)
+                            active -> Palette.OnAccent
+                            else -> Palette.Ink
+                        },
+                    )
+                }
+            }
+        }
+    }
 }

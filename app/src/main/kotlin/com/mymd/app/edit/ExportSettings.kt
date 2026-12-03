@@ -1,0 +1,106 @@
+package com.mymd.app.edit
+
+import com.mymd.app.model.Project
+import kotlin.math.roundToInt
+
+/** Output short side; `null` means "keep the project size" (SPEC §13.1). */
+enum class ExportResolution(val label: String, val shortSide: Int?) {
+    ORIGINAL("原始", null),
+    P1080("1080p", 1080),
+    P720("720p", 720),
+    P480("480p", 480),
+}
+
+/** Encoder family. [mime] is what `MediaCodecList` advertises for support checks. */
+enum class ExportCodec(val mime: String) {
+    H264("video/avc"),
+    HEVC("video/hevc"),
+}
+
+/** Frame rates offered by the export sheet; `0` keeps the project frame rate. */
+val EXPORT_FPS_OPTIONS = listOf(0, 24, 30, 60)
+
+/** Video bitrates in Mbps; `0` lets [ExportSettings.videoBitrateKbps] pick one. */
+val EXPORT_BITRATE_OPTIONS = listOf(0, 4, 8, 16)
+
+/** Audio bitrates in kbps (SPEC §13.1). */
+val EXPORT_AUDIO_OPTIONS = listOf(128, 192, 256)
+
+/**
+ * One export configuration, persisted on the project and reused as the
+ * default for new projects. `fps == 0` and `bitrateMbps == 0` mean "keep the
+ * project fps" and "auto" respectively.
+ */
+data class ExportSettings(
+    val resolution: ExportResolution = ExportResolution.P1080,
+    val fps: Int = 30,
+    val codec: ExportCodec = ExportCodec.H264,
+    val bitrateMbps: Int = 8,
+    val audioKbps: Int = 192,
+    val name: String = "",
+)
+
+/** Clamps loaded values to the options the sheet actually offers. */
+fun ExportSettings.normalized(): ExportSettings = copy(
+    fps = if (fps in EXPORT_FPS_OPTIONS) fps else 30,
+    bitrateMbps = if (bitrateMbps in EXPORT_BITRATE_OPTIONS) bitrateMbps else 8,
+    audioKbps = if (audioKbps in EXPORT_AUDIO_OPTIONS) audioKbps else 192,
+)
+
+/** Frame rate written to `-r`; the project fps when [fps] is `0`. */
+fun ExportSettings.effectiveFps(project: Project): Int =
+    if (fps > 0) fps else project.fps.coerceIn(1, 120)
+
+/**
+ * Output size for [projectWidth] x [projectHeight]. The requested preset sets
+ * the *short* side so portrait and landscape projects both downscale the same
+ * way, and the long side follows the project aspect ratio. The result never
+ * upscales: a 720p project exported as 1080p stays 720p.
+ */
+fun ExportSettings.targetSize(projectWidth: Int, projectHeight: Int): Pair<Int, Int> {
+    val width = projectWidth.coerceAtLeast(2)
+    val height = projectHeight.coerceAtLeast(2)
+    val shortSide = minOf(width, height)
+    val requested = resolution.shortSide
+    if (requested == null || requested >= shortSide) return width to height
+    val scale = requested.toDouble() / shortSide
+    return evenRound(width * scale) to evenRound(height * scale)
+}
+
+/** Rounds to the nearest even value (yuv420p needs even dimensions). */
+private fun evenRound(value: Double): Int =
+    ((value / 2.0).roundToInt() * 2).coerceAtLeast(2)
+
+/**
+ * Encoder bitrate in kbps. An explicit [ExportSettings.bitrateMbps] wins;
+ * `0` (自动) estimates from pixels x fps x 0.09 bits, clamped to 2–20 Mbps.
+ * HEVC gets 70% of the H.264 estimate because it compresses better.
+ */
+fun ExportSettings.videoBitrateKbps(project: Project): Int {
+    if (bitrateMbps > 0) return bitrateMbps * 1000
+    val (width, height) = targetSize(project.width, project.height)
+    val rate = effectiveFps(project)
+    val bitsPerSecond = width.toLong() * height * rate * 0.09
+    // Clamp the H.264 baseline first, then take HEVC's share, so the codec
+    // ratio (~70%) holds even for 4K projects that hit the 20 Mbps ceiling.
+    val baseMbps = (bitsPerSecond / 1_000_000.0).coerceIn(MIN_AUTO_MBPS, MAX_AUTO_MBPS)
+    val codecFactor = if (codec == ExportCodec.HEVC) 0.70 else 1.0
+    return (baseMbps * codecFactor * 1000).roundToInt()
+}
+
+/**
+ * Rough output size in bytes: (video + audio bitrate) x duration. Auto
+ * bitrate without a project falls back to the default 8 Mbps; the sheet
+ * passes the resolved [videoBitrateKbps] instead when it has a project.
+ */
+fun ExportSettings.estimateBytes(durationMs: Long, hasAudio: Boolean): Long {
+    if (durationMs <= 0L) return 0L
+    val videoKbps = if (bitrateMbps > 0) bitrateMbps * 1000 else DEFAULT_AUTO_KBPS
+    val totalKbps = videoKbps.toLong() + if (hasAudio) audioKbps.toLong() else 0L
+    // kbps * ms / 8 == bytes.
+    return totalKbps * durationMs / 8L
+}
+
+private const val MIN_AUTO_MBPS = 2.0
+private const val MAX_AUTO_MBPS = 20.0
+private const val DEFAULT_AUTO_KBPS = 8_000

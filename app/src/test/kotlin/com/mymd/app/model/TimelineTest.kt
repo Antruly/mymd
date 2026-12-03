@@ -1,5 +1,8 @@
 package com.mymd.app.model
 
+import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportResolution
+import com.mymd.app.edit.ExportSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -198,6 +201,39 @@ class TimelineTest {
         assertEquals(true, decoded.snapEnabled)
         assertEquals(0.45f, decoded.previewRatio, 0.001f)
         assertEquals(true, decoded.pauseOnScrub)
+        // Projects written before issue #21 get the preset defaults.
+        assertEquals(ExportSettings(), decoded.exportSettings)
+    }
+
+    @Test
+    fun exportSettingsRoundTripThroughJson() {
+        val settings = ExportSettings(
+            resolution = ExportResolution.P720,
+            fps = 60,
+            codec = ExportCodec.HEVC,
+            bitrateMbps = 16,
+            audioKbps = 256,
+            name = "成片",
+        )
+        val p = project(Track("v", TrackKind.VIDEO, listOf(videoClip("a", 0))))
+            .copy(exportSettings = settings)
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+
+        assertEquals(settings, decoded.exportSettings)
+    }
+
+    @Test
+    fun unsupportedStoredExportValuesAreNormalized() {
+        val json = """{"version":1,"id":"p","name":"旧","createdAt":0,"updatedAt":0,""" +
+            """"tracks":[],"exportSettings":{"resolution":"P480","fps":45,"codec":"HEVC",""" +
+            """"bitrateMbps":7,"audioKbps":999,"name":""}}"""
+        val settings = TimelineJson.decode(json)!!.exportSettings
+
+        assertEquals(ExportResolution.P480, settings.resolution)
+        assertEquals(30, settings.fps)
+        assertEquals(ExportCodec.HEVC, settings.codec)
+        assertEquals(8, settings.bitrateMbps)
+        assertEquals(192, settings.audioKbps)
     }
 
     @Test

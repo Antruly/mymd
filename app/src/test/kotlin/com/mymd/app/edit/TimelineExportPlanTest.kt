@@ -329,6 +329,110 @@ class TimelineExportPlanTest {
         )
         val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
         assertTrue(filter.contains("concat=n=1:v=1:a=1[vcat][acat]"))
-        assertTrue(filter.endsWith("[vcat][acat]"))
+        // The overlay/output chain follows the concat inside the same graph.
+        assertTrue(filter.endsWith("[vout]"))
+    }
+
+    @Test
+    fun exportStageMapsResolutionFpsAndBitrateToFfmpeg() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        ).copy(width = 1080, height = 1920)
+        val settings = ExportSettings(
+            resolution = ExportResolution.P1080,
+            fps = 30,
+            codec = ExportCodec.H264,
+            bitrateMbps = 8,
+            audioKbps = 192,
+        )
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            settings = settings,
+        )
+        val filter = filterOf(args)
+
+        assertTrue(filter.contains("scale=1080:1920:force_original_aspect_ratio=decrease"))
+        assertTrue(filter.contains("pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"))
+        assertTrue(args.contains("-map"))
+        assertTrue(args.contains("[vout]"))
+        assertTrue(args.containsAll(listOf("-c:v", "libx264")))
+        assertTrue(args.containsAll(listOf("-b:v", "8M")))
+        assertTrue(args.containsAll(listOf("-r", "30")))
+        assertTrue(args.containsAll(listOf("-b:a", "192k")))
+        assertTrue(args.containsAll(listOf("-movflags", "+faststart")))
+    }
+
+    @Test
+    fun hevcPresetPicksTheHevcEncoder() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        ).copy(width = 1080, height = 1920)
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            settings = ExportSettings(codec = ExportCodec.HEVC, bitrateMbps = 8),
+        )
+
+        assertTrue(args.containsAll(listOf("-c:v", "hevc")))
+        assertTrue(args.containsAll(listOf("-b:v", "8M")))
+    }
+
+    @Test
+    fun p720PresetScalesTheOutputDownWithoutUpscaling() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        ).copy(width = 1080, height = 1920)
+        val filter = filterOf(
+            TimelineExportPlan.build(
+                project,
+                "/out.mp4",
+                emptyMap(),
+                "",
+                settings = ExportSettings(resolution = ExportResolution.P720),
+            ),
+        )
+
+        assertTrue(filter.contains("scale=720:1280:force_original_aspect_ratio=decrease"))
+    }
+
+    @Test
+    fun autoBitrateWritesAComputedKiloBitrate() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        ).copy(width = 1080, height = 1920)
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            settings = ExportSettings(bitrateMbps = 0),
+        )
+        val bitrate = args[args.indexOf("-b:v") + 1]
+
+        assertTrue(bitrate.endsWith("k"))
+        assertTrue(bitrate.removeSuffix("k").toInt() in 2_000..20_000)
+    }
+
+    @Test
+    fun originalFpsOmitsTheOutputRateOption() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        )
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            settings = ExportSettings(fps = 0),
+        )
+
+        assertTrue(!args.contains("-r"))
+        // The concat chain still runs at the project frame rate.
+        assertTrue(filterOf(args).contains("fps=30"))
     }
 }

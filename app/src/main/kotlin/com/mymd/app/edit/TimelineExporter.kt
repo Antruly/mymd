@@ -41,6 +41,8 @@ object TimelineExportPlan {
         clipFonts: Map<String, String> = emptyMap(),
         /** Rasterised PNGs for built-in stickers, keyed by clip id. */
         stickerImages: Map<String, String> = emptyMap(),
+        /** Output preset from the export sheet (SPEC §13.1). */
+        settings: ExportSettings = ExportSettings(),
     ): List<String> {
         require(output.isNotBlank()) { "output must not be blank" }
         val video = project.videoClips()
@@ -155,18 +157,42 @@ object TimelineExportPlan {
             current = next
         }
 
+        // Output stage: fit the composited frame into the preset size and pad
+        // any difference black. targetSize keeps the project aspect ratio, so
+        // the pad is normally zero; it is there for odd/rounded dimensions.
+        // This stays inside the same filter_complex because ffmpeg refuses a
+        // -vf on a stream that already comes from a complex filtergraph.
+        val (outWidth, outHeight) = settings.targetSize(project.width, project.height)
+        graph.append(
+            "[$current]scale=$outWidth:$outHeight:force_original_aspect_ratio=decrease," +
+                "pad=$outWidth:$outHeight:(ow-iw)/2:(oh-ih)/2:color=black," +
+                "setsar=1,format=yuv420p[vout];",
+        )
+
         val filter = graph.toString().trimEnd(';')
+        val videoCodec = when (settings.codec) {
+            ExportCodec.H264 -> "libx264"
+            ExportCodec.HEVC -> "hevc"
+        }
+        val videoBitrate = if (settings.bitrateMbps > 0) {
+            "${settings.bitrateMbps}M"
+        } else {
+            "${settings.videoBitrateKbps(project)}k"
+        }
         val args = mutableListOf<String>()
         args += inputs
-        args += listOf("-filter_complex", filter, "-map", "[$current]", "-map", "[acat]")
+        args += listOf("-filter_complex", filter, "-map", "[vout]", "-map", "[acat]")
         args += listOf(
-            "-c:v", "libx264",
+            "-c:v", videoCodec,
             "-preset", "veryfast",
-            "-crf", "21",
+            "-b:v", videoBitrate,
             "-pix_fmt", "yuv420p",
-            "-r", project.fps.toString(),
+        )
+        // 0 keeps the project frame rate; the concat chain already normalised it.
+        if (settings.fps > 0) args += listOf("-r", settings.fps.toString())
+        args += listOf(
             "-c:a", "aac",
-            "-b:a", "192k",
+            "-b:a", "${settings.audioKbps}k",
             "-movflags", "+faststart",
             output,
         )
@@ -310,7 +336,14 @@ object TimelineExportPlan {
 }
 
 /** Outcome of a timeline export; [file] is set only when [ok]. */
-data class TimelineExportResult(val ok: Boolean, val file: File?, val error: String?)
+data class TimelineExportResult(
+    val ok: Boolean,
+    val file: File?,
+    val error: String?,
+    /** Actual picture size written, 0 when nothing was produced. */
+    val width: Int = 0,
+    val height: Int = 0,
+)
 
 /**
  * Runs [TimelineExportPlan] for a project into `media/videos`. Blocking, so
@@ -321,6 +354,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
 
     fun export(
         project: Project,
+        settings: ExportSettings = ExportSettings(),
         onProgress: (Float) -> Unit = {},
         outputDir: File = AppDirs.videos,
     ): TimelineExportResult {
@@ -348,7 +382,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         val stamp = System.currentTimeMillis()
         val textFiles = HashMap<String, String>()
         val tempFiles = mutableListOf<File>()
-        val output = uniqueOutput(outputDir, project.name, stamp)
+        val output = uniqueOutput(outputDir, settings.name, project.name, stamp)
         try {
             textClips.forEach { clip ->
                 val file = File(AppDirs.work, "tl-text-${clip.id}-$stamp.txt")
@@ -402,6 +436,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 imageSources = images,
                 clipFonts = clipFonts,
                 stickerImages = stickerImages,
+                settings = settings,
             )
             val expected = project.durationMs()
             val result = editor.run(args, expected, onProgress)
@@ -416,7 +451,11 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 output.delete()
                 return TimelineExportResult(false, null, "导出失败，请重试")
             }
-            return TimelineExportResult(true, output, null)
+            // Report what was actually written; the plan may have capped the
+            // requested preset at the project's own size (no upscaling).
+            val (actualWidth, actualHeight) = videoSize(output)
+                ?: settings.targetSize(project.width, project.height)
+            return TimelineExportResult(true, output, null, actualWidth, actualHeight)
         } catch (t: Throwable) {
             output.delete()
             return TimelineExportResult(false, null, "导出失败，请重试")
@@ -459,9 +498,39 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         }
     }
 
-    private fun uniqueOutput(dir: File, name: String, stamp: Long): File {
+    /** Decoded picture size of [file], or null when the container has none. */
+    private fun videoSize(file: File): Pair<Int, Int>? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull()
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull()
+            if (width != null && height != null && width > 0 && height > 0) {
+                width to height
+            } else {
+                null
+            }
+        } catch (e: RuntimeException) {
+            null
+        } catch (e: java.io.IOException) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun uniqueOutput(dir: File, requestedName: String, projectName: String, stamp: Long): File {
         val stampText = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(stamp))
-        val clean = name.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "工程" }
+        val requested = requestedName.trim().ifBlank { projectName }
+        val clean = requested
+            .replace(Regex("""[\\/:*?"<>|]"""), "_")
+            .trim()
+            .removeSuffix(".mp4")
+            .removeSuffix(".MP4")
+            .trim()
+            .ifBlank { "工程" }
         var candidate = File(dir, "$clean-$stampText.mp4")
         var counter = 1
         while (candidate.exists()) {

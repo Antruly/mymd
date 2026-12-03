@@ -15,6 +15,8 @@ sealed interface Screen {
     data class PhotoViewer(val items: List<MediaItem>, val startIndex: Int) : Screen
     data class Player(val item: MediaItem) : Screen
     data class VaultPlayer(val entry: VaultEntry) : Screen
+    data class VaultPhoto(val entry: VaultEntry) : Screen
+    data object VaultTrash : Screen
     data class Trim(val item: MediaItem) : Screen
     data class Mosaic(val item: MediaItem) : Screen
     data class PhotoEditor(val item: MediaItem) : Screen

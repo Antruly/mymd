@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Palette
@@ -47,6 +48,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -95,7 +97,6 @@ fun SettingsScreen(
 
     var taps by remember { mutableIntStateOf(0) }
     var firstTapAt by remember { mutableLongStateOf(0L) }
-    var keyExportText by remember { mutableStateOf<String?>(null) }
     var themeDialog by remember { mutableStateOf(false) }
 
 
@@ -171,6 +172,16 @@ fun SettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val vaultUi = remember { com.mymd.app.data.VaultUiPrefs(context) }
+                val vaultHidden by vaultUi.hidden.collectAsState()
+                if (!vaultHidden) {
+                    SettingRow(
+                        icon = Icons.Filled.Lock,
+                        title = "保险箱",
+                        value = "加密存储 · 密钥 + 密码",
+                        onClick = { state.go(Screen.Vault) },
+                    )
+                }
                 SettingRow(
                     icon = Icons.Filled.Palette,
                     title = "外观",
@@ -197,19 +208,6 @@ fun SettingsScreen(
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 )
                 Spacer(Modifier.height(4.dp))
-                SettingRow(
-                    icon = Icons.Filled.Key,
-                    title = "导出密钥",
-                    value = "保存为文件或分享到其它应用",
-                    onClick = {
-                        val text = store.exportKeyText()
-                        if (text == null) {
-                            scope.launch { snackbarHostState.showSnackbar("未加载密钥") }
-                        } else {
-                            keyExportText = text
-                        }
-                    },
-                )
                 SettingRow(
                     icon = Icons.Filled.Info,
                     title = "关于",
@@ -240,13 +238,7 @@ fun SettingsScreen(
         }
     }
 
-    keyExportText?.let { text ->
-        KeyExportDialog(
-            text = text,
-            snackbarHostState = snackbarHostState,
-            onDismiss = { keyExportText = null },
-        )
-    }
+
 
     if (themeDialog) {
         ThemeDialog(

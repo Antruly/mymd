@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Photo
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.BottomSheetDefaults
@@ -58,6 +59,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -156,6 +158,9 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var sourceSheet by remember { mutableStateOf(false) }
     var actionItem by remember { mutableStateOf<MediaItem?>(null) }
     var quickItem by remember { mutableStateOf<MediaItem?>(null) }
+    val vaultUi = remember { com.mymd.app.data.VaultUiPrefs(context) }
+    val vaultHidden by vaultUi.hidden.collectAsState()
+    val vaultVisible = !vaultHidden
     var tool by remember { mutableStateOf<Tool?>(null) }
 
     suspend fun refresh() {
@@ -496,6 +501,24 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 quickItem = null
                 extract(item)
             },
+            onAddToVault = if (vaultVisible) {
+                {
+                    val target = item
+                    quickItem = null
+                    scope.launch {
+                        val added = runCatching {
+                            vaultStore.add(target.file, target.isVideo, null) { }
+                        }.isSuccess
+                        if (added) {
+                            runCatching { repository.delete(target) }
+                            refresh()
+                            snackbarHostState.showSnackbar("已加密存入保险箱")
+                        } else {
+                            snackbarHostState.showSnackbar("存入失败，请先在保险箱解锁")
+                        }
+                    }
+                }
+            } else null,
         )
     }
 
@@ -1209,6 +1232,7 @@ private fun QuickActionSheet(
     onTrim: () -> Unit,
     onMosaic: () -> Unit,
     onExtract: () -> Unit,
+    onAddToVault: (() -> Unit)?,
 ) {
     SheetScaffold(onDismiss = onDismiss) {
         Text(
@@ -1231,6 +1255,9 @@ private fun QuickActionSheet(
             SheetActionRow(Icons.Filled.AudioFile, Palette.Audio, "提取音频", onClick = onExtract)
         } else {
             SheetActionRow(Icons.Filled.BlurOn, Palette.Vault, "打码贴纸", onClick = onMosaic)
+        }
+        onAddToVault?.let {
+            SheetActionRow(Icons.Filled.Lock, Palette.Vault, "添加到保险箱", onClick = it)
         }
     }
 }

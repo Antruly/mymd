@@ -51,6 +51,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
@@ -306,6 +307,9 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var entries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
     var folders by remember { mutableStateOf<List<VaultFolder>>(emptyList()) }
     var currentFolderId by remember { mutableStateOf<String?>(null) }
+    var trashedCount by remember { mutableIntStateOf(0) }
+    val vaultUi = remember { com.mymd.app.data.VaultUiPrefs(context) }
+    val entryHidden by vaultUi.hidden.collectAsState()
     val thumbnails = remember { VaultThumbnailCache() }
 
     // One-time post-creation export dialog.
@@ -339,6 +343,11 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var awaitingPicker by remember { mutableStateOf(false) }
 
     suspend fun refresh() {
+        // Blobs without an index row can appear after an interrupted import or
+        // an index restore; re-attach them instead of losing data.
+        val recovered = runCatching { store.recoverOrphans() }.getOrDefault(0)
+        if (recovered > 0) snackbarHostState.showSnackbar("已恢复 $recovered 个未索引的加密文件")
+        trashedCount = runCatching { store.trashedEntries().size }.getOrDefault(0)
         val loadedFolders = runCatching { store.folders() }.getOrDefault(emptyList())
         val loadedEntries = runCatching { store.entries() }.getOrDefault(emptyList())
         folders = loadedFolders
@@ -710,6 +719,10 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                 )
                 else -> UnlockedVaultContent(
                     store = store,
+                    entryHidden = entryHidden,
+                    onToggleHidden = { vaultUi.setHidden(!entryHidden) },
+                    trashCount = trashedCount,
+                    onOpenTrash = { state.go(Screen.VaultTrash) },
                     folders = folders,
                     entries = entries,
                     currentFolderId = currentFolderId,
@@ -735,7 +748,10 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                             keyExportText = text
                         }
                     },
-                    onOpenEntry = { entry -> state.go(Screen.VaultPlayer(entry)) },
+                    onOpenEntry = { entry ->
+                        if (entry.isVideo) state.go(Screen.VaultPlayer(entry))
+                        else state.go(Screen.VaultPhoto(entry))
+                    },
                     onMoveEntry = { pendingMove = it },
                     onMoveOutEntry = { pendingMoveOut = it },
                     onDeleteEntry = { pendingDelete = it },
@@ -1321,6 +1337,10 @@ private fun LockedVaultContent(
 @Composable
 private fun UnlockedVaultContent(
     store: VaultStore,
+    entryHidden: Boolean,
+    onToggleHidden: () -> Unit,
+    trashCount: Int,
+    onOpenTrash: () -> Unit,
     folders: List<VaultFolder>,
     entries: List<VaultEntry>,
     currentFolderId: String?,
@@ -1354,6 +1374,10 @@ private fun UnlockedVaultContent(
                 onBackup = onBackup,
                 onImportBackup = onImportBackup,
                 onExportKey = onExportKey,
+                onOpenTrash = onOpenTrash,
+                trashCount = trashCount,
+                entryHidden = entryHidden,
+                onToggleHidden = onToggleHidden,
             )
             if (currentFolder != null) {
                 VaultBreadcrumb(name = currentFolder.name, onRoot = onRoot)
@@ -1445,6 +1469,10 @@ private fun VaultActionBar(
     onBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onExportKey: () -> Unit,
+    onOpenTrash: () -> Unit,
+    trashCount: Int,
+    entryHidden: Boolean,
+    onToggleHidden: () -> Unit,
 ) {
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
@@ -1459,6 +1487,20 @@ private fun VaultActionBar(
         item { ActionTile("备份", Icons.Filled.Backup, onBackup) }
         item { ActionTile("导入备份", Icons.Filled.Restore, onImportBackup) }
         item { ActionTile("导出密钥", Icons.Filled.Key, onExportKey) }
+        item {
+            ActionTile(
+                label = if (entryHidden) "入口已隐藏" else "隐藏入口",
+                icon = if (entryHidden) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                onClick = onToggleHidden,
+            )
+        }
+        item {
+            ActionTile(
+                label = if (trashCount > 0) "回收站 $trashCount" else "回收站",
+                icon = Icons.Filled.Delete,
+                onClick = onOpenTrash,
+            )
+        }
     }
 }
 

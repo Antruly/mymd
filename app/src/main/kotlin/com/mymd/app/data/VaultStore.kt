@@ -227,7 +227,28 @@ class VaultStore(private val context: Context) {
     }
 
     suspend fun entries(): List<VaultEntry> = withContext(Dispatchers.IO) {
-        readIndexLocked().entries
+        val index = readIndexLocked()
+        // Self-heal: an entry pointing at a folder that no longer exists would
+        // otherwise be invisible in every view. Move such orphans to the root.
+        val folderIds = index.folders.map { it.id }.toHashSet()
+        val orphans = index.entries.count { it.folderId != null && it.folderId !in folderIds }
+        if (orphans == 0) {
+            index.entries
+        } else {
+            val fixed = index.entries.map {
+                if (it.folderId != null && it.folderId !in folderIds) it.copy(folderId = null) else it
+            }
+            indexLock.withLock {
+                val (master, kek) = requireKeys()
+                val current = readIndexFromDisk(master, kek)
+                val currentIds = current.folders.map { it.id }.toHashSet()
+                val healed = current.entries.map {
+                    if (it.folderId != null && it.folderId !in currentIds) it.copy(folderId = null) else it
+                }
+                if (healed != current.entries) writeIndex(master, kek, current.copy(entries = healed))
+            }
+            fixed
+        }
     }
 
     /** All folders, or an empty list while locked. */
@@ -415,6 +436,29 @@ class VaultStore(private val context: Context) {
      * never shreds immediately.
      */
     suspend fun deleteEntry(entry: VaultEntry) = trashEntry(entry)
+
+    /**
+     * Decrypts [entry] into memory. Used by the photo viewer; refuses blobs
+     * larger than [maxBytes] so a wrong tap cannot OOM the app.
+     */
+    suspend fun decryptBytes(entry: VaultEntry, maxBytes: Long = 160L * 1024 * 1024): ByteArray =
+        withContext(Dispatchers.IO) {
+            val kek = sessionState?.kek ?: throw IllegalStateException("vault is locked")
+            val blob = blobFor(entry)
+            VaultReader(blob, kek.copyOf()).use { reader ->
+                val size = reader.plainSize
+                if (size <= 0L || size > maxBytes) throw IllegalStateException("文件过大")
+                val out = ByteArray(size.toInt())
+                var pos = 0
+                while (pos < out.size) {
+                    val n = reader.read(pos.toLong(), out, pos, out.size - pos)
+                    if (n < 0) break
+                    pos += n
+                }
+                if (pos != out.size) throw IllegalStateException("文件不完整")
+                out
+            }
+        }
 
     /**
      * Decrypts [entry] into [target] without touching the index. The caller

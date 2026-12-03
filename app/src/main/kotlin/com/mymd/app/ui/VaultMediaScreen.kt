@@ -8,6 +8,11 @@ import android.util.LruCache
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -39,13 +44,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -61,6 +72,7 @@ import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.min
 
 /**
  * Browsable full-screen vault viewer. Portrait hosts a [HorizontalPager] over
@@ -108,6 +120,9 @@ fun VaultMediaScreen(entries: List<VaultEntry>, startIndex: Int, store: VaultSto
     val photos = remember { VaultPhotoCache() }
     // Resume a video where it was when the screen rotated and remounted.
     val positions = remember { HashMap<String, Long>() }
+    // Zoom survives the portrait/landscape branch switch, which disposes the
+    // page composable; it is still cleared when the pager leaves an entry.
+    val zooms = remember { HashMap<String, PhotoZoom>() }
 
     DisposableEffect(Unit) {
         onDispose { photos.evictAll() }
@@ -133,6 +148,7 @@ fun VaultMediaScreen(entries: List<VaultEntry>, startIndex: Int, store: VaultSto
                 photos = photos,
                 startPositionMs = positions[current.blobName] ?: 0L,
                 onPositionChanged = { positions[current.blobName] = it },
+                zooms = zooms,
             )
         }
         return
@@ -156,6 +172,7 @@ fun VaultMediaScreen(entries: List<VaultEntry>, startIndex: Int, store: VaultSto
             photos = photos,
             startPositionMs = positions[entry.blobName] ?: 0L,
             onPositionChanged = { positions[entry.blobName] = it },
+            zooms = zooms,
         )
     }
 }
@@ -170,6 +187,7 @@ private fun MediaPage(
     photos: VaultPhotoCache,
     startPositionMs: Long,
     onPositionChanged: (Long) -> Unit,
+    zooms: MutableMap<String, PhotoZoom>,
 ) {
     when {
         entry.isVideo && current -> VaultVideoPage(
@@ -181,7 +199,15 @@ private fun MediaPage(
             onPositionChanged = onPositionChanged,
         )
         entry.isVideo -> VideoPlaceholder(entry = entry, index = index, total = total)
-        else -> VaultPhotoPage(entry = entry, index = index, total = total, store = store, photos = photos)
+        else -> VaultPhotoPage(
+            entry = entry,
+            index = index,
+            total = total,
+            store = store,
+            photos = photos,
+            current = current,
+            zooms = zooms,
+        )
     }
 }
 
@@ -261,6 +287,8 @@ private fun VaultPhotoPage(
     total: Int,
     store: VaultStore,
     photos: VaultPhotoCache,
+    current: Boolean,
+    zooms: MutableMap<String, PhotoZoom>,
 ) {
     val unlocked by store.unlocked.collectAsState()
     var bitmap by remember(entry.blobName) { mutableStateOf(photos.get(entry.blobName)) }
@@ -302,11 +330,12 @@ private fun VaultPhotoPage(
                 modifier = Modifier.align(Alignment.Center),
             )
 
-            else -> Image(
-                bitmap = image.asImageBitmap(),
+            else -> ZoomableVaultPhoto(
+                bitmap = image,
                 contentDescription = entry.alias,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(),
+                entryKey = entry.blobName,
+                current = current,
+                zooms = zooms,
             )
         }
 
@@ -341,6 +370,171 @@ private fun VaultPhotoPage(
         }
     }
 }
+
+/**
+ * A vault photo that can be pinched (1×–5×), panned and double-tapped inside
+ * the pager. Single-finger gestures stay unconsumed at fit scale so the
+ * [HorizontalPager] still gets its swipes; once zoomed, drags pan the image
+ * and are consumed so the page does not turn.
+ */
+@Composable
+private fun ZoomableVaultPhoto(
+    bitmap: Bitmap,
+    contentDescription: String,
+    entryKey: String,
+    current: Boolean,
+    zooms: MutableMap<String, PhotoZoom>,
+) {
+    // The transform lives in [zooms] so it outlives the composable across the
+    // portrait/landscape branch switch; changing a key restarts [pointerInput]
+    // so gestures always read the latest values.
+    var zoomEntry by remember(entryKey) {
+        mutableStateOf(zooms[entryKey] ?: PhotoZoom(MIN_ZOOM, Offset.Zero))
+    }
+    val zoom = zoomEntry.scale
+    val pan = zoomEntry.offset
+    var viewSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun applyZoom(scale: Float, offset: Offset) {
+        zoomEntry = PhotoZoom(scale, offset)
+        zooms[entryKey] = zoomEntry
+    }
+
+    // Leaving the page re-centres it, so swiping back never restores a stale
+    // pan. Landscape has no pager, so rotating into it keeps the zoom.
+    LaunchedEffect(current) {
+        if (!current) applyZoom(MIN_ZOOM, Offset.Zero)
+    }
+
+    val imageWidth = bitmap.width.toFloat()
+    val imageHeight = bitmap.height.toFloat()
+
+    // The image is laid out by ContentScale.Fit; these limits keep the scaled
+    // image covering the viewport, so it can never be dragged off-screen.
+    fun clampPan(candidate: Offset, atZoom: Float): Offset {
+        val width = viewSize.width
+        val height = viewSize.height
+        if (width == 0 || height == 0) return Offset.Zero
+        val fit = min(width / imageWidth, height / imageHeight)
+        val maxX = ((imageWidth * fit * atZoom - width) / 2f).coerceAtLeast(0f)
+        val maxY = ((imageHeight * fit * atZoom - height) / 2f).coerceAtLeast(0f)
+        return Offset(candidate.x.coerceIn(-maxX, maxX), candidate.y.coerceIn(-maxY, maxY))
+    }
+
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { viewSize = it }
+            .pointerInput(entryKey, bitmap) {
+                val touchSlop = viewConfiguration.touchSlop
+                val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
+                val maxTapDuration = viewConfiguration.longPressTimeoutMillis
+                var lastTapUp = 0L
+                var lastTapPosition = Offset.Zero
+
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val isSecondTap = lastTapUp != 0L &&
+                        down.uptimeMillis - lastTapUp <= doubleTapTimeout &&
+                        (down.position - lastTapPosition).getDistance() <= touchSlop * 2f
+                    var isTap = true
+                    var upTime: Long
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        // Any travel past slop rules out a tap, whether the move
+                        // was ours (pan) or the pager's (swipe).
+                        val downChange = event.changes.firstOrNull { it.id == down.id }
+                        if (downChange != null &&
+                            (downChange.position - down.position).getDistance() > touchSlop
+                        ) {
+                            isTap = false
+                        }
+
+                        val pressed = event.changes.filter { it.pressed }
+                        when {
+                            pressed.size >= 2 -> {
+                                isTap = false
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+                                // Keep the point under the fingers fixed: scale
+                                // around the previous centroid, then follow it.
+                                val pivot = centroid - panChange -
+                                    Offset(viewSize.width / 2f, viewSize.height / 2f)
+                                val oldZoom = zoomEntry.scale
+                                val newZoom = (oldZoom * zoomChange).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                                applyZoom(
+                                    newZoom,
+                                    clampPan(
+                                        (zoomEntry.offset - pivot) * (newZoom / oldZoom) +
+                                            pivot + panChange,
+                                        newZoom,
+                                    ),
+                                )
+                                pressed.forEach { it.consume() }
+                            }
+
+                            pressed.size == 1 -> {
+                                val change = pressed.first()
+                                if (zoomEntry.scale > PAN_ZOOM_THRESHOLD) {
+                                    val delta = change.positionChange()
+                                    if (delta != Offset.Zero) {
+                                        applyZoom(
+                                            zoomEntry.scale,
+                                            clampPan(zoomEntry.offset + delta, zoomEntry.scale),
+                                        )
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        }
+
+                        if (event.changes.none { it.pressed }) {
+                            upTime = event.changes.maxOf { it.uptimeMillis }
+                            break
+                        }
+                    }
+
+                    if (!isTap || upTime - down.uptimeMillis > maxTapDuration) {
+                        return@awaitEachGesture
+                    }
+                    if (isSecondTap) {
+                        if (zoomEntry.scale > PAN_ZOOM_THRESHOLD) {
+                            applyZoom(MIN_ZOOM, Offset.Zero)
+                        } else {
+                            val target = DOUBLE_TAP_ZOOM
+                            val tapPoint = down.position -
+                                Offset(viewSize.width / 2f, viewSize.height / 2f)
+                            applyZoom(target, clampPan(tapPoint * (1f - target), target))
+                        }
+                        lastTapUp = 0L
+                    } else {
+                        lastTapUp = upTime
+                        lastTapPosition = down.position
+                    }
+                }
+            }
+            .graphicsLayer {
+                scaleX = zoom
+                scaleY = zoom
+                translationX = pan.x
+                translationY = pan.y
+            },
+    )
+}
+
+/** Zoom limits and the scale above which drags pan instead of paging. */
+private const val MIN_ZOOM = 1f
+private const val MAX_ZOOM = 5f
+private const val DOUBLE_TAP_ZOOM = 2.5f
+private const val PAN_ZOOM_THRESHOLD = 1.05f
+
+/** Scale plus translation for one vault photo, in page-local pixels. */
+private data class PhotoZoom(val scale: Float, val offset: Offset)
 
 /** Top scrim + back arrow, alias and page counter. */
 @Composable

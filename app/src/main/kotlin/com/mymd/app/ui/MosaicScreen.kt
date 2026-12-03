@@ -80,6 +80,7 @@ import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.edit.MosaicRect
 import com.mymd.app.edit.StickerSpec
+import com.mymd.app.edit.TextSpec
 import com.mymd.app.model.MediaItem
 import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.AuroraBackground
@@ -94,7 +95,11 @@ import com.mymd.app.ui.components.StickerCanvas
 import com.mymd.app.ui.components.StickerPicker
 import com.mymd.app.ui.components.StickerShapeControls
 import com.mymd.app.ui.components.StickerState
+import com.mymd.app.ui.components.TextControls
+import com.mymd.app.ui.components.TextOverlay
+import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.components.decodeSticker
+import com.mymd.app.ui.components.findCjkFont
 import com.mymd.app.ui.components.renderEmojiBitmap
 import com.mymd.app.ui.components.writeStickerPng
 import com.mymd.app.ui.theme.Palette
@@ -114,12 +119,13 @@ import kotlin.math.roundToInt
 private const val MOSAIC_CANCELLED = "已取消"
 private const val MOSAIC_GENERIC_ERROR = "导出失败，请重试"
 private const val MOSAIC_FILTER_UNSUPPORTED = "当前 ffmpeg 不支持该滤镜"
+private const val MOSAIC_NO_FONT = "这台设备缺少可用字体"
 private const val MOSAIC_MAX_DEVIATION_MS = 1500L
 
 private val mosaicBlocks = intArrayOf(8, 24, 48)
 private val mosaicBlockLabels = listOf("小", "中", "大")
 
-private enum class EditorTab { MOSAIC, STICKER }
+private enum class EditorTab { MOSAIC, STICKER, TEXT }
 
 private sealed interface MosaicResult {
     data class Success(val file: File) : MosaicResult
@@ -165,6 +171,11 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
     var mosaicAlongsideSticker by remember { mutableStateOf(true) }
     var busyDecoding by remember { mutableStateOf(false) }
 
+    // Text overlay state, shared by the preview and the export.
+    var textState by remember { mutableStateOf(TextState()) }
+    // When on, text exports in one pass with the mosaic region and (if picked)
+    // the sticker; off means text-only.
+    var textAlongsideEffects by remember { mutableStateOf(false) }
     val stickerImage = remember(stickerBitmap) { stickerBitmap?.asImageBitmap() }
 
     val player = remember {
@@ -235,6 +246,8 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
         val snapshotStart = stickerStartMs.toLong()
         val snapshotEnd = stickerEndMs.toLong()
         val useMosaicForSticker = mosaicAlongsideSticker
+        val snapshotText = textState
+        val snapshotTextAlongside = textAlongsideEffects
         val fallbackWidth = containerPx.width.takeIf { it > 0 } ?: 1280
         val fallbackHeight = containerPx.height.takeIf { it > 0 } ?: 720
         val duration = videoDurationMs.takeIf { it > 0L } ?: item.durationMs
@@ -257,6 +270,8 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
                         startMs = snapshotStart,
                         endMs = snapshotEnd,
                         mosaicWhenSticker = useMosaicForSticker,
+                        text = snapshotText,
+                        textAlongside = snapshotTextAlongside,
                         durationMs = duration,
                     ) { fraction ->
                         export = ExportState(true, fraction, "正在导出")
@@ -311,7 +326,7 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
                         videoSize = videoSize,
                         onRectChange = { rect = it },
                     )
-                } else {
+                } else if (tab == EditorTab.STICKER) {
                     AspectFrame(videoSize = videoSize) {
                         StickerCanvas(
                             state = stickerState,
@@ -320,6 +335,14 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
                             onStateChange = { next ->
                                 stickerState = next.copy(emoji = stickerEmoji)
                             },
+                        )
+                    }
+                } else {
+                    AspectFrame(videoSize = videoSize) {
+                        TextOverlay(
+                            state = textState,
+                            onStateChange = { textState = it },
+                            referenceHeightPx = (videoSize?.second ?: 720).toFloat(),
                         )
                     }
                 }
@@ -369,6 +392,14 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
                         },
                         mosaicEnabled = stickerBitmap != null && mosaicAlongsideSticker,
                         onMosaicEnabled = { mosaicAlongsideSticker = it },
+                        onExport = { startExport() },
+                    )
+                    EditorTab.TEXT -> TextEditorControls(
+                        state = textState,
+                        onStateChange = { textState = it },
+                        hasSticker = stickerBitmap != null,
+                        alongside = textAlongsideEffects,
+                        onAlongside = { textAlongsideEffects = it },
                         onExport = { startExport() },
                     )
                 }
@@ -478,7 +509,11 @@ private fun TabPills(selected: EditorTab, onSelect: (EditorTab) -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (tab == EditorTab.MOSAIC) "马赛克" else "贴纸",
+                    text = when (tab) {
+                        EditorTab.MOSAIC -> "马赛克"
+                        EditorTab.STICKER -> "贴纸"
+                        EditorTab.TEXT -> "文字"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = if (active) Palette.OnAccent else Palette.Muted,
                 )
@@ -651,9 +686,50 @@ private fun StickerControls(
     }
 }
 
+/**
+ * Text tab controls. The overlay itself is dragged on the preview; this card
+ * only edits the string, size, colour and opacity.
+ */
 @Composable
-private fun TimePill(label: String, active: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
+private fun TextEditorControls(
+    state: TextState,
+    onStateChange: (TextState) -> Unit,
+    hasSticker: Boolean,
+    alongside: Boolean,
+    onAlongside: (Boolean) -> Unit,
+    onExport: () -> Unit,
+) {
+    Column {
+        TextControls(state = state, onStateChange = onStateChange)
+        Spacer(Modifier.height(4.dp))
+        EffectToggleRow(
+            label = if (hasSticker) "同时应用马赛克与贴纸" else "同时应用马赛克区域",
+            checked = alongside,
+            onCheckedChange = onAlongside,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (state.text.isBlank()) "先输入文字" else "拖动移动文字",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            AccentFab(
+                text = "导出",
+                icon = Icons.Filled.IosShare,
+                onClick = onExport,
+                enabled = state.text.isNotBlank(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimePill(label: String, active: Boolean, onClick: () -> Unit) {    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
             .clip(shape)
@@ -865,9 +941,9 @@ private fun prepareStickerFile(
 }
 
 /**
- * Blocking worker; call from Dispatchers.IO. Chooses mosaic-only, sticker-only
- * or the combined chain, retries the mosaic fallback when pixelize is missing,
- * and always removes the temp sticker PNG.
+ * Blocking worker; call from Dispatchers.IO. Chooses the marker/mosaic,
+ * sticker, text or combined chain, retries the mosaic fallback when pixelize
+ * is missing, and always removes the temp sticker PNG and text file.
  */
 private fun editorBlocking(
     item: MediaItem,
@@ -884,6 +960,8 @@ private fun editorBlocking(
     startMs: Long,
     endMs: Long,
     mosaicWhenSticker: Boolean,
+    text: TextState,
+    textAlongside: Boolean,
     durationMs: Long,
     onProgress: (Float) -> Unit,
 ): MosaicResult {
@@ -901,10 +979,15 @@ private fun editorBlocking(
     val input = item.file.absolutePath
     val stem = item.name.substringBeforeLast('.', item.name)
     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-    val suffix = if (stickerBitmap != null) "_打码贴纸_" else "_马赛克_"
+    val suffix = when {
+        text.text.isNotBlank() -> "_文字_"
+        stickerBitmap != null -> "_打码贴纸_"
+        else -> "_马赛克_"
+    }
     val output = uniqueMosaicOutput(dir, "$stem$suffix$stamp.mp4")
 
     var stickerFile: File? = null
+    var textFile: File? = null
     try {
         fun outputOk(): Boolean {
             if (!output.isFile || output.length() <= 0L) return false
@@ -942,10 +1025,50 @@ private fun editorBlocking(
             null
         }
 
+        val fontFile = if (text.text.isNotBlank()) {
+            findCjkFont() ?: return MosaicResult.Failure(MOSAIC_NO_FONT)
+        } else {
+            ""
+        }
+        val textSpec = if (text.text.isNotBlank()) {
+            AppDirs.ensure()
+            textFile = File(AppDirs.work, "text-${System.nanoTime()}.txt").apply {
+                writeText(text.text, Charsets.UTF_8)
+            }
+            TextSpec(
+                text = text.text,
+                cx = text.centerX.coerceIn(0f, 1f),
+                cy = text.centerY.coerceIn(0f, 1f),
+                sizePx = text.sizePx.coerceIn(18, 72),
+                colorHex = text.colorHex,
+                alpha = text.alpha.coerceIn(0.3f, 1f),
+                startMs = 0L,
+                endMs = expected,
+                textFile = textFile!!.absolutePath,
+            )
+        } else {
+            null
+        }
+        // Text export: one combined pass with mosaic + (optional) sticker, or
+        // text alone when the user switches the other effects off.
+        val combinedSticker = if (textAlongside) spec else null
         val useMosaic = spec == null || mosaicWhenSticker
         var result: FfmpegEditor.Result
 
         result = when {
+            textSpec != null && textAlongside -> editor.run(
+                EditPlan.mosaicStickerTextArgs(
+                    input, rect, blockPx, width, height, combinedSticker, textSpec, fontFile,
+                    expected, output.absolutePath,
+                ),
+                expected,
+                onProgress,
+            )
+            textSpec != null -> editor.run(
+                EditPlan.textArgs(input, textSpec, output.absolutePath, fontFile, expected),
+                expected,
+                onProgress,
+            )
             spec != null && useMosaic -> editor.run(
                 EditPlan.mosaicAndStickerArgs(
                     input, rect, blockPx, width, height, spec, expected, output.absolutePath,
@@ -970,18 +1093,21 @@ private fun editorBlocking(
             return MosaicResult.Failure(MOSAIC_CANCELLED)
         }
 
-        // pixelize is unavailable: retry the mosaic chain with scale. With a
-        // sticker alongside, fall back to sticker-only so at least that lands.
+        // pixelize is unavailable: retry the mosaic chain with scale. Text and
+        // sticker keep their own fallbacks so the overlay still lands.
         if (!result.ok && result.error == MOSAIC_FILTER_UNSUPPORTED) {
-            result = if (spec != null) {
-                // Combined chain died on pixelize; keep the sticker effect.
-                editor.run(
+            result = when {
+                textSpec != null -> editor.run(
+                    EditPlan.textArgs(input, textSpec, output.absolutePath, fontFile, expected),
+                    expected,
+                    onProgress,
+                )
+                spec != null -> editor.run(
                     EditPlan.stickerArgs(input, spec, output.absolutePath, expected),
                     expected,
                     onProgress,
                 )
-            } else {
-                editor.run(
+                else -> editor.run(
                     EditPlan.mosaicFallbackArgs(input, output.absolutePath, rect, blockPx, width, height),
                     expected,
                     onProgress,
@@ -1004,6 +1130,7 @@ private fun editorBlocking(
         return MosaicResult.Success(output)
     } finally {
         stickerFile?.delete()
+        textFile?.delete()
     }
 }
 

@@ -16,9 +16,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -237,4 +240,223 @@ fun EffectToggleRow(
             )
         }
     }
+}
+
+/** Text overlay placement in normalised picture coordinates. */
+data class TextState(
+    val text: String = "",
+    val centerX: Float = 0.5f,
+    val centerY: Float = 0.5f,
+    val sizePx: Int = 40,
+    val colorHex: String = "#FFFFFF",
+    val alpha: Float = 1f,
+)
+
+/** The five preset text colours: 白 / 黑 / 红 / 黄 / 青. */
+val TEXT_COLORS: List<Pair<String, String>> = listOf(
+    "#FFFFFF" to "白",
+    "#000000" to "黑",
+    "#FF4D4F" to "红",
+    "#FFD400" to "黄",
+    "#00E5FF" to "青",
+)
+
+/** `#RRGGBB` to Compose colour; falls back to white. */
+fun textColor(hex: String): Color = runCatching {
+    Color(android.graphics.Color.parseColor(hex))
+}.getOrDefault(Color.White)
+
+/**
+ * Draggable text preview. [state.sizePx] is scaled by
+ * `height / referenceHeightPx` so a video-pixel font size maps onto the
+ * letterboxed preview; pass 0 to use the preview pixels as-is (photos).
+ */
+@Composable
+fun TextOverlay(
+    state: TextState,
+    onStateChange: (TextState) -> Unit,
+    modifier: Modifier = Modifier,
+    referenceHeightPx: Float = 0f,
+) {
+    val currentState by rememberUpdatedState(state)
+    val currentOnChange by rememberUpdatedState(onStateChange)
+    Canvas(
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, _, _ ->
+                    val current = currentState
+                    val w = size.width.toFloat()
+                    val h = size.height.toFloat()
+                    if (w <= 0f || h <= 0f) return@detectTransformGestures
+                    currentOnChange(
+                        current.copy(
+                            centerX = (current.centerX + pan.x / w).coerceIn(0f, 1f),
+                            centerY = (current.centerY + pan.y / h).coerceIn(0f, 1f),
+                        ),
+                    )
+                }
+            },
+    ) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f || state.text.isEmpty()) return@Canvas
+        val scale = if (referenceHeightPx > 0f) h / referenceHeightPx else 1f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = (state.sizePx * scale).coerceAtLeast(1f)
+            textAlign = Paint.Align.CENTER
+            color = android.graphics.Color.parseColor(
+                state.colorHex.takeIf { it.matches(Regex("#[0-9A-Fa-f]{6}")) } ?: "#FFFFFF",
+            )
+            alpha = (state.alpha.coerceIn(0.3f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+            setShadowLayer(
+                (state.sizePx * scale * 0.08f).coerceAtLeast(1f),
+                2f * scale,
+                2f * scale,
+                android.graphics.Color.argb(115, 0, 0, 0),
+            )
+        }
+        val cx = state.centerX.coerceIn(0f, 1f) * w
+        val cy = state.centerY.coerceIn(0f, 1f) * h
+        val metrics = paint.fontMetrics
+        val baseline = cy - (metrics.ascent + metrics.descent) / 2f
+        drawContext.canvas.nativeCanvas.drawText(state.text, cx, baseline, paint)
+
+        // Thin selection frame around the text bounds.
+        val bounds = android.graphics.Rect()
+        paint.getTextBounds(state.text, 0, state.text.length, bounds)
+        val halfW = bounds.width() / 2f + 6.dp.toPx()
+        val halfH = (bounds.height() / 2f + 4.dp.toPx())
+        drawRect(
+            color = Palette.Accent.copy(alpha = 0.85f),
+            topLeft = Offset(cx - halfW, cy - halfH),
+            size = Size(halfW * 2f, halfH * 2f),
+            style = Stroke(width = 1.5.dp.toPx()),
+        )
+    }
+}
+
+/**
+ * Text field, size slider, colour swatches and opacity slider, shared by the
+ * video and photo editors. [onTextChange] receives a single-line value capped
+ * at 40 characters.
+ */
+@Composable
+fun TextControls(
+    state: TextState,
+    onStateChange: (TextState) -> Unit,
+    modifier: Modifier = Modifier,
+    extra: (@Composable () -> Unit)? = null,
+) {
+    Column(modifier) {
+        OutlinedTextField(
+            value = state.text,
+            onValueChange = { raw ->
+                val single = raw.replace('\n', ' ').take(40)
+                onStateChange(state.copy(text = single))
+            },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = {
+                Text("输入文字（最多 40 字）", style = MaterialTheme.typography.bodySmall)
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            textStyle = MaterialTheme.typography.bodyMedium,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Palette.Accent,
+                unfocusedBorderColor = Palette.Line,
+                focusedTextColor = Palette.Ink,
+                unfocusedTextColor = Palette.Ink,
+                cursorColor = Palette.Accent,
+                focusedPlaceholderColor = Palette.Muted,
+                unfocusedPlaceholderColor = Palette.Muted,
+            ),
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("字号", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+            Text(
+                "${state.sizePx} px",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Ink,
+            )
+        }
+        GlassSlider(
+            value = state.sizePx.toFloat(),
+            onValueChange = { onStateChange(state.copy(sizePx = it.roundToInt().coerceIn(18, 72))) },
+            onValueChangeFinished = { },
+            valueRange = 18f..72f,
+        )
+        Spacer(Modifier.height(2.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TEXT_COLORS.forEach { (hex, label) ->
+                val active = state.colorHex.equals(hex, ignoreCase = true)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(textColor(hex))
+                            .border(
+                                width = if (active) 2.dp else 1.dp,
+                                color = if (active) Palette.Accent else Palette.Line,
+                                shape = RoundedCornerShape(50),
+                            )
+                            .clickable { onStateChange(state.copy(colorHex = hex)) },
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (active) Palette.Accent else Palette.Muted,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("不透明度", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+            Text(
+                "${(state.alpha * 100f).roundToInt()}%",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Ink,
+            )
+        }
+        GlassSlider(
+            value = state.alpha,
+            onValueChange = { onStateChange(state.copy(alpha = it.coerceIn(0.3f, 1f))) },
+            onValueChangeFinished = { },
+            valueRange = 0.3f..1f,
+        )
+        extra?.invoke()
+    }
+}
+
+/**
+ * First available system CJK font. Entries without a slash are looked up under
+ * `/system/fonts`; null means drawtext has no usable font on this device.
+ */
+fun findCjkFont(): String? {
+    val candidates = listOf(
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "NotoSansCJK-Regular.ttc",
+        "NotoSansSC-Regular.otf",
+        "DroidSansFallback.ttf",
+    )
+    for (candidate in candidates) {
+        val path = if (candidate.contains('/')) candidate else "/system/fonts/$candidate"
+        if (java.io.File(path).isFile) return path
+    }
+    return null
 }

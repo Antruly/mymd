@@ -178,4 +178,148 @@ class EditPlanTest {
         assertTrue(args.contains(sticker().path))
         assertTrue(args.indexOf(sticker().path) > args.indexOf(input))
     }
+
+    private fun textSpec(
+        text: String = "测试文字 MyMD",
+        startMs: Long = 2000L,
+        endMs: Long = 5000L,
+        textFile: String = "/data/user/0/com.mymd.app/files/work/text-abc.txt",
+    ) = TextSpec(
+        text = text,
+        cx = 0.5f,
+        cy = 0.5f,
+        sizePx = 40,
+        colorHex = "#FFFFFF",
+        alpha = 0.8f,
+        startMs = startMs,
+        endMs = endMs,
+        textFile = textFile,
+    )
+
+    private val fontFile = "/system/fonts/NotoSansCJK-Regular.ttc"
+
+    @Test
+    fun textArgsDrawTextAtCentreWithWindow() {
+        val spec = textSpec()
+        val args = EditPlan.textArgs(input, spec, videoOut, fontFile, 6000L)
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("drawtext"))
+        assertTrue(filter.contains("textfile='${spec.textFile}'"))
+        assertTrue(filter.contains("fontfile='$fontFile'"))
+        assertTrue(filter.contains("fontsize=40"))
+        assertTrue(filter.contains("fontcolor=#FFFFFF@0.80"))
+        assertTrue(filter.contains("x=(w*0.5)-(text_w/2)"))
+        assertTrue(filter.contains("y=(h*0.5)-(text_h/2)"))
+        assertTrue(filter.contains("enable='between(t\\,2.000\\,5.000)'"))
+        assertTrue(filter.contains("shadowcolor=black@0.45:shadowx=2:shadowy=2"))
+        assertTrue(filter.endsWith("[v]"))
+        assertTrue(args.contains("-map"))
+        assertTrue(args.contains("[v]"))
+    }
+
+    @Test
+    fun textArgsCentreIsNormalisedAndWindowClamped() {
+        val spec = textSpec(startMs = -100L, endMs = 99_000L).copy(cx = 0.25f, cy = 0.75f)
+        val args = EditPlan.textArgs(input, spec, videoOut, fontFile, 4000L)
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("x=(w*0.25)-(text_w/2)"))
+        assertTrue(filter.contains("y=(h*0.75)-(text_h/2)"))
+        assertTrue(filter.contains("enable='between(t\\,0.000\\,4.000)'"))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun textArgsEmptyTextThrows() {
+        EditPlan.textArgs(input, textSpec(text = "  "), videoOut, fontFile, 6000L)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun textArgsRejectsBadColour() {
+        EditPlan.textArgs(input, textSpec().copy(colorHex = "white"), videoOut, fontFile, 6000L)
+    }
+
+    @Test
+    fun mosaicStickerTextChainsInOrder() {
+        val args = EditPlan.mosaicStickerTextArgs(
+            input = input,
+            rect = MosaicRect(0.25f, 0.25f, 0.5f, 0.5f),
+            blockPx = 32,
+            videoWidth = 1280,
+            videoHeight = 720,
+            sticker = sticker(),
+            text = textSpec(),
+            fontFile = fontFile,
+            durationMs = 6000L,
+            output = videoOut,
+        )
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        val pixelizeAt = filter.indexOf("pixelize=w=32:h=32")
+        val stickerAt = filter.indexOf("[1:v]scale=160:160,format=rgba,colorchannelmixer=aa=0.50[st]")
+        val overlayAt = filter.indexOf("[v0][st]overlay=100:50:enable=between(t\\,1.000\\,4.000)[v1]")
+        val textAt = filter.indexOf("drawtext")
+
+        assertTrue(pixelizeAt >= 0)
+        assertTrue(stickerAt >= 0)
+        assertTrue(overlayAt >= 0)
+        assertTrue(textAt >= 0)
+        assertTrue(pixelizeAt < overlayAt)
+        assertTrue(stickerAt < overlayAt)
+        assertTrue(overlayAt < textAt)
+        assertTrue(filter.endsWith("[v]"))
+        assertTrue(args.contains(sticker().path))
+        assertTrue(args.indexOf(sticker().path) > args.indexOf(input))
+    }
+
+    @Test
+    fun mosaicStickerTextTextOnlySkipsStickerInput() {
+        val args = EditPlan.mosaicStickerTextArgs(
+            input = input,
+            rect = MosaicRect(0.25f, 0.25f, 0.5f, 0.5f),
+            blockPx = 32,
+            videoWidth = 1280,
+            videoHeight = 720,
+            sticker = null,
+            text = textSpec(),
+            fontFile = fontFile,
+            durationMs = 6000L,
+            output = videoOut,
+        )
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("[base][m]overlay=320:180[v1];[v1]drawtext="))
+        assertFalse(filter.contains("[1:v]"))
+        assertEquals(1, args.count { it == "-i" })
+        assertTrue(filter.endsWith("[v]"))
+    }
+
+    @Test
+    fun mosaicStickerTextWithoutTextSkipsDrawText() {
+        val args = EditPlan.mosaicStickerTextArgs(
+            input = input,
+            rect = MosaicRect(0.25f, 0.25f, 0.5f, 0.5f),
+            blockPx = 32,
+            videoWidth = 1280,
+            videoHeight = 720,
+            sticker = sticker(),
+            text = null,
+            fontFile = fontFile,
+            durationMs = 6000L,
+            output = videoOut,
+        )
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertFalse(filter.contains("drawtext"))
+        assertTrue(filter.contains("[v0][st]overlay=100:50:enable=between(t\\,1.000\\,4.000)[v]"))
+    }
+
+    @Test
+    fun textFilterPathEscapesColonsAndQuotes() {
+        val spec = textSpec(textFile = "/tmp/a:b'c.txt")
+        val args = EditPlan.textArgs(input, spec, videoOut, fontFile, 6000L)
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("textfile='/tmp/a\\:b\\'c.txt'"))
+    }
 }

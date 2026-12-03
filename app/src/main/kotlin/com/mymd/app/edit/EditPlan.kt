@@ -21,10 +21,36 @@ data class StickerSpec(
     val alpha: Float,
 )
 
+/**
+ * Text overlay in normalised picture coordinates. The centre is 0..1 of the
+ * frame; [sizePx] is the font size in video pixels, [colorHex] is `#RRGGBB`
+ * and [textFile] is a temporary UTF-8 file holding the literal text so quotes
+ * and colons in user input can never break the filter graph.
+ */
+data class TextSpec(
+    val text: String,
+    val cx: Float,
+    val cy: Float,
+    val sizePx: Int,
+    val colorHex: String,
+    val alpha: Float,
+    val startMs: Long,
+    val endMs: Long,
+    val textFile: String,
+)
+
 /** Pure ffmpeg command builder. No Android imports: unit-testable on the JVM. */
 object EditPlan {
 
     private val SAFE_ARG = Regex("[A-Za-z0-9._:/=@%+-]+")
+    private val COLOR_HEX = Regex("#[0-9A-Fa-f]{6}")
+    private val COMMON_ENCODE = listOf(
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "21",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+    )
 
     /** 3500 -> "3.500" */
     fun seconds(ms: Long): String = String.format(Locale.US, "%.3f", ms / 1000.0)
@@ -192,6 +218,133 @@ object EditPlan {
             "-movflags", "+faststart",
             output,
         )
+    }
+
+    /**
+     * Draws one text overlay with `drawtext`. The literal string lives in
+     * [TextSpec.textFile] so quotes/colons in user input never reach the
+     * filter graph. Font and temp file paths are single-quoted inside the
+     * filter, which survives ffmpeg-kit's argument parser intact.
+     */
+    fun textArgs(
+        input: String,
+        text: TextSpec,
+        output: String,
+        fontFile: String,
+        durationMs: Long,
+    ): List<String> {
+        requirePaths(input, output)
+        val (start, end) = window(text.startMs, text.endMs, durationMs)
+        val filter = "${drawtext(text, fontFile, start, end)}[v]"
+        return filterArgs(input, filter, output)
+    }
+
+    /**
+     * Mosaic region, then sticker, then text, all in one pass, in that fixed
+     * order. Sticker and text are optional; the mosaic chain is always part of
+     * this variant because callers use [textArgs] / [stickerArgs] for the
+     * mosaic-free cases.
+     */
+    fun mosaicStickerTextArgs(
+        input: String,
+        rect: MosaicRect,
+        blockPx: Int,
+        videoWidth: Int,
+        videoHeight: Int,
+        sticker: StickerSpec?,
+        text: TextSpec?,
+        fontFile: String,
+        durationMs: Long,
+        output: String,
+    ): List<String> {
+        requirePaths(input, output)
+        require(sticker != null || text != null) { "at least one overlay is required" }
+        val block = requireBlock(blockPx)
+
+        val chain = StringBuilder()
+        chain.append("[0:v]split=2[base][c];")
+        val (mx, my, mw, mh) = pix(rect, videoWidth, videoHeight)
+        chain.append("[c]crop=$mw:$mh:$mx:$my,pixelize=w=$block:h=$block[m];")
+
+        // Segments are joined with ';'. Every intermediate pad is named and
+        // consumed by exactly one later segment; text always consumes [v1].
+        val mosaicOut = when {
+            sticker != null -> "v0"
+            text != null -> "v1"
+            else -> "v"
+        }
+        chain.append("[base][m]overlay=$mx:$my[$mosaicOut];")
+
+        if (sticker != null) {
+            require(sticker.path.isNotBlank()) { "sticker path must not be blank" }
+            val (sx, sy, sw, sh) = stickerPixels(sticker)
+            val (sStart, sEnd) = window(sticker.startMs, sticker.endMs, durationMs)
+            val stickerOut = if (text != null) "v1" else "v"
+            chain.append("[1:v]scale=$sw:$sh,format=rgba," +
+                "colorchannelmixer=aa=${alphaText(sticker.alpha)}[st];")
+            chain.append("[v0][st]overlay=$sx:$sy:enable=" +
+                "between(t\\,${seconds(sStart)}\\,${seconds(sEnd)})[$stickerOut];")
+        }
+
+        if (text != null) {
+            val (start, end) = window(text.startMs, text.endMs, durationMs)
+            chain.append("[v1]")
+            chain.append(drawtext(text, fontFile, start, end))
+            chain.append("[v]")
+        } else {
+            // The last segment already wrote the mapped label.
+            chain.setLength(chain.length - 1)
+        }
+
+        val inputs = mutableListOf("-y", "-i", input)
+        if (sticker != null) inputs += listOf("-i", sticker.path)
+        inputs += listOf("-filter_complex", chain.toString(), "-map", "[v]", "-map", "0:a?")
+        inputs += COMMON_ENCODE
+        inputs += output
+        return inputs
+    }
+
+    /** The `drawtext` segment (without the trailing output label). */
+    private fun drawtext(text: TextSpec, fontFile: String, startMs: Long, endMs: Long): String {
+        require(text.text.isNotBlank()) { "text must not be blank" }
+        require(text.textFile.isNotBlank()) { "textFile must not be blank" }
+        require(fontFile.isNotBlank()) { "fontFile must not be blank" }
+        require(text.sizePx > 0) { "sizePx must be positive" }
+        require(text.alpha.isFinite()) { "alpha must be finite" }
+        require(text.cx.isFinite() && text.cy.isFinite()) { "centre must be finite" }
+        val size = text.sizePx.coerceIn(8, 256)
+        val cx = text.cx.coerceIn(0f, 1f)
+        val cy = text.cy.coerceIn(0f, 1f)
+        val color = requireColor(text.colorHex)
+        val filterPath = filterQuote(text.textFile)
+        val font = filterQuote(fontFile)
+        val a = alphaText(text.alpha)
+        return "drawtext=fontfile='$font':textfile='$filterPath':fontsize=$size:" +
+            "fontcolor=$color@$a:" +
+            "x=(w*${decimal(cx)})-(text_w/2):y=(h*${decimal(cy)})-(text_h/2):" +
+            "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})':" +
+            "shadowcolor=black@0.45:shadowx=2:shadowy=2"
+    }
+
+    /** Text areas of a filter can only escape, not shell-quote. */
+    private fun filterQuote(path: String): String =
+        path.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+
+    private fun requireColor(hex: String): String {
+        require(COLOR_HEX.matches(hex)) { "color must be #RRGGBB" }
+        return hex
+    }
+
+    /** 0.5 -> "0.5", avoiding long floating tails in the expression. */
+    private fun decimal(value: Float): String =
+        java.math.BigDecimal(value.toString()).stripTrailingZeros().toPlainString()
+
+    private fun filterArgs(input: String, filter: String, output: String): List<String> {
+        val args = mutableListOf("-y", "-i", input, "-filter_complex", filter)
+        args += listOf("-map", "[v]", "-map", "0:a?")
+        args += COMMON_ENCODE
+        args += output
+        return args
     }
 
     fun extractAudioArgs(input: String, output: String): List<String> {

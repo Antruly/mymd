@@ -382,7 +382,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     DisposableEffect(Unit) {
         onDispose {
             thumbnails.clear()
-            if (state.screen !is Screen.VaultPlayer) store.lock()
+            if (!state.screen.keepsVaultUnlocked()) store.lock()
         }
     }
 
@@ -394,7 +394,12 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
-                    if (!awaitingPicker && state.screen !is Screen.VaultPlayer) store.lock()
+                    if (!awaitingPicker) {
+                        // Screen lock / app switch: drop the session and leave the
+                        // vault entirely, do not sit on an unlock screen.
+                        store.lock()
+                        state.home()
+                    }
                 }
                 Lifecycle.Event.ON_RESUME -> awaitingPicker = false
                 else -> Unit

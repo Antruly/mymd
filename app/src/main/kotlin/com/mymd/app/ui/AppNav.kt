@@ -25,6 +25,12 @@ sealed interface Screen {
     data object About : Screen
 }
 
+/** Screens that live inside the vault and must keep its session alive. */
+fun Screen.keepsVaultUnlocked(): Boolean = when (this) {
+    is Screen.VaultPlayer, is Screen.VaultPhoto, Screen.VaultTrash -> true
+    else -> false
+}
+
 /** Minimal hand-rolled back stack; no navigation library needed for this app. */
 class AppState {
     var screen by mutableStateOf<Screen>(Screen.Home)

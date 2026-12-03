@@ -77,6 +77,9 @@ import com.mymd.app.ui.components.StickerCanvas
 import com.mymd.app.ui.components.StickerPicker
 import com.mymd.app.ui.components.StickerShapeControls
 import com.mymd.app.ui.components.StickerState
+import com.mymd.app.ui.components.TextControls
+import com.mymd.app.ui.components.TextOverlay
+import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.components.decodeSticker
 import com.mymd.app.ui.components.renderEmojiBitmap
 import com.mymd.app.ui.theme.Palette
@@ -92,7 +95,10 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class PhotoTab { MOSAIC, STICKER }
+private enum class PhotoTab { MOSAIC, STICKER, TEXT }
+
+/** Text sizes are authored against this picture height and scaled on export. */
+private const val TEXT_REFERENCE_HEIGHT = 1080f
 
 /** Drag mode for the mosaic rectangle overlay. */
 private enum class PhotoDragMode { MOVE, RESIZE }
@@ -150,6 +156,7 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
     var stickerState by remember {
         mutableStateOf(StickerState(0.5f, 0.5f, 1f, 1f, null))
     }
+    var textState by remember { mutableStateOf(TextState()) }
 
     val preview: ImageBitmap? = remember(bitmap) { bitmap?.asImageBitmap() }
     val stickerImage: ImageBitmap? = remember(stickerBitmap) { stickerBitmap?.asImageBitmap() }
@@ -190,7 +197,11 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
         val snapshotDivisions = photoDivisions[divisionIndex]
         val snapshotSticker = stickerState
         val snapshotStickerBitmap = stickerBitmap
-        val useMosaic = tab == PhotoTab.MOSAIC
+        val snapshotText = textState
+        // Text sits on top of the other two effects, so exporting from the
+        // text tab keeps whichever of them are present.
+        val useMosaic = tab == PhotoTab.MOSAIC || snapshotText.text.isNotBlank()
+        val includeSticker = tab == PhotoTab.STICKER || snapshotText.text.isNotBlank()
         export = ExportState(running = true, fraction = 0f, label = "正在导出")
         scope.launch {
             val outcome = withContext(Dispatchers.IO) {
@@ -200,7 +211,8 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
                         rect = snapshotRect,
                         divisions = snapshotDivisions,
                         sticker = snapshotSticker,
-                        stickerBitmap = snapshotStickerBitmap,
+                        stickerBitmap = snapshotStickerBitmap.takeIf { includeSticker },
+                        text = snapshotText,
                         useMosaic = useMosaic,
                         scratch = scratch,
                     ) { fraction ->
@@ -269,7 +281,7 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
                                         divisions = photoDivisions[divisionIndex],
                                         scratch = scratch,
                                     )
-                                } else {
+                                } else if (tab == PhotoTab.STICKER) {
                                     StickerCanvas(
                                         state = stickerState,
                                         bitmap = stickerImage,
@@ -278,6 +290,13 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
                                             stickerState = it.copy(emoji = stickerEmoji)
                                         },
                                         modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    TextOverlay(
+                                        state = textState,
+                                        onStateChange = { textState = it },
+                                        modifier = Modifier.fillMaxSize(),
+                                        referenceHeightPx = TEXT_REFERENCE_HEIGHT,
                                     )
                                 }
                             }
@@ -300,7 +319,7 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
                                 onDivisionIndex = { divisionIndex = it },
                                 onExport = { startExport() },
                             )
-                        } else {
+                        } else if (tab == PhotoTab.STICKER) {
                             PhotoStickerControls(
                                 emoji = stickerEmoji,
                                 hasSticker = stickerBitmap != null,
@@ -310,6 +329,12 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
                                 onStateChange = {
                                     stickerState = it.copy(emoji = stickerEmoji)
                                 },
+                                onExport = { startExport() },
+                            )
+                        } else {
+                            PhotoTextControls(
+                                state = textState,
+                                onStateChange = { textState = it },
                                 onExport = { startExport() },
                             )
                         }
@@ -517,7 +542,11 @@ private fun PhotoTabs(selected: PhotoTab, onSelect: (PhotoTab) -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (tab == PhotoTab.MOSAIC) "马赛克" else "贴纸",
+                    text = when (tab) {
+                        PhotoTab.MOSAIC -> "马赛克"
+                        PhotoTab.STICKER -> "贴纸"
+                        PhotoTab.TEXT -> "文字"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = if (active) Palette.OnAccent else Palette.Muted,
                 )
@@ -613,6 +642,36 @@ private fun PhotoStickerControls(
     }
 }
 
+/** Text tab controls for photos; the overlay itself is dragged on the image. */
+@Composable
+private fun PhotoTextControls(
+    state: TextState,
+    onStateChange: (TextState) -> Unit,
+    onExport: () -> Unit,
+) {
+    Column {
+        TextControls(state = state, onStateChange = onStateChange)
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (state.text.isBlank()) "先输入文字" else "拖动移动文字",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            AccentFab(
+                text = "导出",
+                icon = Icons.Filled.IosShare,
+                onClick = onExport,
+                enabled = state.text.isNotBlank(),
+            )
+        }
+    }
+}
+
 /** Preview decode: max side 2048 px, EXIF rotation applied. */
 private fun decodePreview(file: File): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -661,6 +720,7 @@ private fun exportPhoto(
     divisions: Int,
     sticker: StickerState,
     stickerBitmap: Bitmap?,
+    text: TextState,
     useMosaic: Boolean,
     scratch: PixelScratch,
     onProgress: (Float) -> Unit,
@@ -710,6 +770,11 @@ private fun exportPhoto(
     }
     onProgress(0.8f)
 
+    if (text.text.isNotBlank()) {
+        drawText(canvas, text, out.width, out.height)
+    }
+    onProgress(0.9f)
+
     val dir = AppDirs.photos
     if (!dir.isDirectory && !dir.mkdirs()) error("cannot create photos dir")
     val stem = item.name.substringBeforeLast('.', item.name)
@@ -721,6 +786,32 @@ private fun exportPhoto(
     out.recycle()
     onProgress(1f)
     return target
+}
+
+/** Draws the text overlay on the full-resolution bitmap (SPEC §5.7). */
+private fun drawText(canvas: AndroidCanvas, text: TextState, width: Int, height: Int) {
+    val scale = height / TEXT_REFERENCE_HEIGHT
+    val size = (text.sizePx * scale).coerceAtLeast(1f)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        textSize = size
+        textAlign = Paint.Align.CENTER
+        color = android.graphics.Color.parseColor(
+            text.colorHex.takeIf { it.matches(Regex("#[0-9A-Fa-f]{6}")) } ?: "#FFFFFF",
+        )
+        alpha = (text.alpha.coerceIn(0.3f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+        setShadowLayer(
+            (size * 0.08f).coerceAtLeast(1f),
+            2f * scale,
+            2f * scale,
+            android.graphics.Color.argb(115, 0, 0, 0),
+        )
+    }
+    val cx = text.centerX.coerceIn(0f, 1f) * width
+    val cy = text.centerY.coerceIn(0f, 1f) * height
+    val metrics = paint.fontMetrics
+    val baseline = cy - (metrics.ascent + metrics.descent) / 2f
+    canvas.drawText(text.text, cx, baseline, paint)
 }
 
 /** First free name in [dir], deduping as `stem (1).ext`. Never overwrites. */

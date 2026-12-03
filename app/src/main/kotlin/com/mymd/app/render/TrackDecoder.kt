@@ -75,6 +75,16 @@ class TrackDecoder(
     var seekTargetMs = 0L
         private set
 
+    /**
+     * True when the decoder has already decoded the frame just past the last
+     * requested position and is holding it. [lastRenderedPtsMs] is then the
+     * newest frame at or before that position, which is the picture a display
+     * at that timestamp should show. The exporter uses this to know a frame is
+     * exact instead of stopping at the first frame within a tolerance.
+     */
+    val holdingFutureFrame: Boolean
+        get() = pendingIndex >= 0
+
     /** Wall time from [seek] until a frame at or past the target rendered. */
     var seekCompleteMs = -1L
         private set

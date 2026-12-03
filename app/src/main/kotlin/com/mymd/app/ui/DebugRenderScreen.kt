@@ -51,6 +51,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.ProjectStore
+import com.mymd.app.edit.ExportSettings
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
@@ -58,6 +60,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.durationMs
+import com.mymd.app.render.ConsistencyCheck
 import com.mymd.app.render.FrameClock
 import com.mymd.app.render.GlCompositor
 import com.mymd.app.render.GlLayer
@@ -126,6 +129,7 @@ fun DebugRenderScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val repository = remember { MediaRepository(context) }
+    val projectStore = remember { ProjectStore(File(context.filesDir, "projects")) }
 
     var mode by remember { mutableStateOf(RenderMode.TEXTURES) }
     var rotationDeg by remember { mutableIntStateOf(90) }
@@ -151,10 +155,34 @@ fun DebugRenderScreen() {
     var view by remember { mutableStateOf<GlDebugView?>(null) }
     var scrubMs by remember { mutableStateOf<Long?>(null) }
     var previewBackend by remember { mutableStateOf(PreviewBackendPrefs.read(context)) }
+    var testProjects by remember { mutableStateOf<List<Project>>(emptyList()) }
+    var selectedTestProjectId by remember { mutableStateOf<String?>(null) }
+    var consistencyRunning by remember { mutableStateOf(false) }
+    var consistencyText by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         library = withContext(Dispatchers.IO) {
             runCatching { repository.listVideos() }.getOrDefault(emptyList())
+        }
+        testProjects = withContext(Dispatchers.IO) {
+            runCatching { projectStore.list() }.getOrDefault(emptyList())
+        }
+        selectedTestProjectId = testProjects.firstOrNull()?.id
+    }
+
+    fun runConsistency(project: Project) {
+        if (consistencyRunning) return
+        consistencyRunning = true
+        consistencyText = "正在导出测试片段…"
+        scope.launch {
+            val report = withContext(Dispatchers.IO) {
+                ConsistencyCheck.run(project, project.exportSettings) { text ->
+                    scope.launch(Dispatchers.Main.immediate) { consistencyText = text }
+                }
+            }
+            consistencyText = report.summary() +
+                if (report.passed) " · 通过" else " · 未达标（≥0.98）"
+            consistencyRunning = false
         }
     }
 
@@ -266,6 +294,58 @@ fun DebugRenderScreen() {
             color = Palette.Muted,
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
         )
+
+        // Preview-vs-export consistency (EDITOR-SPEC §13.3, issue #12b): exports
+        // a project, then compares three frames against the preview compositor.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "一致性测试",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+            if (testProjects.isEmpty()) {
+                Text(
+                    text = "暂无工程",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+            } else {
+                testProjects.take(3).forEach { project ->
+                    ModeChip(
+                        label = project.name,
+                        selected = selectedTestProjectId == project.id,
+                        onClick = { selectedTestProjectId = project.id },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            ActionChip(
+                label = if (consistencyRunning) "检查中…" else "运行",
+                enabled = !consistencyRunning && testProjects.isNotEmpty(),
+                onClick = {
+                    val project = testProjects.firstOrNull {
+                        it.id == selectedTestProjectId
+                    } ?: return@ActionChip
+                    runConsistency(project)
+                },
+            )
+        }
+        if (consistencyText.isNotBlank()) {
+            Text(
+                text = consistencyText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Accent2,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+            )
+        }
 
         AndroidView(
             factory = { ctx ->

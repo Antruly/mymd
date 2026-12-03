@@ -1,6 +1,9 @@
 package com.mymd.app.ui.editor
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.Manifest
+import android.os.Build
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaCodecList
@@ -73,6 +76,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,6 +88,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -103,6 +108,7 @@ import com.mymd.app.edit.EXPORT_AUDIO_OPTIONS
 import com.mymd.app.edit.EXPORT_BITRATE_OPTIONS
 import com.mymd.app.edit.EXPORT_FPS_OPTIONS
 import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportEncoder
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.FfmpegEditor
@@ -148,6 +154,8 @@ import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
 import com.mymd.app.model.isStickerClip
+import com.mymd.app.service.ExportJobs
+import com.mymd.app.service.ExportService
 import com.mymd.app.model.moveTrack
 import com.mymd.app.model.moveVideoTrack
 import com.mymd.app.model.reflowTracks
@@ -221,6 +229,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var export by remember { mutableStateOf<ExportState?>(null) }
     var exportResult by remember { mutableStateOf<TimelineExportResult?>(null) }
     var exportSheet by remember { mutableStateOf(false) }
+    // True while the GL pipeline owns the export (runs in ExportService).
+    var glExport by remember { mutableStateOf(ExportJobs.active) }
+    val jobState by ExportJobs.state.collectAsState()
+    val jobOutcome by ExportJobs.outcome.collectAsState()
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
     // Immutable capability probe; drives the HEVC option and its fallback.
     val hevcSupported = remember { isHevcEncodingSupported() }
     var extracting by remember { mutableStateOf(false) }
@@ -667,6 +682,33 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         }
     }
 
+    // Mirrors the foreground export service into the blocking dialog. Locking
+    // the screen or recreating the activity does not lose progress (#12b).
+    LaunchedEffect(jobState, glExport) {
+        if (!glExport) return@LaunchedEffect
+        val job = jobState ?: return@LaunchedEffect
+        export = ExportState(running = job.running, fraction = job.fraction, label = job.label)
+    }
+    LaunchedEffect(jobOutcome, glExport) {
+        if (!glExport) return@LaunchedEffect
+        val result = jobOutcome ?: return@LaunchedEffect
+        glExport = false
+        ExportJobs.consumeOutcome()
+        when {
+            result.ok -> {
+                export = null
+                exportResult = result
+            }
+            result.error == "已取消" -> export = null
+            else -> export = ExportState(
+                running = false,
+                fraction = 0f,
+                label = "",
+                error = result.error ?: "导出失败，请重试",
+            )
+        }
+    }
+
     // Debounced autosave: any structural change lands within 400 ms, stamping
     // the live playhead so reopening resumes where the user left off.
     LaunchedEffect(project) {
@@ -719,9 +761,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     /**
-     * Runs the export with [settings]: HEVC falls back to H.264 on devices
-     * without an encoder, the choice is persisted on the project and in shared
-     * preferences (the next project's default), then ffmpeg runs single-pass.
+     * Runs the export with [settings]. The default GL pipeline is the same
+     * renderer as the preview and runs in a dataSync foreground service
+     * (issue #12b); the `兼容（ffmpeg）` encoder keeps the old single-pass path
+     * for devices whose MediaCodec encoder cannot open a surface.
      */
     fun startExport(settings: ExportSettings) {
         val current = project ?: return
@@ -740,6 +783,22 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         // Autosave already watches the project, so the preset persists with it.
         project = current.copy(exportSettings = actual)
         playback.pause()
+        if (actual.encoder == ExportEncoder.GL) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                runCatching {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            glExport = true
+            export = ExportState(running = true, fraction = 0f, label = "正在导出")
+            ExportService.start(context, current.id, actual)
+            return
+        }
         export = ExportState(running = true, fraction = 0f, label = "正在导出")
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -1681,7 +1740,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     export?.let { state ->
         ExportDialog(
             state = state,
-            onCancel = { if (state.running) exporter.cancel() else export = null },
+            onCancel = {
+                if (state.running) {
+                    if (glExport) ExportService.cancel(context) else exporter.cancel()
+                } else {
+                    export = null
+                }
+            },
         )
     }
 
@@ -3566,6 +3631,9 @@ private fun loadExportPrefs(context: Context): ExportSettings? {
         }.getOrDefault(ExportCodec.H264),
         bitrateMbps = prefs.getInt("bitrateMbps", 8),
         audioKbps = prefs.getInt("audioKbps", 192),
+        encoder = runCatching {
+            ExportEncoder.valueOf(prefs.getString("encoder", "")!!)
+        }.getOrDefault(ExportEncoder.GL),
     ).normalized()
 }
 
@@ -3578,6 +3646,7 @@ private fun saveExportPrefs(context: Context, settings: ExportSettings) {
         .putString("codec", settings.codec.name)
         .putInt("bitrateMbps", settings.bitrateMbps)
         .putInt("audioKbps", settings.audioKbps)
+        .putString("encoder", settings.encoder.name)
         .apply()
 }
 
@@ -3665,6 +3734,12 @@ private fun ExportSheet(
                 },
                 selected = settings.fps,
                 onSelect = { settings = settings.copy(fps = it) },
+            )
+            ExportOptionRow(
+                label = "编码器",
+                options = ExportEncoder.entries.map { it.label to it },
+                selected = settings.encoder,
+                onSelect = { settings = settings.copy(encoder = it) },
             )
             ExportOptionRow(
                 label = "编码",

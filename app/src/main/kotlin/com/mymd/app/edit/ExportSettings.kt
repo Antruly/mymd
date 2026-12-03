@@ -17,6 +17,17 @@ enum class ExportCodec(val mime: String) {
     HEVC("video/hevc"),
 }
 
+/**
+ * Which pipeline draws the export (issue #12b). [GL] composites through the
+ * same [com.mymd.app.render.GlCompositor] as the preview, so exported frames
+ * cannot drift from what the editor shows; [FFMPEG] is the compatibility path
+ * for devices whose MediaCodec encoder cannot open a surface.
+ */
+enum class ExportEncoder(val label: String) {
+    GL("GL（与预览一致）"),
+    FFMPEG("兼容（ffmpeg）"),
+}
+
 /** Frame rates offered by the export sheet; `0` keeps the project frame rate. */
 val EXPORT_FPS_OPTIONS = listOf(0, 24, 30, 60)
 
@@ -38,6 +49,8 @@ data class ExportSettings(
     val bitrateMbps: Int = 8,
     val audioKbps: Int = 192,
     val name: String = "",
+    /** Rendering pipeline; GL is the default so preview and export agree. */
+    val encoder: ExportEncoder = ExportEncoder.GL,
 )
 
 /** Clamps loaded values to the options the sheet actually offers. */

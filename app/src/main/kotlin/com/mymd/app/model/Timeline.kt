@@ -1,6 +1,7 @@
 package com.mymd.app.model
 
 import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportEncoder
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.normalized
@@ -815,6 +816,7 @@ object TimelineJson {
             put("bitrateMbps", settings.bitrateMbps)
             put("audioKbps", settings.audioKbps)
             put("name", settings.name)
+            put("encoder", settings.encoder.name)
         })
         root.put("tracks", JSONArray().apply {
             project.tracks.forEach { track ->
@@ -892,6 +894,11 @@ object TimelineJson {
             bitrateMbps = json.optInt("bitrateMbps", 8),
             audioKbps = json.optInt("audioKbps", 192),
             name = json.optString("name", ""),
+            encoder = runCatching {
+                ExportEncoder.valueOf(
+                    json.optString("encoder", ExportEncoder.GL.name),
+                )
+            }.getOrDefault(ExportEncoder.GL),
         ).normalized()
     }
 

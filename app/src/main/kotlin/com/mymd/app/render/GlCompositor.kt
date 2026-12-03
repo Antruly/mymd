@@ -7,6 +7,7 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.opengl.EGLExt
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLUtils
@@ -86,7 +87,12 @@ class GlCompositor(private val output: Surface) {
         var glName: Int = 0
     }
 
-    private class FrameRequest(val layers: List<GlLayer>, val timeMs: Long)
+    private class FrameRequest(
+        val layers: List<GlLayer>,
+        val timeMs: Long,
+        /** Encoder timestamp for `eglPresentationTimeANDROID`, null for display. */
+        val presentationTimeNs: Long? = null,
+    )
 
     private val thread = HandlerThread("GlCompositor").apply { start() }
     private val handler = Handler(thread.looper)
@@ -236,7 +242,63 @@ class GlCompositor(private val output: Surface) {
         if (stopped.get()) return
         // Copy matrices now: callers are free to mutate or reuse their arrays,
         // and sort once here so the render thread only walks a stable list.
-        val snapshot = layers
+        val snapshot = snapshot(layers)
+        pendingFrame.set(FrameRequest(snapshot, timeMs))
+        if (frameQueued.compareAndSet(false, true)) {
+            val posted = handler.post(renderRunnable)
+            if (!posted) {
+                frameQueued.set(false)
+                stopped.set(true)
+            }
+        }
+    }
+
+    /**
+     * Draws [layers] and swaps the buffer before returning (issue #12b).
+     * Used by the exporter, where every frame must reach the encoder surface
+     * in order: unlike [drawFrame] this never coalesces or drops a frame.
+     * [presentationTimeNs] is passed to `eglPresentationTimeANDROID` so the
+     * encoder timestamps the frame instead of stamping it with wall time.
+     *
+     * Returns false when the compositor is stopped or the frame could not be
+     * rendered; the caller should abort an export in that case.
+     */
+    fun drawFrameSync(
+        layers: List<GlLayer>,
+        timeMs: Long,
+        presentationTimeNs: Long? = null,
+    ): Boolean {
+        if (stopped.get()) return false
+        if (Looper.myLooper() == thread.looper) {
+            // Never deadlock a GL callback; the capture/export loops run on
+            // their own thread, so this path is only a defensive fallback.
+            return false
+        }
+        val snapshot = snapshot(layers)
+        val latch = CountDownLatch(1)
+        val rendered = AtomicBoolean(false)
+        val posted = handler.post {
+            if (!stopped.get() && ensureEgl()) {
+                // A queued asynchronous frame would otherwise render after
+                // this one and leave a stale image on the encoder surface.
+                pendingFrame.set(null)
+                render(FrameRequest(snapshot, timeMs, presentationTimeNs))
+                rendered.set(true)
+            }
+            latch.countDown()
+        }
+        if (!posted) return false
+        return try {
+            latch.await(10, TimeUnit.SECONDS) && rendered.get()
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    /** Deep-copies a layer list so the render thread sees a stable snapshot. */
+    private fun snapshot(layers: List<GlLayer>): List<GlLayer> =
+        layers
             .sortedBy { it.z }
             .map {
                 GlLayer(
@@ -248,15 +310,6 @@ class GlCompositor(private val output: Surface) {
                     texMatrix = it.texMatrix?.copyOf(),
                 )
             }
-        pendingFrame.set(FrameRequest(snapshot, timeMs))
-        if (frameQueued.compareAndSet(false, true)) {
-            val posted = handler.post(renderRunnable)
-            if (!posted) {
-                frameQueued.set(false)
-                stopped.set(true)
-            }
-        }
-    }
 
     /**
      * Uploads [bitmap] as an RGBA texture and returns its id, or -1 on failure.
@@ -281,6 +334,37 @@ class GlCompositor(private val output: Surface) {
             -1
         }
     }
+
+    /**
+     * Re-uploads [bitmap] into an existing texture id returned by [upload].
+     * Used by the exporter's per-frame overlay canvas (issue #12b); the same
+     * bitmap may be mutated between calls. Blocks until the GL thread is done.
+     */
+    fun updateTexture(id: Int, bitmap: Bitmap): Boolean {
+        if (stopped.get() || id <= 0) return false
+        if (Looper.myLooper() == thread.looper) return updateTextureOnGlThread(id, bitmap)
+        val latch = CountDownLatch(1)
+        var result = false
+        val posted = handler.post {
+            result = updateTextureOnGlThread(id, bitmap)
+            latch.countDown()
+        }
+        if (!posted) return false
+        return try {
+            if (latch.await(5, TimeUnit.SECONDS)) result else false
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun updateTextureOnGlThread(id: Int, bitmap: Bitmap): Boolean {
+        if (stopped.get() || bitmap.isRecycled || !uploaded.containsKey(id)) return false
+        if (!ensureEgl()) return false
+        uploaded[id] = bitmap
+        return uploadTexture(id, bitmap)
+    }
+
 
     /**
      * Creates an OES texture bound to a fresh [SurfaceTexture] on the GL
@@ -461,6 +545,13 @@ class GlCompositor(private val output: Surface) {
             // next frame rebuild the EGL state and re-upload the textures.
             teardownEgl()
             return
+        }
+
+        // Encoder input surfaces timestamp frames from EGL, not from a
+        // MediaCodec input buffer; without this the muxer would see wall
+        // clock instead of the timeline position (issue #12b).
+        frame.presentationTimeNs?.let { pts ->
+            EGLExt.eglPresentationTimeANDROID(display, eglSurface, pts)
         }
 
         if (!EGL14.eglSwapBuffers(display, eglSurface)) {

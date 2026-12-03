@@ -30,6 +30,9 @@ object AppDirs {
     val photos: File get() = File(root(), "media/photos")
     val audio: File get() = File(root(), "media/audio")
 
+    /** Timeline exports (SPEC §13); the GL pipeline writes here. */
+    val exports: File get() = File(root(), "media/导出")
+
     /** Parent of the typed media dirs; origin folders are relative to this. */
     val mediaRoot: File get() = File(root(), "media")
 

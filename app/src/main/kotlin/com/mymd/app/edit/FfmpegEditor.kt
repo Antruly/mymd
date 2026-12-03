@@ -44,7 +44,12 @@ class FfmpegEditor {
         val session = try {
             FFmpegKit.executeAsync(
                 EditPlan.toCommandLine(args),
-                { s: FFmpegSession -> outcome[0] = complete(s, latch) },
+                { s: FFmpegSession ->
+                    // Publish the result before releasing the latch: the run()
+                    // caller reads it immediately after await() returns.
+                    outcome[0] = complete(s)
+                    latch.countDown()
+                },
                 null,
                 { statistics ->
                     val time = statistics.time
@@ -75,11 +80,10 @@ class FfmpegEditor {
         }
     }
 
-    private fun complete(session: FFmpegSession, latch: CountDownLatch): Result {
+    private fun complete(session: FFmpegSession): Result {
         val code = session.returnCode
         val tail = session.logs.takeLast(20).joinToString("\n") { it.message }
         lastLogTail = tail
-        latch.countDown()
         return when {
             cancelled || (code != null && ReturnCode.isCancel(code)) ->
                 Result(false, "已取消")

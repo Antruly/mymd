@@ -21,6 +21,8 @@ import com.mymd.app.ui.HomeScreen
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.LocalMediaImageLoader
 import com.mymd.app.ui.PhotoViewer
+import com.mymd.app.ui.PlayerScreen
+import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.ScreenStub
 import com.mymd.app.ui.theme.MyMDTheme
@@ -64,7 +66,8 @@ class MainActivity : ComponentActivity() {
                             Screen.Home -> HomeScreen(repository, vaultStore)
                             is Screen.Folder -> FolderScreen(repository, screen.kind)
                             is Screen.PhotoViewer -> PhotoViewer(screen.items, screen.startIndex)
-                            is Screen.Player -> ScreenStub("播放")
+                            is Screen.Player -> PlayerScreen(screen.item)
+                            is Screen.VaultPlayer -> VaultPlayerScreen(screen.entry, vaultStore)
                             is Screen.Trim -> ScreenStub("剪辑")
                             is Screen.Mosaic -> ScreenStub("马赛克")
                             Screen.Vault -> ScreenStub("保险箱")

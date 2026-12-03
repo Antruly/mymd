@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import coil.ImageLoader
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
+import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.theme.Palette
 
 sealed interface Screen {
@@ -36,6 +37,7 @@ sealed interface Screen {
     data class Folder(val kind: MediaKind) : Screen
     data class PhotoViewer(val items: List<MediaItem>, val startIndex: Int) : Screen
     data class Player(val item: MediaItem) : Screen
+    data class VaultPlayer(val entry: VaultEntry) : Screen
     data class Trim(val item: MediaItem) : Screen
     data class Mosaic(val item: MediaItem) : Screen
     data object Vault : Screen

@@ -65,6 +65,7 @@ data class VaultEntry(
 ### 4.1 密钥
 
 - 主密钥 `master`：32 字节随机（`SecureRandom`），文本形式 `MYMD-KEY-1:` + Base64(master)，末尾换行；导出为 `.mymdkey` 文件。
+- 导出落点：API 29+ 直接写入 `Downloads/MyMD-密钥-<yyyyMMdd-HHmmss>.mymdkey`（MediaStore，无需权限）；API 28 及以下或写入失败时退回 SAF 保存对话框。导出后 Snackbar 显示完整路径。
 - 本地保存：主密钥用 AndroidKeyStore 里的 AES-256-GCM 密钥（别名 `mymd-vault-key`）包裹后存 `SharedPreferences("vault")/master_wrapped`，磁盘上不出现明文密钥；App 启动后可自动解包，实现「密钥自动加载」。**密码永不落盘。**
 - 解包失败（换机、恢复备份、Keystore 被重置）视为未加载密钥，必须导入 `.mymdkey`。
 - 解锁密钥 `kek = HKDF-SHA256(ikm = master, salt = "MyMD|vault|v1", info = "wrap|" + passwordUTF8, L = 32)`。自己实现 HKDF（HMAC-SHA256），不引入库。

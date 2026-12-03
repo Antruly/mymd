@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -31,7 +32,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -65,6 +67,9 @@ import androidx.compose.ui.unit.dp
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.VaultStore
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.ThemeMode
+import com.mymd.app.ui.theme.ThemePrefs
+import com.mymd.app.ui.theme.label
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -76,7 +81,11 @@ private const val PULL_OPEN_DP = 140f
 
 /** Settings: storage path, encrypted count, key state and the hidden entrance. */
 @Composable
-fun SettingsScreen(store: VaultStore) {
+fun SettingsScreen(
+    store: VaultStore,
+    themeMode: ThemeMode,
+    onThemeChange: (ThemeMode) -> Unit,
+) {
     val state = LocalAppState.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -87,6 +96,7 @@ fun SettingsScreen(store: VaultStore) {
     var taps by remember { mutableIntStateOf(0) }
     var firstTapAt by remember { mutableLongStateOf(0L) }
     var keyExportText by remember { mutableStateOf<String?>(null) }
+    var themeDialog by remember { mutableStateOf(false) }
 
 
     fun openVault() {
@@ -161,6 +171,12 @@ fun SettingsScreen(store: VaultStore) {
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                SettingRow(
+                    icon = Icons.Filled.Palette,
+                    title = "外观",
+                    value = themeMode.label,
+                    onClick = { themeDialog = true },
+                )
                 // Storage path: long-press copies it.
                 SettingRow(
                     icon = Icons.Filled.Storage,
@@ -225,6 +241,73 @@ fun SettingsScreen(store: VaultStore) {
             onDismiss = { keyExportText = null },
         )
     }
+
+    if (themeDialog) {
+        ThemeDialog(
+            current = themeMode,
+            onSelect = { mode ->
+                ThemePrefs.write(context, mode)
+                onThemeChange(mode)
+                themeDialog = false
+            },
+            onDismiss = { themeDialog = false },
+        )
+    }
+}
+
+/** Three-way appearance picker; the choice applies immediately. */
+@Composable
+private fun ThemeDialog(
+    current: ThemeMode,
+    onSelect: (ThemeMode) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.SurfaceHi,
+        titleContentColor = Palette.Ink,
+        textContentColor = Palette.Ink,
+        title = {
+            Text(
+                text = "外观",
+                style = MaterialTheme.typography.titleMedium,
+            )
+        },
+        text = {
+            Column(Modifier.fillMaxWidth()) {
+                ThemeMode.values().forEach { mode ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelect(mode) }
+                            .padding(horizontal = 4.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = Palette.Ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (mode == current) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                tint = Palette.Accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消", color = Palette.Muted)
+            }
+        },
+    )
 }
 
 /** One settings line; supports tap and long-press, with an optional trailing slot. */

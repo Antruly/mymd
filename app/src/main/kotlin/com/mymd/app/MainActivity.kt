@@ -1,14 +1,23 @@
 package com.mymd.app
 
+import android.content.res.Configuration
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
-import android.graphics.Color
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import coil.ImageLoader
 import coil.decode.VideoFrameDecoder
@@ -20,31 +29,40 @@ import com.mymd.app.ui.FolderScreen
 import com.mymd.app.ui.HomeScreen
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.LocalMediaImageLoader
+import com.mymd.app.ui.MosaicScreen
 import com.mymd.app.ui.PhotoViewer
 import com.mymd.app.ui.PlayerScreen
-import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.Screen
-import com.mymd.app.ui.TrimScreen
-import com.mymd.app.ui.MosaicScreen
 import com.mymd.app.ui.SettingsScreen
+import com.mymd.app.ui.TrimScreen
+import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.VaultScreen
 import com.mymd.app.ui.theme.MyMDTheme
 import com.mymd.app.ui.theme.Palette
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.ui.Modifier
+import com.mymd.app.ui.theme.ThemeMode
+import com.mymd.app.ui.theme.ThemePrefs
+import com.mymd.app.ui.theme.resolveTheme
 
 class MainActivity : ComponentActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppDirs.init(applicationContext)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-        )
+
+        val storedMode = ThemePrefs.read(this)
+        val systemDark = (resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val initialDark = resolveTheme(storedMode, systemDark)
+        Palette.dark = initialDark
+        applySystemBars(initialDark)
         setContent {
-            MyMDTheme {
-                val context = LocalContext.current.applicationContext
+            val context = LocalContext.current.applicationContext
+            var themeMode by remember { mutableStateOf(storedMode) }
+            val dark = resolveTheme(themeMode, isSystemInDarkTheme())
+            Palette.dark = dark
+            LaunchedEffect(dark) { applySystemBars(dark) }
+
+            MyMDTheme(dark = dark) {
                 val repository = remember { MediaRepository(context) }
                 val vaultStore = remember { VaultStore(context) }
                 val state = remember { AppState() }
@@ -74,11 +92,31 @@ class MainActivity : ComponentActivity() {
                             is Screen.Trim -> TrimScreen(screen.item, repository)
                             is Screen.Mosaic -> MosaicScreen(screen.item, repository)
                             Screen.Vault -> VaultScreen(vaultStore, repository)
-                            Screen.Settings -> SettingsScreen(vaultStore)
+                            Screen.Settings -> SettingsScreen(
+                                store = vaultStore,
+                                themeMode = themeMode,
+                                onThemeChange = { themeMode = it },
+                            )
                         }
                     }
                 }
             }
         }
+    }
+
+    /** Status/navigation bar icons follow the resolved theme instead of the OS mode. */
+    private fun applySystemBars(dark: Boolean) {
+        enableEdgeToEdge(
+            statusBarStyle = if (dark) {
+                SystemBarStyle.dark(Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            },
+            navigationBarStyle = if (dark) {
+                SystemBarStyle.dark(Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            },
+        )
     }
 }

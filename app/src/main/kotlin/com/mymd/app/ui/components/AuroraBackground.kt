@@ -37,12 +37,18 @@ import androidx.compose.ui.unit.dp
 import com.mymd.app.ui.theme.Palette
 import kotlin.random.Random
 
-private val BackgroundTop = Color(0xFF060A12)
-private val BackgroundBottom = Color(0xFF080D18)
+private val BackgroundTopDark = Color(0xFF060A12)
+private val BackgroundBottomDark = Color(0xFF080D18)
+private val BackgroundTopLight = Color(0xFFF4F7FC)
+private val BackgroundBottomLight = Color(0xFFF1F5FB)
 
 private val AuroraTeal = Color(0xFF1E6F63)
 private val AuroraIndigo = Color(0xFF2A4F8F)
 private val AuroraDeepTeal = Color(0xFF1B4A6B)
+
+private val AuroraTealLight = Color(0xFF22D3C5)
+private val AuroraBlueLight = Color(0xFF3A8DFF)
+private val AuroraDeepLight = Color(0xFF1E6FE0)
 
 private class AuroraBlob(
     val xFraction: Float,
@@ -56,10 +62,17 @@ private class AuroraBlob(
 )
 
 /** Positions are fractions of the canvas; drift stays well under 40dp. */
-private val AuroraBlobs = listOf(
+private val AuroraBlobsDark = listOf(
     AuroraBlob(-0.02f, -0.02f, 300f, AuroraTeal, 0.16f, 34f, 26f, 1.10f),
     AuroraBlob(1.04f, 0.10f, 310f, AuroraIndigo, 0.14f, -28f, 40f, 1.12f),
     AuroraBlob(0.36f, 1.00f, 340f, AuroraDeepTeal, 0.12f, 22f, -30f, 1.06f),
+)
+
+/** Light mode keeps the same drift with pale teal/blue light (alpha <= .10). */
+private val AuroraBlobsLight = listOf(
+    AuroraBlob(-0.02f, -0.02f, 300f, AuroraTealLight, 0.10f, 34f, 26f, 1.10f),
+    AuroraBlob(1.04f, 0.10f, 310f, AuroraBlueLight, 0.08f, -28f, 40f, 1.12f),
+    AuroraBlob(0.36f, 1.00f, 340f, AuroraDeepLight, 0.06f, 22f, -30f, 1.06f),
 )
 
 private const val PARTICLE_COUNT = 28
@@ -76,6 +89,7 @@ fun AuroraBackground(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val animationsOn = rememberAnimationsEnabled()
+    val dark = Palette.dark
 
     val drift: List<State<Float>> = if (animationsOn) {
         val transition = rememberInfiniteTransition(label = "aurora")
@@ -153,14 +167,23 @@ fun AuroraBackground(
                 .drawWithCache {
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
                     val random = Random(7)
+                    val particleColors = if (dark) {
+                        listOf(Palette.Accent, Palette.Blue)
+                    } else {
+                        listOf(Palette.Accent2, Palette.Accent)
+                    }
                     val params = FloatArray(PARTICLE_COUNT * PARTICLE_STRIDE)
                     val paints = Array(PARTICLE_COUNT) { index ->
                         val x = random.nextFloat()
                         val y = random.nextFloat()
                         val coreDp = 0.6f + random.nextFloat() * 1.4f
                         val speedDp = 8f + random.nextFloat() * 6f
-                        val alpha = 0.10f + random.nextFloat() * 0.35f
-                        val color = if (random.nextBoolean()) Palette.Accent else Palette.Blue
+                        val alpha = if (dark) {
+                            0.10f + random.nextFloat() * 0.35f
+                        } else {
+                            0.05f + random.nextFloat() * 0.09f
+                        }
+                        val color = particleColors[if (random.nextBoolean()) 1 else 0]
                         val base = index * PARTICLE_STRIDE
                         val haloPx = coreDp.dp.toPx() * 4f
                         params[base] = x
@@ -188,6 +211,7 @@ fun AuroraBackground(
                                 height = height,
                                 density = density,
                                 drift = drift,
+                                dark = dark,
                             )
                             val native = drawContext.canvas.nativeCanvas
                             native.save()
@@ -215,17 +239,25 @@ private class AuroraBitmap {
     var width = 0
     var height = 0
     var lastProgress = floatArrayOf(-1f, -1f, -1f)
+    var lastDark: Boolean? = null
 
     private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val blobPaints = Array(AuroraBlobs.size) { Paint(Paint.ANTI_ALIAS_FLAG) }
-    private val shadersReady = BooleanArray(AuroraBlobs.size)
+    private val blobPaints = Array(AuroraBlobsDark.size) { Paint(Paint.ANTI_ALIAS_FLAG) }
+    private val shadersReady = BooleanArray(AuroraBlobsDark.size)
 
     fun render(
         width: Int,
         height: Int,
         density: Density,
         drift: List<State<Float>>,
+        dark: Boolean,
     ): Bitmap {
+        if (lastDark != dark) {
+            lastDark = dark
+            bitmap = null
+            canvas = null
+        }
+        val blobs = if (dark) AuroraBlobsDark else AuroraBlobsLight
         val scale = AURORA_DOWNSCALE
         val targetWidth = (width * scale).toInt().coerceAtLeast(1)
         val targetHeight = (height * scale).toInt().coerceAtLeast(1)
@@ -240,8 +272,8 @@ private class AuroraBitmap {
                 0f,
                 0f,
                 targetHeight.toFloat(),
-                BackgroundTop.toArgb(),
-                BackgroundBottom.toArgb(),
+                (if (dark) BackgroundTopDark else BackgroundTopLight).toArgb(),
+                (if (dark) BackgroundBottomDark else BackgroundBottomLight).toArgb(),
                 Shader.TileMode.CLAMP,
             )
             shadersReady.fill(false)
@@ -253,7 +285,7 @@ private class AuroraBitmap {
 
         // The slow drift redraws the aurora only when a blob actually moved.
         var dirty = false
-        for (index in AuroraBlobs.indices) {
+        for (index in blobs.indices) {
             val progress = drift[index].value
             if (progress != lastProgress[index]) {
                 lastProgress[index] = progress
@@ -271,8 +303,8 @@ private class AuroraBitmap {
         )
         val widthPx = targetWidth.toFloat()
         val heightPx = targetHeight.toFloat()
-        for (index in AuroraBlobs.indices) {
-            val blob = AuroraBlobs[index]
+        for (index in blobs.indices) {
+            val blob = blobs[index]
             val paint = blobPaints[index]
             if (!shadersReady[index]) {
                 val radiusPx = with(density) { (blob.radiusDp * scale).dp.toPx() }

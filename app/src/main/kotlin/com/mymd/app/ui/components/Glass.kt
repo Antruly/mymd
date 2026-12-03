@@ -66,29 +66,37 @@ fun GlassCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(corner)
+    val dark = Palette.dark
+    val fill = if (dark) {
+        Brush.verticalGradient(
+            listOf(Palette.Surface, Palette.Surface.copy(alpha = 0.78f)),
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(Color.White.copy(alpha = 0.96f), Color.White.copy(alpha = 0.90f)),
+        )
+    }
     Column(
         modifier = modifier
             .shadow(
-                elevation = 18.dp,
+                elevation = if (dark) 18.dp else 8.dp,
                 shape = shape,
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.5f),
-                spotColor = Color.Black.copy(alpha = 0.6f),
+                ambientColor = if (dark) Color.Black.copy(alpha = 0.5f) else Color(0xFF0C1626).copy(alpha = 0.10f),
+                spotColor = if (dark) Color.Black.copy(alpha = 0.6f) else Color(0xFF0C1626).copy(alpha = 0.12f),
             )
             .clip(shape)
-            .background(
-                Brush.verticalGradient(
-                    listOf(Palette.Surface, Palette.Surface.copy(alpha = 0.78f)),
-                ),
-            )
+            .background(fill)
             .drawWithContent {
-                // 1dp inner highlight along the top edge, before the content.
-                drawLine(
-                    color = Color.White.copy(alpha = 0.06f),
-                    start = Offset(0f, 0.5.dp.toPx()),
-                    end = Offset(size.width, 0.5.dp.toPx()),
-                    strokeWidth = 1.dp.toPx(),
-                )
+                // 1dp inner highlight along the top edge, dark glass only.
+                if (dark) {
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.06f),
+                        start = Offset(0f, 0.5.dp.toPx()),
+                        end = Offset(size.width, 0.5.dp.toPx()),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
                 drawContent()
             }
             .border(1.dp, Palette.Line, shape),
@@ -99,6 +107,7 @@ fun GlassCard(
 /** 40dp glass square for header actions. */
 @Composable
 fun GlassIconButton(icon: ImageVector, description: String, onClick: () -> Unit) {
+    val dark = Palette.dark
     PressableScale {
         Box(
             modifier = it
@@ -107,8 +116,8 @@ fun GlassIconButton(icon: ImageVector, description: String, onClick: () -> Unit)
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            Palette.Surface.copy(alpha = 0.85f),
-                            Palette.Surface.copy(alpha = 0.70f),
+                            if (dark) Palette.Surface.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.94f),
+                            if (dark) Palette.Surface.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.84f),
                         ),
                     ),
                 )
@@ -169,6 +178,7 @@ fun AccentFab(
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(percent = 50)
+    val dark = Palette.dark
     PressableScale(enabled = enabled) {
         Box(
             modifier = modifier
@@ -185,12 +195,21 @@ fun AccentFab(
                         scaleY = 1.18f
                     }
                     .background(
-                        Brush.horizontalGradient(
-                            listOf(
-                                Palette.Accent.copy(alpha = 0.35f),
-                                Palette.Accent2.copy(alpha = 0.35f),
-                            ),
-                        ),
+                        if (dark) {
+                            Brush.horizontalGradient(
+                                listOf(
+                                    Palette.Accent.copy(alpha = 0.35f),
+                                    Palette.Accent2.copy(alpha = 0.35f),
+                                ),
+                            )
+                        } else {
+                            Brush.horizontalGradient(
+                                listOf(
+                                    Color.Black.copy(alpha = 0.06f),
+                                    Color.Black.copy(alpha = 0.06f),
+                                ),
+                            )
+                        },
                         shape,
                     ),
             )
@@ -198,15 +217,20 @@ fun AccentFab(
                 modifier = Modifier
                     .height(52.dp)
                     .shadow(
-                        elevation = 16.dp,
+                        elevation = if (dark) 16.dp else 8.dp,
                         shape = shape,
-                        ambientColor = Palette.Accent.copy(alpha = 0.30f),
-                        spotColor = Palette.Accent2.copy(alpha = 0.35f),
+                        ambientColor = if (dark) {
+                            Palette.Accent.copy(alpha = 0.30f)
+                        } else {
+                            Color.Black.copy(alpha = 0.18f)
+                        },
+                        spotColor = if (dark) {
+                            Palette.Accent2.copy(alpha = 0.35f)
+                        } else {
+                            Color.Black.copy(alpha = 0.20f)
+                        },
                     )
-                    .background(
-                        Brush.horizontalGradient(listOf(Palette.Accent, Palette.Accent2)),
-                        shape,
-                    )
+                    .background(Palette.AccentBrush, shape)
                     .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -398,7 +422,7 @@ private fun SliderTrack(
     thumbSize: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val active = Brush.horizontalGradient(listOf(Palette.Accent2, Palette.Accent))
+    val active = Palette.AccentBrush
     Canvas(modifier) {
         val width = size.width
         val centerY = size.height / 2f
@@ -410,7 +434,7 @@ private fun SliderTrack(
 
         val corners = CornerRadius(trackPx / 2f, trackPx / 2f)
         drawRoundRect(
-            color = Color.White.copy(alpha = 0.14f),
+            color = if (Palette.dark) Color.White.copy(alpha = 0.14f) else Palette.Ink.copy(alpha = 0.12f),
             topLeft = Offset(inset, centerY - trackPx / 2f),
             size = Size(usable, trackPx),
             cornerRadius = corners,
@@ -427,8 +451,8 @@ private fun SliderTrack(
         }
         fractions.forEach { fraction ->
             val center = Offset(xOf(fraction), centerY)
-            // 2dp white ring around the accent thumb.
-            drawCircle(Color.White, radius, center)
+            // 2dp ring around the accent thumb (white on glass, page bg in light).
+            drawCircle(if (Palette.dark) Color.White else Palette.Canvas, radius, center)
             drawCircle(Palette.Accent, (radius - 2.dp.toPx()).coerceAtLeast(1f), center)
         }
     }

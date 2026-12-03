@@ -1,43 +1,62 @@
 package com.mymd.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Photo
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -51,12 +70,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -65,6 +83,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
+import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.VaultStore
 import com.mymd.app.model.MediaItem
@@ -97,12 +116,10 @@ internal fun OnResume(onResume: () -> Unit) {
     }
 }
 
-/** Per-kind totals for the home dashboard. */
-private data class KindStat(val count: Int, val bytes: Long, val latest: Long)
+/** Per-kind totals for the workbench. */
+private data class KindStat(val count: Int, val bytes: Long)
 
-private val TabularNumerals = TextStyle(fontFeatureSettings = "tnum")
-
-private val TitleBrush = Brush.verticalGradient(listOf(Color.White, Color(0xFFBFD3EA)))
+private val DarkTitleBrush = Brush.verticalGradient(listOf(Color.White, Color(0xFFBFD3EA)))
 
 private val RecentGradients = listOf(
     Color(0xFF155063) to Color(0xFF3BE8C8),
@@ -113,34 +130,50 @@ private val RecentGradients = listOf(
     Color(0xFF3A2B52) to Color(0xFFB79BFF),
 )
 
+private enum class Tool { TRIM, MOSAIC, EXTRACT, PHOTO_EDIT }
+
+/** CapCut-style workbench: hero, four tools, library chips and recent media. */
 @Suppress("UNUSED_PARAMETER")
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     val state = LocalAppState.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val workDir = AppDirs.videos.parentFile?.absolutePath.orEmpty()
 
     var stats by remember { mutableStateOf<Map<MediaKind, KindStat>>(emptyMap()) }
+    var videos by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var photos by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var audio by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var recent by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
     var importDone by remember { mutableStateOf(0) }
     var importTotal by remember { mutableStateOf(0) }
 
+    var sourceSheet by remember { mutableStateOf(false) }
+    var actionItem by remember { mutableStateOf<MediaItem?>(null) }
+    var quickItem by remember { mutableStateOf<MediaItem?>(null) }
+    var tool by remember { mutableStateOf<Tool?>(null) }
+
     suspend fun refresh() {
-        val (videos, photos, audio) = coroutineScope {
-            val v = async { repository.listVideos() }
-            val p = async { repository.listPhotos() }
-            val a = async { repository.listAudio() }
-            Triple(v.await(), p.await(), a.await())
+        val (v, p, a) = coroutineScope {
+            val vv = async { repository.listVideos() }
+            val pp = async { repository.listPhotos() }
+            val aa = async { repository.listAudio() }
+            Triple(vv.await(), pp.await(), aa.await())
         }
+        videos = v
+        photos = p
+        audio = a
         stats = mapOf(
-            MediaKind.VIDEO to videos.stat(),
-            MediaKind.PHOTO to photos.stat(),
-            MediaKind.AUDIO to audio.stat(),
+            MediaKind.VIDEO to KindStat(v.size, v.sumOf { it.sizeBytes }),
+            MediaKind.PHOTO to KindStat(p.size, p.sumOf { it.sizeBytes }),
+            MediaKind.AUDIO to KindStat(a.size, a.sumOf { it.sizeBytes }),
         )
-        recent = (videos + photos + audio).sortedByDescending { it.addedAt }.take(6)
+        recent = (v + p + a).sortedByDescending { it.addedAt }.take(4)
         loaded = true
     }
 
@@ -162,46 +195,96 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         else -> null
     }
 
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            val grouped = uris.groupBy { kindOf(mimeOf(it)) }
-            val routed = grouped.filterKeys { it != null }
-            if (routed.isEmpty()) {
-                snackbarHostState.showSnackbar("没有可导入的文件")
-                return@launch
-            }
-            importing = true
-            importTotal = routed.values.sumOf { it.size }
-            importDone = 0
-            var imported = 0
-            try {
-                for ((kind, group) in routed) {
-                    kind ?: continue
-                    val doneBefore = importDone
-                    val items = repository.import(group, kind) { done, _ ->
-                        importDone = doneBefore + done
-                    }
-                    imported += items.size
+    suspend fun importUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val routed = uris.groupBy { kindOf(mimeOf(it)) }.filterKeys { it != null }
+        if (routed.isEmpty()) {
+            snackbarHostState.showSnackbar("没有可导入的文件")
+            return
+        }
+        importing = true
+        importTotal = routed.values.sumOf { it.size }
+        importDone = 0
+        val imported = mutableListOf<MediaItem>()
+        try {
+            var processed = 0
+            for ((kind, group) in routed) {
+                kind ?: continue
+                val doneBefore = processed
+                imported += repository.import(group, kind) { done, _ ->
+                    importDone = doneBefore + done
                 }
-                refresh()
-            } catch (t: Throwable) {
-                snackbarHostState.showSnackbar("导入失败")
-            } finally {
-                importing = false
+                processed += group.size
             }
-            snackbarHostState.showSnackbar("已导入 $imported 个文件")
+            refresh()
+        } catch (t: Throwable) {
+            snackbarHostState.showSnackbar("导入失败")
+        } finally {
+            importing = false
+        }
+        when {
+            imported.isEmpty() -> snackbarHostState.showSnackbar("没有可导入的文件")
+            imported.size == 1 -> actionItem = imported.first()
+            else -> snackbarHostState.showSnackbar("已导入 ${imported.size} 个文件")
         }
     }
 
-    val video = stats[MediaKind.VIDEO] ?: KindStat(0, 0L, 0L)
-    val photo = stats[MediaKind.PHOTO] ?: KindStat(0, 0L, 0L)
-    val audio = stats[MediaKind.AUDIO] ?: KindStat(0, 0L, 0L)
-    val totalBytes = video.bytes + photo.bytes + audio.bytes
-    val totalCount = video.count + photo.count + audio.count
-    val isEmpty = totalCount == 0
+    val albumLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(10),
+    ) { uris ->
+        if (uris.isNotEmpty()) scope.launch { importUris(uris) }
+    }
+    val fileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) scope.launch { importUris(uris) }
+    }
+
+    fun openAlbum() {
+        albumLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+        )
+    }
+
+    fun openFiles() {
+        fileLauncher.launch(arrayOf("video/*", "image/*"))
+    }
+
+    fun snack(text: String) {
+        scope.launch { snackbarHostState.showSnackbar(text) }
+    }
+
+    fun play(item: MediaItem) {
+        if (item.kind == MediaKind.PHOTO) {
+            val list = photos.ifEmpty { listOf(item) }
+            state.go(Screen.PhotoViewer(list, list.indexOf(item).coerceAtLeast(0)))
+        } else {
+            state.go(Screen.Player(item))
+        }
+    }
+
+    fun trim(item: MediaItem) {
+        if (item.kind == MediaKind.VIDEO) state.go(Screen.Trim(item)) else snack("即将上线")
+    }
+
+    fun mosaic(item: MediaItem) {
+        if (item.kind == MediaKind.VIDEO) state.go(Screen.Mosaic(item)) else snack("照片打码即将上线")
+    }
+
+    fun extract(item: MediaItem) {
+        if (item.kind == MediaKind.VIDEO) {
+            // Uses the player's existing ⋮ menu for the extraction flow.
+            state.go(Screen.Player(item))
+        } else {
+            snack("只有视频可以提取音频")
+        }
+    }
+
+    val video = stats[MediaKind.VIDEO] ?: KindStat(0, 0L)
+    val photo = stats[MediaKind.PHOTO] ?: KindStat(0, 0L)
+    val audioStat = stats[MediaKind.AUDIO] ?: KindStat(0, 0L)
+    val totalCount = video.count + photo.count + audioStat.count
+    val isEmpty = loaded && totalCount == 0
 
     Box(Modifier.fillMaxSize()) {
         AuroraBackground {
@@ -213,7 +296,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     start = 18.dp,
                     end = 18.dp,
                     top = 4.dp,
-                    bottom = 120.dp,
+                    bottom = 124.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -222,97 +305,63 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                         HomeHeader(
                             totalCount = totalCount,
                             onSettings = { state.go(Screen.Settings) },
-                            modifier = Modifier.padding(bottom = 2.dp),
                         )
                     }
                 }
-                item(key = "storage") {
+                item(key = "hero") {
                     FadeRise(visible = true, delayMs = 40) {
-                        StorageCard(
-                            video = video,
-                            photo = photo,
-                            audio = audio,
-                            totalBytes = totalBytes,
-                        )
+                        HeroCard(onClick = { sourceSheet = true })
                     }
                 }
-                item(key = "video") {
+                item(key = "tools") {
                     FadeRise(visible = true, delayMs = 80) {
-                        CategoryTile(
-                            icon = Icons.Filled.Movie,
-                            tint = Palette.Accent,
-                            title = "视频",
-                            subtitle = videoSubtitle(video),
-                            micro = null,
-                            wide = true,
-                            onClick = { state.go(Screen.Folder(MediaKind.VIDEO)) },
-                        )
+                        ToolsGrid(onTool = { tool = it })
                     }
                 }
-                item(key = "halves") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(Modifier.weight(1f)) {
-                            FadeRise(visible = true, delayMs = 120) {
-                                CategoryTile(
-                                    icon = Icons.Filled.Photo,
-                                    tint = Palette.Blue,
-                                    title = "照片",
-                                    subtitle = halfSubtitle(photo, "张"),
-                                    micro = "按日期浏览",
-                                    wide = false,
-                                    onClick = { state.go(Screen.Folder(MediaKind.PHOTO)) },
-                                )
-                            }
-                        }
-                        Box(Modifier.weight(1f)) {
-                            FadeRise(visible = true, delayMs = 160) {
-                                CategoryTile(
-                                    icon = Icons.Filled.MusicNote,
-                                    tint = Palette.Warm,
-                                    title = "音频",
-                                    subtitle = halfSubtitle(audio, "个"),
-                                    micro = "提取与播放",
-                                    wide = false,
-                                    onClick = { state.go(Screen.Folder(MediaKind.AUDIO)) },
-                                )
-                            }
-                        }
+                item(key = "chips") {
+                    FadeRise(visible = true, delayMs = 120) {
+                        LibraryChips(
+                            video = video.count,
+                            photo = photo.count,
+                            audio = audioStat.count,
+                            onVideo = { state.go(Screen.Folder(MediaKind.VIDEO)) },
+                            onPhoto = { state.go(Screen.Folder(MediaKind.PHOTO)) },
+                            onAudio = { state.go(Screen.Folder(MediaKind.AUDIO)) },
+                            onWorkDirTap = { snack(workDir) },
+                            onWorkDirCopy = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("path", workDir))
+                                snack("已复制路径")
+                            },
+                        )
                     }
                 }
                 if (recent.isNotEmpty()) {
                     item(key = "recent-header") {
-                        FadeRise(visible = true, delayMs = 200) {
+                        FadeRise(visible = true, delayMs = 160) {
                             SectionHeader(
-                                onViewAll = {
-                                    state.go(Screen.Folder(recent.first().kind))
-                                },
+                                title = "最近素材",
+                                action = "全部 ›",
+                                onAction = { state.go(Screen.Folder(recent.first().kind)) },
                             )
                         }
                     }
                     item(key = "recent-grid") {
-                        FadeRise(visible = true, delayMs = 240) {
+                        FadeRise(visible = true, delayMs = 190) {
                             RecentGrid(
                                 items = recent,
                                 repository = repository,
-                                onOpen = { state.go(Screen.Folder(it.kind)) },
+                                onOpen = { play(it) },
+                                onLongPress = { quickItem = it },
+                                onMore = { quickItem = it },
                             )
                         }
                     }
-                } else if (!isEmpty) {
-                    // Categories exist but nothing landed in the recent list yet.
-                    item(key = "recent-empty") {
-                        FadeRise(visible = true, delayMs = 200) {
-                            SectionHeader(onViewAll = { state.go(Screen.Folder(MediaKind.VIDEO)) })
-                        }
-                    }
                 }
-                if (isEmpty && loaded) {
+                if (isEmpty) {
                     item(key = "empty") {
-                        FadeRise(visible = true, delayMs = 200) {
-                            EmptyCard()
+                        FadeRise(visible = true, delayMs = 160) {
+                            EmptyCard(onImport = { sourceSheet = true })
                         }
                     }
                 }
@@ -358,7 +407,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             AccentFab(
                 text = "导入",
                 icon = Icons.Filled.Add,
-                onClick = { importLauncher.launch(arrayOf("*/*")) },
+                onClick = { sourceSheet = true },
             )
         }
 
@@ -376,6 +425,84 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             )
         }
     }
+
+    if (sourceSheet) {
+        SourceSheet(
+            onDismiss = { sourceSheet = false },
+            onAlbum = {
+                sourceSheet = false
+                openAlbum()
+            },
+            onFiles = {
+                sourceSheet = false
+                openFiles()
+            },
+        )
+    }
+
+    actionItem?.let { item ->
+        ItemActionSheet(
+            item = item,
+            onDismiss = { actionItem = null },
+            onTrim = {
+                actionItem = null
+                trim(item)
+            },
+            onMosaic = {
+                actionItem = null
+                mosaic(item)
+            },
+            onExtract = {
+                actionItem = null
+                extract(item)
+            },
+            onPhotoEdit = {
+                actionItem = null
+                snack("照片编辑即将上线")
+            },
+        )
+    }
+
+    quickItem?.let { item ->
+        QuickActionSheet(
+            item = item,
+            onDismiss = { quickItem = null },
+            onPlay = {
+                quickItem = null
+                play(item)
+            },
+            onTrim = {
+                quickItem = null
+                trim(item)
+            },
+            onMosaic = {
+                quickItem = null
+                mosaic(item)
+            },
+            onExtract = {
+                quickItem = null
+                extract(item)
+            },
+        )
+    }
+
+    tool?.let { current ->
+        ToolPickerSheet(
+            tool = current,
+            videos = videos,
+            photos = photos,
+            onDismiss = { tool = null },
+            onPick = { item ->
+                tool = null
+                when (current) {
+                    Tool.TRIM -> trim(item)
+                    Tool.MOSAIC -> mosaic(item)
+                    Tool.EXTRACT -> extract(item)
+                    Tool.PHOTO_EDIT -> snack("照片编辑即将上线")
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -384,6 +511,11 @@ private fun HomeHeader(
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val titleStyle = if (Palette.dark) {
+        MaterialTheme.typography.headlineLarge.copy(brush = DarkTitleBrush)
+    } else {
+        MaterialTheme.typography.headlineLarge.copy(brush = SolidColor(Palette.Ink))
+    }
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Bottom,
@@ -391,7 +523,7 @@ private fun HomeHeader(
         Column(Modifier.weight(1f)) {
             Text(
                 text = "MyMD",
-                style = MaterialTheme.typography.headlineLarge.copy(brush = TitleBrush),
+                style = titleStyle,
                 modifier = Modifier.padding(start = 2.dp),
             )
             Text(
@@ -410,145 +542,132 @@ private fun HomeHeader(
 }
 
 @Composable
-private fun StorageCard(
-    video: KindStat,
-    photo: KindStat,
-    audio: KindStat,
-    totalBytes: Long,
-) {
-    GlassCard(modifier = Modifier.fillMaxWidth(), corner = 22.dp) {
-        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 14.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                Text(
-                    text = "媒体占用",
-                    style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.4.sp),
-                    color = Palette.Muted,
-                )
-                Spacer(Modifier.weight(1f))
-                if (totalBytes > 0) {
-                    val (number, unit) = splitSize(totalBytes)
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(
-                            text = number,
-                            style = MaterialTheme.typography.headlineMedium
-                                .copy(fontFeatureSettings = "tnum"),
-                            color = Palette.Ink,
-                        )
-                        Text(
-                            text = unit,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 3.dp),
-                        )
-                    }
-                }
-            }
-            if (totalBytes > 0) {
-                SegmentBar(video = video.bytes, photo = photo.bytes, audio = audio.bytes)
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    LegendItem(Palette.Accent, "视频", video.bytes)
-                    LegendItem(Palette.Blue, "照片", photo.bytes)
-                    LegendItem(Palette.Warm, "音频", audio.bytes)
-                }
-            } else {
-                Text(
-                    text = "还没有媒体",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Muted,
-                    modifier = Modifier.padding(top = 10.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SegmentBar(video: Long, photo: Long, audio: Long) {
-    val total = video + photo + audio
-    val minWeight = (total * 0.02f).coerceAtLeast(1f)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 13.dp, bottom = 11.dp)
-            .height(7.dp)
-            .clip(RoundedCornerShape(99.dp))
-            .background(Color.White.copy(alpha = 0.06f)),
-    ) {
-        if (video > 0) {
-            Box(
-                Modifier
-                    .weight(video.toFloat().coerceAtLeast(minWeight))
-                    .fillMaxHeight()
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(Palette.Accent, Color(0xFF2BB9E8)),
-                        ),
-                    ),
-            )
-        }
-        if (photo > 0) {
-            Box(
-                Modifier
-                    .weight(photo.toFloat().coerceAtLeast(minWeight))
-                    .fillMaxHeight()
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(Palette.Blue, Color(0xFFA2B8FF)),
-                        ),
-                    ),
-            )
-        }
-        if (audio > 0) {
-            Box(
-                Modifier
-                    .weight(audio.toFloat().coerceAtLeast(minWeight))
-                    .fillMaxHeight()
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(Palette.Warm, Color(0xFFFF9F6B)),
-                        ),
-                    ),
-            )
-        }
-    }
-}
-
-@Composable
-private fun LegendItem(color: Color, label: String, bytes: Long) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun HeroCard(onClick: () -> Unit) {
+    val dark = Palette.dark
+    val shape = RoundedCornerShape(24.dp)
+    PressableScale { press ->
         Box(
-            Modifier
-                .size(7.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(color),
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
-            color = Palette.Muted,
-            modifier = Modifier.padding(start = 6.dp),
-        )
-        Text(
-            text = formatSize(bytes),
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontWeight = FontWeight.SemiBold,
-                fontFeatureSettings = "tnum",
-            ),
-            color = Palette.Ink,
-            maxLines = 1,
-            modifier = Modifier.padding(start = 4.dp),
-        )
+            modifier = press
+                .fillMaxWidth()
+                .heightIn(min = 136.dp)
+                .clip(shape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            Palette.Accent.copy(alpha = if (dark) 0.24f else 0.16f),
+                            Palette.Accent2.copy(alpha = if (dark) 0.18f else 0.12f),
+                            Palette.Surface.copy(alpha = if (dark) 0.72f else 0.95f),
+                        ),
+                    ),
+                )
+                .border(
+                    width = 1.dp,
+                    color = Palette.Accent.copy(alpha = if (dark) 0.30f else 0.24f),
+                    shape = shape,
+                )
+                .clickable(onClick = onClick)
+                .padding(18.dp),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(end = 52.dp),
+            ) {
+                Text(
+                    text = "创作工作台",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        letterSpacing = 0.8.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = Palette.Accent,
+                )
+                Text(
+                    text = "开始创作",
+                    style = MaterialTheme.typography.headlineMedium.copy(
+                        fontSize = 21.sp,
+                        letterSpacing = (-0.3).sp,
+                    ),
+                    color = Palette.Ink,
+                    modifier = Modifier.padding(top = 7.dp),
+                )
+                Text(
+                    text = "选一段视频或照片\n剪辑 · 打码 · 贴纸 · 提取音频",
+                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                    color = Palette.Ink.copy(alpha = 0.72f),
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Palette.AccentBrush),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = "选择素材",
+                    tint = Palette.OnAccent,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun CategoryTile(
+private fun ToolsGrid(onTool: (Tool) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.weight(1f)) {
+                ToolTile(
+                    icon = Icons.Filled.ContentCut,
+                    tint = Palette.Video,
+                    title = "视频剪辑",
+                    subtitle = "裁剪 / 分段",
+                    onClick = { onTool(Tool.TRIM) },
+                )
+            }
+            Box(Modifier.weight(1f)) {
+                ToolTile(
+                    icon = Icons.Filled.BlurOn,
+                    tint = Palette.Photo,
+                    title = "打码贴纸",
+                    subtitle = "马赛克 / 表情",
+                    onClick = { onTool(Tool.MOSAIC) },
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.weight(1f)) {
+                ToolTile(
+                    icon = Icons.Filled.AudioFile,
+                    tint = Palette.Audio,
+                    title = "提取音频",
+                    subtitle = "m4a / 无声",
+                    onClick = { onTool(Tool.EXTRACT) },
+                )
+            }
+            Box(Modifier.weight(1f)) {
+                ToolTile(
+                    icon = Icons.Filled.Photo,
+                    tint = Palette.Vault,
+                    title = "照片编辑",
+                    subtitle = "马赛克 / 贴纸",
+                    onClick = { onTool(Tool.PHOTO_EDIT) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolTile(
     icon: ImageVector,
     tint: Color,
     title: String,
     subtitle: String,
-    micro: String?,
-    wide: Boolean,
     onClick: () -> Unit,
 ) {
     PressableScale { press ->
@@ -558,77 +677,30 @@ private fun CategoryTile(
                 .clickable(onClick = onClick),
             corner = 18.dp,
         ) {
-            if (wide) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconBlock(icon, tint)
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = Palette.Ink,
-                        )
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = Palette.Muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
-                    Chevron()
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconBlock(icon, tint, size = 40.dp)
-                        Column(
-                            Modifier
-                                .weight(1f)
-                                .padding(start = 10.dp),
-                        ) {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = Palette.Ink,
-                            )
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
-                                ),
-                                color = Palette.Muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
-                        }
-                        Chevron()
-                    }
-                    if (micro != null) {
-                        Text(
-                            text = micro,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.5.sp,
-                                letterSpacing = 0.4.sp,
-                            ),
-                            color = Palette.Muted.copy(alpha = 0.7f),
-                            maxLines = 1,
-                            modifier = Modifier.padding(start = 2.dp, top = 8.dp),
-                        )
-                    }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconBlock(icon, tint, size = 38.dp, corner = 13.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = Palette.Ink,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                        maxLines = 1,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
                 }
             }
         }
@@ -636,40 +708,100 @@ private fun CategoryTile(
 }
 
 @Composable
-private fun IconBlock(icon: ImageVector, tint: Color, size: Dp = 44.dp) {
-    Box(
+private fun LibraryChips(
+    video: Int,
+    photo: Int,
+    audio: Int,
+    onVideo: () -> Unit,
+    onPhoto: () -> Unit,
+    onAudio: () -> Unit,
+    onWorkDirTap: () -> Unit,
+    onWorkDirCopy: () -> Unit,
+) {
+    Row(
         modifier = Modifier
-            .size(size)
-            .clip(RoundedCornerShape(14.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(tint.copy(alpha = 0.22f), tint.copy(alpha = 0.05f)),
-                ),
-            )
-            .border(1.dp, tint.copy(alpha = 0.22f), RoundedCornerShape(14.dp)),
-        contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        CountChip("视频", video, Palette.Video, onVideo)
+        CountChip("照片", photo, Palette.Photo, onPhoto)
+        CountChip("音频", audio, Palette.Audio, onAudio)
+        WorkDirChip(onTap = onWorkDirTap, onCopy = onWorkDirCopy)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CountChip(label: String, count: Int, dot: Color, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(shape)
+            .background(Palette.Surface)
+            .border(1.dp, Palette.Line, shape)
+            .combinedClickable(onClick = onClick, onLongClick = null)
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(dot),
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = Palette.Ink.copy(alpha = 0.86f),
+        )
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = Palette.Ink,
+            modifier = Modifier.padding(start = 6.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WorkDirChip(onTap: () -> Unit, onCopy: () -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(shape)
+            .background(Palette.Surface)
+            .border(1.dp, Palette.Line, shape)
+            .combinedClickable(onClick = onTap, onLongClick = onCopy)
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            imageVector = icon,
+            imageVector = Icons.Filled.Folder,
             contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(size * 0.48f),
+            tint = Palette.Muted,
+            modifier = Modifier.size(13.dp),
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = "工作目录",
+            style = MaterialTheme.typography.labelMedium,
+            color = Palette.Ink.copy(alpha = 0.86f),
+            maxLines = 1,
         )
     }
 }
 
 @Composable
-private fun Chevron() {
-    Icon(
-        imageVector = Icons.Filled.ChevronRight,
-        contentDescription = null,
-        tint = Palette.Ink.copy(alpha = 0.32f),
-        modifier = Modifier.size(18.dp),
-    )
-}
-
-@Composable
-private fun SectionHeader(onViewAll: () -> Unit) {
+private fun SectionHeader(title: String, action: String, onAction: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -677,7 +809,7 @@ private fun SectionHeader(onViewAll: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "最近添加",
+            text = title,
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = 0.6.sp,
@@ -686,22 +818,25 @@ private fun SectionHeader(onViewAll: () -> Unit) {
         )
         Spacer(Modifier.weight(1f))
         Text(
-            text = "查看全部 ›",
+            text = action,
             style = MaterialTheme.typography.labelMedium,
             color = Palette.Accent.copy(alpha = 0.85f),
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onViewAll)
+                .clickable(onClick = onAction)
                 .padding(horizontal = 4.dp, vertical = 4.dp),
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentGrid(
     items: List<MediaItem>,
     repository: MediaRepository,
     onOpen: (MediaItem) -> Unit,
+    onLongPress: (MediaItem) -> Unit,
+    onMore: (MediaItem) -> Unit,
 ) {
     val rows = items.chunked(2)
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -717,6 +852,8 @@ private fun RecentGrid(
                             index = rowIndex * 2 + columnIndex,
                             repository = repository,
                             onClick = { onOpen(item) },
+                            onLongClick = { onLongPress(item) },
+                            onMore = { onMore(item) },
                         )
                     }
                 }
@@ -726,26 +863,29 @@ private fun RecentGrid(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentCard(
     item: MediaItem,
     index: Int,
     repository: MediaRepository,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onMore: () -> Unit,
 ) {
     val gradient = RecentGradients[index % RecentGradients.size]
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(104.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Brush.linearGradient(listOf(gradient.first, gradient.second)))
-                .border(1.dp, Palette.Line, RoundedCornerShape(14.dp)),
+                .border(1.dp, Palette.Line, RoundedCornerShape(16.dp)),
         ) {
             if (item.kind == MediaKind.AUDIO) {
                 Box(
@@ -783,7 +923,7 @@ private fun RecentCard(
                         ),
                     ),
             )
-            if (item.kind == MediaKind.VIDEO && item.durationMs > 0L) {
+            if (item.kind != MediaKind.PHOTO && item.durationMs > 0L) {
                 Text(
                     text = "▶ ${formatDuration(item.durationMs)}",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
@@ -794,6 +934,23 @@ private fun RecentCard(
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color.Black.copy(alpha = 0.45f))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Color.Black.copy(alpha = 0.32f))
+                    .clickable(onClick = onMore),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.MoreVert,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }
@@ -819,7 +976,7 @@ private fun RecentCard(
 }
 
 @Composable
-private fun EmptyCard() {
+private fun EmptyCard(onImport: () -> Unit) {
     GlassCard(modifier = Modifier.fillMaxWidth(), corner = 18.dp) {
         Column(
             modifier = Modifier
@@ -827,27 +984,7 @@ private fun EmptyCard() {
                 .padding(horizontal = 20.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
-                Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(
-                                Palette.Accent.copy(alpha = 0.20f),
-                                Palette.Accent.copy(alpha = 0.05f),
-                            ),
-                        ),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = null,
-                    tint = Palette.Accent,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
+            IconBlock(Icons.Filled.Add, Palette.Accent)
             Text(
                 text = "还没有媒体",
                 style = MaterialTheme.typography.titleSmall,
@@ -855,33 +992,340 @@ private fun EmptyCard() {
                 modifier = Modifier.padding(top = 12.dp),
             )
             Text(
-                text = "点右下角「导入」，把视频、照片或音频放进来",
+                text = "点「开始创作」或右下角「导入」，把视频、照片放进来",
                 style = MaterialTheme.typography.bodySmall,
                 color = Palette.Muted,
-                textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 6.dp),
+            )
+            Text(
+                text = "导入素材",
+                style = MaterialTheme.typography.labelMedium,
+                color = Palette.Accent,
+                modifier = Modifier
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onImport)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
     }
 }
 
-private fun List<MediaItem>.stat(): KindStat = KindStat(
-    count = size,
-    bytes = sumOf { it.sizeBytes },
-    latest = maxOfOrNull { it.addedAt } ?: 0L,
-)
-
-private fun videoSubtitle(stat: KindStat): String {
-    val base = "${stat.count} 个 · ${formatSize(stat.bytes)}"
-    return if (stat.count > 0) "$base · 最近 ${formatRelative(stat.latest)}" else base
+@Composable
+private fun IconBlock(
+    icon: ImageVector,
+    tint: Color,
+    size: Dp = 44.dp,
+    corner: Dp = 14.dp,
+) {
+    val dark = Palette.dark
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape(corner))
+            .background(
+                Brush.linearGradient(
+                    listOf(
+                        tint.copy(alpha = if (dark) 0.22f else 0.16f),
+                        tint.copy(alpha = if (dark) 0.05f else 0.04f),
+                    ),
+                ),
+            )
+            .border(
+                width = 1.dp,
+                color = tint.copy(alpha = if (dark) 0.22f else 0.18f),
+                shape = RoundedCornerShape(corner),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(size * 0.48f),
+        )
+    }
 }
 
-private fun halfSubtitle(stat: KindStat, unit: String): String =
-    "${stat.count} $unit · ${formatSize(stat.bytes)}"
+// ---- bottom sheets -------------------------------------------------------
 
-/** "3.3 MB" -> ("3.3", "MB"); keeps the unit smaller than the number. */
-private fun splitSize(bytes: Long): Pair<String, String> {
-    val text = formatSize(bytes)
-    val index = text.lastIndexOf(' ')
-    return if (index > 0) text.substring(0, index) to text.substring(index + 1) else text to ""
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SheetScaffold(
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Palette.SurfaceHi,
+        contentColor = Palette.Ink,
+        scrimColor = Color.Black.copy(alpha = 0.45f),
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = Palette.Muted.copy(alpha = 0.4f))
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 18.dp),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SheetActionRow(
+    icon: ImageVector,
+    tint: Color,
+    title: String,
+    subtitle: String? = null,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconBlock(icon, tint, size = 38.dp, corner = 13.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = Palette.Ink,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Filled.ChevronRight,
+            contentDescription = null,
+            tint = Palette.Muted.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SourceSheet(
+    onDismiss: () -> Unit,
+    onAlbum: () -> Unit,
+    onFiles: () -> Unit,
+) {
+    SheetScaffold(onDismiss = onDismiss) {
+        Text(
+            text = "导入素材",
+            style = MaterialTheme.typography.titleMedium,
+            color = Palette.Ink,
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        SheetActionRow(
+            icon = Icons.Filled.Photo,
+            tint = Palette.Photo,
+            title = "从相册",
+            subtitle = "系统照片选择器 · 最多 10 项",
+            onClick = onAlbum,
+        )
+        SheetActionRow(
+            icon = Icons.Filled.Folder,
+            tint = Palette.Accent2,
+            title = "从本机文件",
+            subtitle = "选择视频或图片文件",
+            onClick = onFiles,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ItemActionSheet(
+    item: MediaItem,
+    onDismiss: () -> Unit,
+    onTrim: () -> Unit,
+    onMosaic: () -> Unit,
+    onExtract: () -> Unit,
+    onPhotoEdit: () -> Unit,
+) {
+    SheetScaffold(onDismiss = onDismiss) {
+        Text(
+            text = item.name,
+            style = MaterialTheme.typography.titleSmall,
+            color = Palette.Ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${if (item.kind == MediaKind.VIDEO) "视频" else "照片"} · " +
+                "${formatRelative(item.addedAt)} · ${formatSize(item.sizeBytes)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+            modifier = Modifier.padding(top = 3.dp, bottom = 6.dp),
+        )
+        if (item.kind == MediaKind.VIDEO) {
+            SheetActionRow(Icons.Filled.ContentCut, Palette.Video, "视频剪辑", onClick = onTrim)
+            SheetActionRow(Icons.Filled.BlurOn, Palette.Photo, "打码贴纸", onClick = onMosaic)
+            SheetActionRow(Icons.Filled.AudioFile, Palette.Audio, "提取音频", onClick = onExtract)
+        } else {
+            SheetActionRow(Icons.Filled.Photo, Palette.Photo, "照片编辑", onClick = onPhotoEdit)
+            SheetActionRow(Icons.Filled.BlurOn, Palette.Vault, "打码贴纸", onClick = onMosaic)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuickActionSheet(
+    item: MediaItem,
+    onDismiss: () -> Unit,
+    onPlay: () -> Unit,
+    onTrim: () -> Unit,
+    onMosaic: () -> Unit,
+    onExtract: () -> Unit,
+) {
+    SheetScaffold(onDismiss = onDismiss) {
+        Text(
+            text = item.name,
+            style = MaterialTheme.typography.titleSmall,
+            color = Palette.Ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${formatRelative(item.addedAt)} · ${formatSize(item.sizeBytes)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+            modifier = Modifier.padding(top = 3.dp, bottom = 6.dp),
+        )
+        SheetActionRow(Icons.Filled.PlayArrow, Palette.Accent2, "播放", onClick = onPlay)
+        if (item.kind == MediaKind.VIDEO) {
+            SheetActionRow(Icons.Filled.ContentCut, Palette.Video, "剪辑", onClick = onTrim)
+            SheetActionRow(Icons.Filled.BlurOn, Palette.Photo, "打码贴纸", onClick = onMosaic)
+            SheetActionRow(Icons.Filled.AudioFile, Palette.Audio, "提取音频", onClick = onExtract)
+        } else {
+            SheetActionRow(Icons.Filled.BlurOn, Palette.Vault, "打码贴纸", onClick = onMosaic)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ToolPickerSheet(
+    tool: Tool,
+    videos: List<MediaItem>,
+    photos: List<MediaItem>,
+    onDismiss: () -> Unit,
+    onPick: (MediaItem) -> Unit,
+) {
+    val items = when (tool) {
+        Tool.TRIM, Tool.EXTRACT -> videos
+        Tool.MOSAIC -> (videos + photos).sortedByDescending { it.addedAt }
+        Tool.PHOTO_EDIT -> photos
+    }
+    val title = when (tool) {
+        Tool.TRIM -> "选择要剪辑的视频"
+        Tool.MOSAIC -> "选择要打码的素材"
+        Tool.EXTRACT -> "选择要提取音频的视频"
+        Tool.PHOTO_EDIT -> "选择要编辑的照片"
+    }
+    SheetScaffold(onDismiss = onDismiss) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            color = Palette.Ink,
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        if (items.isEmpty()) {
+            Text(
+                text = "这里还是空的，先导入素材吧。",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(vertical = 16.dp),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(items, key = { it.file.absolutePath }) { item ->
+                    PickerRow(item, onClick = { onPick(item) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PickerRow(item: MediaItem, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            Palette.Photo.copy(alpha = 0.24f),
+                            Palette.Accent2.copy(alpha = 0.14f),
+                        ),
+                    ),
+                ),
+        ) {
+            AsyncImage(
+                model = item.file,
+                contentDescription = item.name,
+                imageLoader = LocalMediaImageLoader.current,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = listOfNotNull(
+                    item.durationMs.takeIf { it > 0L }?.let { formatDuration(it) },
+                    formatSize(item.sizeBytes),
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = Palette.Muted,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        Icon(
+            imageVector = Icons.Filled.ChevronRight,
+            contentDescription = null,
+            tint = Palette.Muted.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
 }

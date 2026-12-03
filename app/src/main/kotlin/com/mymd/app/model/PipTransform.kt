@@ -34,6 +34,28 @@ fun defaultPipTransform(): Transform = Transform(
 
 private fun Float.finiteOr(fallback: Float): Float = if (isFinite()) this else fallback
 
+/**
+ * Clamps a box centre so the box stays fully inside the frame. [halfWidth] and
+ * [halfHeight] are the box's (rotated) half extents. A box wider or taller
+ * than the frame is centred on that axis instead of being pushed outside.
+ */
+fun clampPipCenterToFrame(
+    centerX: Float,
+    centerY: Float,
+    halfWidth: Float,
+    halfHeight: Float,
+    frameWidth: Float,
+    frameHeight: Float,
+): Pair<Float, Float> {
+    fun axis(value: Float, half: Float, extent: Float): Float =
+        if (half * 2f >= extent) {
+            extent / 2f
+        } else {
+            value.coerceIn(half, extent - half)
+        }
+    return axis(centerX, halfWidth, frameWidth) to axis(centerY, halfHeight, frameHeight)
+}
+
 /** Clamps a normalised offset to `-1..1`. */
 fun clampPipOffset(value: Float): Float = value.finiteOr(0f).coerceIn(-1f, 1f)
 
@@ -59,12 +81,32 @@ fun clampPipTransform(transform: Transform): Transform = Transform(
     alpha = clampPipAlpha(transform.alpha),
 )
 
-/** Transform offset (`-1..1`) -> fraction of the frame measured from its edge. */
+/**
+ * Transform `x` (`-1..1`) -> fraction of the frame width measured from the
+ * **left** edge. Screen space and the GL frame share this axis.
+ */
 fun pipCenterFraction(offset: Float): Float = 0.5f + clampPipOffset(offset) / 2f
 
 /** Inverse of [pipCenterFraction], clamped to `-1..1`. */
 fun pipOffsetFromFraction(fraction: Float): Float =
     ((fraction - 0.5f) * 2f).coerceIn(-1f, 1f)
+
+/**
+ * Transform `y` (`-1..1`) -> fraction of the frame height measured from the
+ * **top** edge. The model (and [com.mymd.app.render.GlMatrix]) has `+y` up,
+ * while preview pixels grow downward, hence the inversion.
+ */
+fun pipScreenYFraction(offset: Float): Float = 0.5f - clampPipOffset(offset) / 2f
+
+/** Inverse of [pipScreenYFraction], clamped to `-1..1`. */
+fun pipOffsetFromScreenYFraction(fraction: Float): Float =
+    ((0.5f - fraction) * 2f).coerceIn(-1f, 1f)
+
+/**
+ * Rotation sign between the model (counter-clockwise positive, `+y` up) and
+ * Compose's `graphicsLayer.rotationZ` (clockwise positive, `+y` down).
+ */
+fun pipScreenRotation(rotation: Float): Float = clampPipRotation(-rotation)
 
 /**
  * Result of snapping a dragged PIP box: the snapped centre plus, for each
@@ -81,6 +123,8 @@ data class PipSnap(
  * Snaps [centerX]/[centerY] (frame pixels) to the frame centre lines and to
  * the margins that align the box's edges with the frame edges, each within
  * [thresholdPx]. Ties resolve to the centre line first, then the near edge.
+ * Coordinates are screen pixels, so `+y` points down; the guide fractions are
+ * measured from the same edges the pixels come from.
  */
 fun snapPipCenter(
     centerX: Float,

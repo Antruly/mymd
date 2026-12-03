@@ -38,8 +38,12 @@ import com.mymd.app.model.clampPipAlpha
 import com.mymd.app.model.clampPipOffset
 import com.mymd.app.model.clampPipRotation
 import com.mymd.app.model.clampPipScale
+import com.mymd.app.model.clampPipCenterToFrame
 import com.mymd.app.model.pipCenterFraction
 import com.mymd.app.model.pipOffsetFromFraction
+import com.mymd.app.model.pipOffsetFromScreenYFraction
+import com.mymd.app.model.pipScreenRotation
+import com.mymd.app.model.pipScreenYFraction
 import com.mymd.app.model.snapPipCenter
 import com.mymd.app.ui.components.rotatePoint
 import java.util.Locale
@@ -65,6 +69,10 @@ data class PipLayout(
          * `clip.transform` applied to a [frame] of [frameSize] pixels. The box
          * itself is frame-shaped and the player letterboxes the source inside
          * it, so `scale` multiplies the frame; `x`/`y` move its centre.
+         *
+         * `y` is inverted and the rotation negated because [Transform] uses
+         * the GL frame's `+y` up / counter-clockwise convention, while this
+         * layout lives in screen pixels with `+y` down.
          */
         fun of(transform: Transform, frameSize: IntSize): PipLayout {
             val frameWidth = frameSize.width.toFloat()
@@ -72,13 +80,13 @@ data class PipLayout(
             val width = frameWidth * clampPipScale(transform.scale)
             val height = frameHeight * clampPipScale(transform.scale)
             val centerX = pipCenterFraction(transform.x) * frameWidth
-            val centerY = pipCenterFraction(transform.y) * frameHeight
+            val centerY = pipScreenYFraction(transform.y) * frameHeight
             return PipLayout(
                 leftPx = centerX - width / 2f,
                 topPx = centerY - height / 2f,
                 widthPx = width,
                 heightPx = height,
-                rotation = clampPipRotation(transform.rotation),
+                rotation = pipScreenRotation(transform.rotation),
             )
         }
     }
@@ -220,12 +228,15 @@ fun PipGestureLayer(
 
                 fun centerAt(start: Transform): Offset = Offset(
                     pipCenterFraction(start.x) * frameWidth,
-                    pipCenterFraction(start.y) * frameHeight,
+                    pipScreenYFraction(start.y) * frameHeight,
                 )
 
                 fun inside(point: Offset, start: Transform): Boolean {
                     val center = centerAt(start)
-                    val local = rotatePoint(point, center, -start.rotation)
+                    // Geometry below is in screen pixels, so use the screen
+                    // sign of the rotation (see PipLayout.of).
+                    val rotation = pipScreenRotation(start.rotation)
+                    val local = rotatePoint(point, center, -rotation)
                     val halfWidth = frameWidth * clampPipScale(start.scale) / 2f
                     val halfHeight = frameHeight * clampPipScale(start.scale) / 2f
                     return local.x in center.x - halfWidth..center.x + halfWidth &&
@@ -234,6 +245,7 @@ fun PipGestureLayer(
 
                 fun cornerPoints(start: Transform): List<Offset> {
                     val center = centerAt(start)
+                    val rotation = pipScreenRotation(start.rotation)
                     val halfWidth = frameWidth * clampPipScale(start.scale) / 2f
                     val halfHeight = frameHeight * clampPipScale(start.scale) / 2f
                     return listOf(
@@ -241,16 +253,17 @@ fun PipGestureLayer(
                         Offset(center.x + halfWidth, center.y - halfHeight),
                         Offset(center.x - halfWidth, center.y + halfHeight),
                         Offset(center.x + halfWidth, center.y + halfHeight),
-                    ).map { rotatePoint(it, center, start.rotation) }
+                    ).map { rotatePoint(it, center, rotation) }
                 }
 
                 fun rotateHandle(start: Transform): Offset {
                     val center = centerAt(start)
+                    val rotation = pipScreenRotation(start.rotation)
                     val halfHeight = frameHeight * clampPipScale(start.scale) / 2f
                     return rotatePoint(
                         Offset(center.x, center.y - halfHeight - rotateOffsetPx),
                         center,
-                        start.rotation,
+                        rotation,
                     )
                 }
 
@@ -352,9 +365,8 @@ fun PipGestureLayer(
                                 (centroid.y - downPoint.y).toDouble(),
                             ).toFloat()
                             if (travelled <= slopPx && points.size < 2) continue
-                                started = true
+                            started = true
                             dragOrigin = latestOrigin
-                            activeMode = PipDragMode.MOVE
                             onEditStart()
                             prevCentroid = centroid
                             prevSpan = span
@@ -363,7 +375,9 @@ fun PipGestureLayer(
 
                         if (points.size >= 2 && prevSpan > 0f) {
                             val zoom = (span / prevSpan).takeIf { it.isFinite() } ?: 1f
-                            val deltaDegrees = Math.toDegrees(
+                            // Screen angles grow clockwise; Transform rotation
+                            // is counter-clockwise (GL convention).
+                            val deltaDegrees = -Math.toDegrees(
                                 normalizeAngle(angle - prevAngle).toDouble(),
                             ).toFloat()
                             val pan = centroid - prevCentroid
@@ -371,7 +385,8 @@ fun PipGestureLayer(
                                 scale = clampPipScale(local.scale * zoom),
                                 rotation = clampPipRotation(local.rotation + deltaDegrees),
                                 x = clampPipOffset(local.x + pan.x * 2f / frameWidth),
-                                y = clampPipOffset(local.y + pan.y * 2f / frameHeight),
+                                // Screen `+y` is down, Transform `+y` is up.
+                                y = clampPipOffset(local.y - pan.y * 2f / frameHeight),
                             )
                             activeMode = PipDragMode.MOVE
                         } else {
@@ -380,9 +395,17 @@ fun PipGestureLayer(
                                 PipDragMode.MOVE -> {
                                     var centerX = startCenter.x + (point.x - downPoint.x)
                                     var centerY = startCenter.y + (point.y - downPoint.y)
-                                    centerX = centerX.coerceIn(0f, frameWidth)
-                                    centerY = centerY.coerceIn(0f, frameHeight)
                                     val (halfWidth, halfHeight) = halfExtents(local)
+                                    val bounds = clampPipCenterToFrame(
+                                        centerX = centerX,
+                                        centerY = centerY,
+                                        halfWidth = halfWidth,
+                                        halfHeight = halfHeight,
+                                        frameWidth = frameWidth,
+                                        frameHeight = frameHeight,
+                                    )
+                                    centerX = bounds.first
+                                    centerY = bounds.second
                                     val snap = snapPipCenter(
                                         centerX = centerX,
                                         centerY = centerY,
@@ -395,7 +418,9 @@ fun PipGestureLayer(
                                     onGuides(snap.takeIf { it.guideX != null || it.guideY != null })
                                     local.copy(
                                         x = pipOffsetFromFraction(snap.centerX / frameWidth),
-                                        y = pipOffsetFromFraction(snap.centerY / frameHeight),
+                                        y = pipOffsetFromScreenYFraction(
+                                            snap.centerY / frameHeight,
+                                        ),
                                     )
                                 }
                                 PipDragMode.SCALE -> {
@@ -414,9 +439,11 @@ fun PipGestureLayer(
                                         (point.y - startCenter.y).toDouble(),
                                         (point.x - startCenter.x).toDouble(),
                                     ).toFloat()
+                                    // Screen angle grows clockwise, the model's
+                                    // rotation counter-clockwise; negate.
                                     local.copy(
                                         rotation = clampPipRotation(
-                                            startTransform.rotation + Math.toDegrees(
+                                            startTransform.rotation - Math.toDegrees(
                                                 normalizeAngle(current - startAngle).toDouble(),
                                             ).toFloat(),
                                         ),

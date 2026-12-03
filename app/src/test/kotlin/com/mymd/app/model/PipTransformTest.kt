@@ -63,6 +63,46 @@ class PipTransformTest {
     }
 
     @Test
+    fun defaultPipSitsTopRightInScreenSpace() {
+        // +y is up in the model/GL frame, so the default's +0.5 must map to the
+        // upper quarter of the preview, not the lower one.
+        val transform = defaultPipTransform()
+        // 0.5 -> 0.25 from the top, i.e. the box's 5 % top margin at scale 0.4.
+        assertEquals(0.25f, pipScreenYFraction(transform.y), 1e-6f)
+        assertEquals(0.75f, pipCenterFraction(transform.x), 1e-6f)
+        assertTrue("PIP default must be above the centre line",
+            pipScreenYFraction(transform.y) < 0.5f)
+    }
+
+    @Test
+    fun screenYFractionInvertsAndRoundTrips() {
+        assertEquals(0.5f, pipScreenYFraction(0f), 1e-6f)
+        assertEquals(0.0f, pipScreenYFraction(1f), 1e-6f)
+        assertEquals(1.0f, pipScreenYFraction(-1f), 1e-6f)
+        // Out-of-range values clamp to the same edge as +/-1.
+        assertEquals(0.0f, pipScreenYFraction(4f), 1e-6f)
+        assertEquals(
+            0.5f,
+            pipOffsetFromScreenYFraction(pipScreenYFraction(0.5f)),
+            1e-6f,
+        )
+        assertEquals(
+            -0.4f,
+            pipOffsetFromScreenYFraction(pipScreenYFraction(-0.4f)),
+            1e-6f,
+        )
+    }
+
+    @Test
+    fun screenRotationNegatesModelRotation() {
+        assertEquals(0f, pipScreenRotation(0f), 1e-4f)
+        assertEquals(-30f, pipScreenRotation(30f), 1e-4f)
+        assertEquals(30f, pipScreenRotation(-30f), 1e-4f)
+        // Wrapping still applies to the negated value.
+        assertEquals(0f, pipScreenRotation(360f), 1e-4f)
+    }
+
+    @Test
     fun snapTargetsCentreLineFirst() {
         // 3 px from both the centre (500) and the left edge (10): 12 is
         // actually closest to neither; use a symmetric case.
@@ -117,6 +157,37 @@ class PipTransformTest {
     }
 
     @Test
+    fun clampPipCenterKeepsTheBoxInsideTheFrame() {
+        // 400x400 box in a 1000x1000 frame: centre may only span 200..800.
+        val (x, y) = clampPipCenterToFrame(
+            centerX = 20f,
+            centerY = 980f,
+            halfWidth = 200f,
+            halfHeight = 200f,
+            frameWidth = 1000f,
+            frameHeight = 1000f,
+        )
+        assertEquals(200f, x, 1e-4f)
+        assertEquals(800f, y, 1e-4f)
+    }
+
+    @Test
+    fun clampPipCenterCentresABoxLargerThanTheFrame() {
+        // Scale 2 is a box twice the frame: it cannot fit, so centre it
+        // instead of letting it drift fully off one side.
+        val (x, y) = clampPipCenterToFrame(
+            centerX = 1200f,
+            centerY = -50f,
+            halfWidth = 1000f,
+            halfHeight = 1000f,
+            frameWidth = 1000f,
+            frameHeight = 1000f,
+        )
+        assertEquals(500f, x, 1e-4f)
+        assertEquals(500f, y, 1e-4f)
+    }
+
+    @Test
     fun snapClampsInsideFrame() {
         val snap = snapPipCenter(
             centerX = -40f,
@@ -129,6 +200,50 @@ class PipTransformTest {
         )
         assertEquals(0f, snap.centerX, 1e-4f)
         assertEquals(1000f, snap.centerY, 1e-4f)
+    }
+
+    @Test
+    fun snapTargetsAllFourFrameEdges() {
+        // Each edge is expressed as the centre position that puts the box's
+        // nearest side on it, in screen pixels (top = halfHeight).
+        val cases = listOf(
+            Triple(62f, 500f, 60f), // left edge
+            Triple(938f, 500f, 940f), // right edge
+            Triple(500f, 62f, 60f), // top edge
+            Triple(500f, 938f, 940f), // bottom edge
+        )
+        cases.forEach { (x, y, expected) ->
+            val snap = snapPipCenter(
+                centerX = x,
+                centerY = y,
+                halfWidth = 60f,
+                halfHeight = 60f,
+                frameWidth = 1000f,
+                frameHeight = 1000f,
+                thresholdPx = 8f,
+            )
+            val landed = if (x == 500f) snap.centerY else snap.centerX
+            assertEquals("edge target for ($x,$y)", expected, landed, 1e-4f)
+            val guide = if (x == 500f) snap.guideY else snap.guideX
+            assertEquals(expected / 1000f, guide!!, 1e-4f)
+        }
+    }
+
+    @Test
+    fun snapPrefersCentreWhenTwoTargetsAreEquidistant() {
+        // Box hugging a 1000 px frame at scale 1 spans it exactly, so both
+        // edge targets and the centre coincide at 500.
+        val snap = snapPipCenter(
+            centerX = 505f,
+            centerY = 500f,
+            halfWidth = 500f,
+            halfHeight = 500f,
+            frameWidth = 1000f,
+            frameHeight = 1000f,
+            thresholdPx = 8f,
+        )
+        assertEquals(500f, snap.centerX, 1e-4f)
+        assertEquals(0.5f, snap.guideX!!, 1e-4f)
     }
 
     @Test

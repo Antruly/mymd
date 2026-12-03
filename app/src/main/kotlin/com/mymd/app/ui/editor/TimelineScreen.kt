@@ -37,6 +37,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -74,10 +76,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1799,7 +1804,9 @@ private fun ClipInspector(
                         Spacer(Modifier.height(6.dp))
                     }
                     VideoInspector(clip, repository, onClipChange)
-                    if (videoLayerIndex > 0) {
+                    // The bottom-most video track is the base picture the main
+                    // player shows; any track above it is a PIP overlay.
+                    if (videoLayerIndex in 0 until videoLayerCount - 1) {
                         Spacer(Modifier.height(6.dp))
                         PipTransformInspector(clip = clip, onClipChange = onClipChange)
                     }
@@ -2013,11 +2020,14 @@ private fun VideoLayerToolbar(
 
 /**
  * Numeric X/Y/缩放/旋转/不透明度 fields with steppers for the PIP clip
- * (SPEC §5.5). Each tap is one undo step; 重置 returns to the 40 % top-right
- * default inset rather than a full-frame identity.
+ * (SPEC §5.5). The value is tappable for direct entry as well; 重置 returns
+ * to the 40 % top-right default inset rather than a full-frame identity.
  */
 @Composable
-private fun PipTransformInspector(clip: Clip, onClipChange: (Clip) -> Unit) {
+private fun PipTransformInspector(
+    clip: Clip,
+    onClipChange: (Clip) -> Unit,
+) {
     val transform = clip.transform
     fun update(value: com.mymd.app.model.Transform) {
         onClipChange(clip.copy(transform = com.mymd.app.model.clampPipTransform(value)))
@@ -2032,42 +2042,52 @@ private fun PipTransformInspector(clip: Clip, onClipChange: (Clip) -> Unit) {
         StepperRow(
             label = "X",
             value = String.format(Locale.US, "%.2f", transform.x),
+            editText = String.format(Locale.US, "%.2f", transform.x),
             minusEnabled = transform.x > -1f,
             plusEnabled = transform.x < 1f,
             onMinus = { update(transform.copy(x = transform.x - 0.05f)) },
             onPlus = { update(transform.copy(x = transform.x + 0.05f)) },
+            onInput = { update(transform.copy(x = it)) },
         )
         StepperRow(
             label = "Y",
             value = String.format(Locale.US, "%.2f", transform.y),
+            editText = String.format(Locale.US, "%.2f", transform.y),
             minusEnabled = transform.y > -1f,
             plusEnabled = transform.y < 1f,
             onMinus = { update(transform.copy(y = transform.y - 0.05f)) },
             onPlus = { update(transform.copy(y = transform.y + 0.05f)) },
+            onInput = { update(transform.copy(y = it)) },
         )
         StepperRow(
             label = "缩放",
             value = String.format(Locale.US, "%.0f%%", transform.scale * 100f),
+            editText = String.format(Locale.US, "%.0f", transform.scale * 100f),
             minusEnabled = transform.scale > PIP_MIN_SCALE,
             plusEnabled = transform.scale < PIP_MAX_SCALE,
             onMinus = { update(transform.copy(scale = transform.scale - 0.05f)) },
             onPlus = { update(transform.copy(scale = transform.scale + 0.05f)) },
+            onInput = { update(transform.copy(scale = it / 100f)) },
         )
         StepperRow(
             label = "旋转",
             value = String.format(Locale.US, "%.0f°", transform.rotation),
+            editText = String.format(Locale.US, "%.0f", transform.rotation),
             minusEnabled = true,
             plusEnabled = true,
             onMinus = { update(transform.copy(rotation = transform.rotation - 5f)) },
             onPlus = { update(transform.copy(rotation = transform.rotation + 5f)) },
+            onInput = { update(transform.copy(rotation = it)) },
         )
         StepperRow(
             label = "不透明度",
             value = String.format(Locale.US, "%.0f%%", clampPipAlpha(transform.alpha) * 100f),
+            editText = String.format(Locale.US, "%.0f", clampPipAlpha(transform.alpha) * 100f),
             minusEnabled = transform.alpha > 0f,
             plusEnabled = transform.alpha < 1f,
             onMinus = { update(transform.copy(alpha = transform.alpha - 0.05f)) },
             onPlus = { update(transform.copy(alpha = transform.alpha + 0.05f)) },
+            onInput = { update(transform.copy(alpha = it / 100f)) },
         )
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2084,7 +2104,10 @@ private fun PipTransformInspector(clip: Clip, onClipChange: (Clip) -> Unit) {
     }
 }
 
-/** One `− value +` numeric field row for the PIP inspector. */
+/**
+ * One `− value +` numeric field row for the PIP inspector. Tapping the value
+ * starts inline entry; the steppers cover the common case.
+ */
 @Composable
 private fun StepperRow(
     label: String,
@@ -2093,6 +2116,8 @@ private fun StepperRow(
     onMinus: () -> Unit,
     onPlus: () -> Unit,
     plusEnabled: Boolean = true,
+    editText: String = value,
+    onInput: ((Float) -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -2108,16 +2133,59 @@ private fun StepperRow(
             modifier = Modifier.width(60.dp),
         )
         ToolbarChip(label = "−", enabled = minusEnabled, onClick = onMinus)
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFeatureSettings = "tnum",
-            ),
-            color = Palette.Ink,
-            modifier = Modifier.weight(1f),
-        )
+        if (onInput == null) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Ink,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            NumericField(
+                value = editText,
+                onCommit = onInput,
+                modifier = Modifier.weight(1f),
+            )
+        }
         ToolbarChip(label = "+", enabled = plusEnabled, onClick = onPlus)
     }
+}
+
+/**
+ * Inline numeric entry. The field keeps its own draft text while focused so a
+ * half-typed `0.` is not clamped into a different value mid-edit; the parsed
+ * number is committed on every keystroke that parses.
+ */
+@Composable
+private fun NumericField(
+    value: String,
+    onCommit: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var draft by remember { mutableStateOf(value) }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(value) {
+        if (!focused) draft = value
+    }
+    BasicTextField(
+        value = draft,
+        onValueChange = { raw ->
+            draft = raw
+            raw.trim().toFloatOrNull()?.let(onCommit)
+        },
+        modifier = modifier
+            .onFocusChanged { focused = it.isFocused }
+            .padding(vertical = 4.dp),
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodySmall.copy(
+            color = Palette.Ink,
+            fontFeatureSettings = "tnum",
+        ),
+        cursorBrush = SolidColor(Palette.Accent2),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+    )
 }
 
 @Composable

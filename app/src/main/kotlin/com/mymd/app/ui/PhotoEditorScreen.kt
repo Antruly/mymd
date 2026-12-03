@@ -135,9 +135,17 @@ private class PixelScratch {
 /**
  * Photo editor: a mosaic region and/or one sticker, composited at full
  * resolution and saved as a new JPEG next to the original.
+ *
+ * [onExported] is an optional hand-off for callers that need to re-encrypt the
+ * result (`isVideo` = false); when set it replaces the library save notice and
+ * the automatic back navigation, and the caller owns the exported file.
  */
 @Composable
-fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
+fun PhotoEditorScreen(
+    item: MediaItem,
+    repository: MediaRepository,
+    onExported: ((file: File, isVideo: Boolean) -> Unit)? = null,
+) {
     val context = LocalContext.current
     val state = LocalAppState.current
     val scope = rememberCoroutineScope()
@@ -220,11 +228,16 @@ fun PhotoEditorScreen(item: MediaItem, repository: MediaRepository) {
                     }
                 }
             }
-            outcome.onSuccess {
+            outcome.onSuccess { file ->
                 export = null
-                snackbarHostState.showSnackbar("已保存到 照片 文件夹")
-                delay(1200L)
-                state.back()
+                val handOff = onExported
+                if (handOff != null) {
+                    handOff(file, false)
+                } else {
+                    snackbarHostState.showSnackbar("已保存到 照片 文件夹")
+                    delay(1200L)
+                    state.back()
+                }
             }.onFailure {
                 export = ExportState(false, 0f, "", "导出失败，请重试")
             }

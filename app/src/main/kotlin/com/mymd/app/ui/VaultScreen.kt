@@ -50,6 +50,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
@@ -319,6 +321,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var keyExportText by remember { mutableStateOf<String?>(null) }
 
     var pendingDelete by remember { mutableStateOf<VaultEntry?>(null) }
+    var pendingEdit by remember { mutableStateOf<VaultEntry?>(null) }
     var pendingMove by remember { mutableStateOf<VaultEntry?>(null) }
     var pendingMoveOut by remember { mutableStateOf<VaultEntry?>(null) }
     var pendingExport by remember { mutableStateOf<VaultEntry?>(null) }
@@ -824,6 +827,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                     onOpenEntry = { mediaEntries, index ->
                         state.go(Screen.VaultMedia(mediaEntries, index))
                     },
+                    onEditEntry = { pendingEdit = it },
                     onMoveEntry = { pendingMove = it },
                     onMoveOutEntry = { pendingMoveOut = it },
                     onDeleteEntry = { pendingDelete = it },
@@ -1109,6 +1113,17 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                         .onFailure { snackbarHostState.showSnackbar("移动失败") }
                     refresh()
                 }
+            },
+        )
+    }
+
+    pendingEdit?.let { target ->
+        VaultEditSheet(
+            entry = target,
+            onDismiss = { pendingEdit = null },
+            onMode = { mode ->
+                pendingEdit = null
+                state.go(Screen.VaultEdit(target, mode))
             },
         )
     }
@@ -1567,6 +1582,7 @@ private fun UnlockedVaultContent(
     onImportBackup: () -> Unit,
     onExportKey: () -> Unit,
     onOpenEntry: (entries: List<VaultEntry>, index: Int) -> Unit,
+    onEditEntry: (VaultEntry) -> Unit,
     onMoveEntry: (VaultEntry) -> Unit,
     onMoveOutEntry: (VaultEntry) -> Unit,
     onDeleteEntry: (VaultEntry) -> Unit,
@@ -1655,6 +1671,7 @@ private fun UnlockedVaultContent(
                             onClick = {
                                 onOpenEntry(visibleEntries, visibleEntries.indexOf(entry))
                             },
+                            onEdit = { onEditEntry(entry) },
                             onMove = { onMoveEntry(entry) },
                             onMoveOut = { onMoveOutEntry(entry) },
                             onDelete = { onDeleteEntry(entry) },
@@ -1881,6 +1898,7 @@ private fun VaultCard(
     store: VaultStore,
     thumbnails: VaultThumbnailCache,
     onClick: () -> Unit,
+    onEdit: () -> Unit,
     onMove: () -> Unit,
     onMoveOut: () -> Unit,
     onDelete: () -> Unit,
@@ -2015,6 +2033,13 @@ private fun VaultCard(
                     onClick()
                 },
             )
+            DropdownMenuItem(
+                text = { Text("编辑", color = Palette.Ink) },
+                onClick = {
+                    menuOpen = false
+                    onEdit()
+                },
+            )
             onTrim?.let { action ->
                 DropdownMenuItem(
                     text = { Text("剪辑", color = Palette.Ink) },
@@ -2077,6 +2102,65 @@ private fun VaultCard(
 }
 
 // ---- dialogs / fields ---------------------------------------------------
+
+@Composable
+private fun VaultEditSheet(
+    entry: VaultEntry,
+    onDismiss: () -> Unit,
+    onMode: (VaultEditMode) -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        GlassCard(corner = 22.dp, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
+                Text(
+                    text = "编辑「${entry.alias}」",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Palette.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "解密后进入编辑器；结果会作为新的密文存入当前文件夹，原密文保留。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
+                Spacer(Modifier.height(14.dp))
+                if (entry.isVideo) {
+                    SourceOption(
+                        icon = Icons.Filled.ContentCut,
+                        title = "剪辑",
+                        subtitle = "裁剪起止点，导出为新密文",
+                        onClick = { onMode(VaultEditMode.TRIM) },
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    SourceOption(
+                        icon = Icons.Filled.BlurOn,
+                        title = "打码 / 贴纸 / 文字",
+                        subtitle = "覆盖画面区域后导出",
+                        onClick = { onMode(VaultEditMode.MOSAIC) },
+                    )
+                } else {
+                    SourceOption(
+                        icon = Icons.Filled.PhotoLibrary,
+                        title = "照片编辑",
+                        subtitle = "马赛克、贴纸与文字",
+                        onClick = { onMode(VaultEditMode.PHOTO) },
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun ImportSourceSheet(

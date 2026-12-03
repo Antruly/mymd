@@ -139,10 +139,18 @@ private enum class DragMode { MOVE, RESIZE }
  * Draw a pixelated rectangle and/or overlay one emoji/image sticker on the
  * video. Both effects share normalised picture coordinates, so the ffmpeg
  * crop and overlay match the preview.
+ *
+ * [onExported] is an optional hand-off for callers that need to re-encrypt the
+ * result (`isVideo` = true); when set it replaces the library save notice and
+ * the automatic back navigation, and the caller owns the exported file.
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
+fun MosaicScreen(
+    item: MediaItem,
+    repository: MediaRepository,
+    onExported: ((file: File, isVideo: Boolean) -> Unit)? = null,
+) {
     val context = LocalContext.current
     val state = LocalAppState.current
     val scope = rememberCoroutineScope()
@@ -281,9 +289,14 @@ fun MosaicScreen(item: MediaItem, repository: MediaRepository) {
             when (outcome) {
                 is MosaicResult.Success -> {
                     export = null
-                    launch { snackbarHostState.showSnackbar("已保存到 视频 文件夹") }
-                    delay(1200L)
-                    state.back()
+                    val handOff = onExported
+                    if (handOff != null) {
+                        handOff(outcome.file, true)
+                    } else {
+                        launch { snackbarHostState.showSnackbar("已保存到 视频 文件夹") }
+                        delay(1200L)
+                        state.back()
+                    }
                 }
                 is MosaicResult.Failure -> {
                     if (outcome.message == MOSAIC_CANCELLED) {

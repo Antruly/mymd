@@ -9,6 +9,9 @@ import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.VaultEntry
 
+/** Editor to open for a vault entry; the result is sealed into a new entry. */
+enum class VaultEditMode { TRIM, MOSAIC, PHOTO }
+
 sealed interface Screen {
     data object Home : Screen
     data class Folder(val kind: MediaKind) : Screen
@@ -18,6 +21,7 @@ sealed interface Screen {
     data class VaultPhoto(val entry: VaultEntry) : Screen
     data class VaultMedia(val entries: List<VaultEntry>, val startIndex: Int) : Screen
     data object VaultTrash : Screen
+    data class VaultEdit(val entry: VaultEntry, val mode: VaultEditMode) : Screen
     data class Trim(val item: MediaItem) : Screen
     data class Mosaic(val item: MediaItem) : Screen
     data class PhotoEditor(val item: MediaItem) : Screen
@@ -28,7 +32,9 @@ sealed interface Screen {
 
 /** Screens that live inside the vault and must keep its session alive. */
 fun Screen.keepsVaultUnlocked(): Boolean = when (this) {
-    is Screen.VaultPlayer, is Screen.VaultPhoto, is Screen.VaultMedia, Screen.VaultTrash -> true
+    is Screen.VaultPlayer, is Screen.VaultPhoto, is Screen.VaultMedia, Screen.VaultTrash,
+    is Screen.VaultEdit,
+    -> true
     else -> false
 }
 

@@ -77,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -109,6 +110,8 @@ import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateKbps
 import com.mymd.app.model.Clip
+import com.mymd.app.model.Keyframe
+import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_CLIP_SPEED
 import com.mymd.app.model.MAX_FADE_MS
@@ -222,6 +225,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var renameOpen by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
     var showPlaybackStats by remember { mutableStateOf(false) }
+    // Keyframe interaction state (issue #14): the diamond under the inspector
+    // and the property its curve panel edits.
+    var keyframeSelection by remember { mutableStateOf<KeyframeSelection?>(null) }
+    var keyframeProperty by remember { mutableStateOf<String?>(null) }
+    var curvePanelOpen by remember { mutableStateOf(false) }
+    // Clip-local time whose diamond dialog is open; the clip is looked up live
+    // so the dialog always shows the current keys.
+    var keyframeSheetAt by remember { mutableStateOf<Long?>(null) }
     // RMS envelopes for AUDIO clips, cached in `projects/<id>/waveform/`.
     var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
 
@@ -456,6 +467,51 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         selectedClipId = id
         refreshPlayback()
         showToast("已复制片段")
+    }
+
+    /**
+     * `◆` on an inspector row: adds the property's value at the playhead or
+     * removes the key already there (EDITOR-SPEC §8.2).
+     */
+    fun toggleKeyframe(clip: Clip, property: String) {
+        val localMs = KeyframeEval.keyframeMsAt(clip, playback.playheadMs)
+        val result = KeyframeEval.toggleKeyframe(clip, property, localMs)
+        commitEdit { p -> p.updateClip(clip.id) { it.copy(keyframes = result.keyframes) } }
+        if (result.added) {
+            keyframeSelection = KeyframeSelection(clip.id, localMs)
+            keyframeProperty = property
+            keyframeSheetAt = null
+        } else if (keyframeSelection?.clipId == clip.id &&
+            keyframeSelection?.atMs == localMs &&
+            KeyframeEval.keyframesAt(clip.copy(keyframes = result.keyframes), localMs).isEmpty()
+        ) {
+            keyframeSelection = null
+            keyframeSheetAt = null
+        }
+        showToast(if (result.added) "已添加关键帧" else "已删除")
+    }
+
+    /** Drags one control point of the curve panel; one undo step per drag. */
+    fun dragCurvePoint(
+        clip: Clip,
+        property: String,
+        fromMs: Long,
+        toMs: Long,
+        value: Float,
+    ) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        project = base.updateClip(clip.id) { c ->
+            c.copy(
+                keyframes = KeyframeEval.updateKey(c, property, fromMs, toMs, value),
+            )
+        }
+        val moved = KeyframeEval.snapKeyframeMs(toMs)
+            .coerceIn(0L, KeyframeEval.clipSpanMs(clip))
+        if (keyframeSelection?.clipId == clip.id && keyframeSelection?.atMs == fromMs) {
+            keyframeSelection = keyframeSelection?.copy(atMs = moved)
+        }
+        refreshPlayback()
     }
 
     val pickStickerImage = rememberLauncherForActivityResult(
@@ -788,6 +844,28 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     commitEdit { p -> p.copy(originalAudio = !p.originalAudio) }
                 },
                 waveforms = waveforms,
+                selectedKeyframe = keyframeSelection,
+                onKeyframeTap = { clip, atMs ->
+                    keyframeSelection = KeyframeSelection(clip.id, atMs)
+                    keyframeSheetAt = atMs
+                    keyframeProperty = KeyframeEval.keyframesAt(clip, atMs).firstOrNull()?.property
+                    playback.pause()
+                },
+                onKeyframeDrag = { clip, fromMs, toMs ->
+                    val base = project ?: return@TimelineStrip
+                    val currentClip = base.tracks.flatMap { it.clips }
+                        .firstOrNull { it.id == clip.id } ?: return@TimelineStrip
+                    if (editBaseline == null) editBaseline = base
+                    project = base.updateClip(currentClip.id) {
+                        it.copy(keyframes = KeyframeEval.moveKeyframesAt(it, fromMs, toMs))
+                    }
+                    if (keyframeSelection?.clipId == clip.id &&
+                        keyframeSelection?.atMs == fromMs
+                    ) {
+                        keyframeSelection = keyframeSelection?.copy(atMs = toMs)
+                    }
+                    refreshPlayback()
+                },
                 thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
                 modifier = slotModifier,
             )
@@ -1011,6 +1089,34 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                     repository = repository,
                                     videoLayerIndex = videoLayerIndex,
                                     videoLayerCount = videoTracks.size,
+                                    playheadMs = playback.playheadMs,
+                                    keyframeSelection = keyframeSelection,
+                                    keyframeProperty = keyframeProperty,
+                                    curveOpen = curvePanelOpen,
+                                    onToggleCurve = { curvePanelOpen = !curvePanelOpen },
+                                    onKeyframeToggle = { property ->
+                                        toggleKeyframe(selected, property)
+                                    },
+                                    onKeyframeSelect = { property ->
+                                        keyframeProperty = property
+                                        curvePanelOpen = true
+                                    },
+                                    onCurveKeyframeDrag = { property, fromMs, toMs, value ->
+                                        dragCurvePoint(selected, property, fromMs, toMs, value)
+                                    },
+                                    onCurveEditStart = { beginEdit() },
+                                    onCurveEditEnd = { finishEdit() },
+                                    onCurveEasing = { property, atMs, easing ->
+                                        commitEdit { p ->
+                                            p.updateClip(selected.id) { c ->
+                                                c.copy(
+                                                    keyframes = KeyframeEval.setEasingAt(
+                                                        c, atMs, easing, property,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    },
                                     onMoveVideoLayer = { target ->
                                         val track = current.trackOf(selected.id)
                                         if (track != null) {
@@ -1018,7 +1124,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                         }
                                     },
                                     onClipChange = { updated ->
-                                        commitEdit { p -> p.updateClip(updated.id) { updated } }
+                                        // While the playhead sits on a key, value
+                                        // edits update that key (issue #14).
+                                        commitEdit { p ->
+                                            p.updateClip(updated.id) { c ->
+                                                KeyframeEval.mergeEdit(
+                                                    c, updated, playback.playheadMs,
+                                                )
+                                            }
+                                        }
                                     },
                                     onSpeedChange = { speed ->
                                         commitEdit { p -> p.respeedClip(selected.id, speed) }
@@ -1046,7 +1160,59 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                     },
                                     onDelete = { deleteClip(selected) },
                                     onDuplicate = { duplicateClip(selected) },
+                                    onSeekTo = { position -> playback.seek(current, position) },
                                 )
+                                // Keyframe diamond dialog (issue #14): the
+                                // properties sharing this time, then 删除 /
+                                // 复制上一帧值 / 缓动.
+                                val sheetAt = keyframeSheetAt
+                                if (sheetAt != null) {
+                                    KeyframeActionsDialog(
+                                        clip = selected,
+                                        atMs = sheetAt,
+                                        onDismiss = { keyframeSheetAt = null },
+                                        onDelete = {
+                                            commitEdit { p ->
+                                                p.updateClip(selected.id) { c ->
+                                                    c.copy(
+                                                        keyframes = KeyframeEval
+                                                            .removeKeyframesAt(c, sheetAt),
+                                                    )
+                                                }
+                                            }
+                                            if (keyframeSelection?.clipId == selected.id &&
+                                                keyframeSelection?.atMs == sheetAt
+                                            ) {
+                                                keyframeSelection = null
+                                            }
+                                            keyframeSheetAt = null
+                                            showToast("已删除")
+                                        },
+                                        onCopyPrevious = {
+                                            commitEdit { p ->
+                                                p.updateClip(selected.id) { c ->
+                                                    c.copy(
+                                                        keyframes = KeyframeEval
+                                                            .copyPreviousValues(c, sheetAt),
+                                                    )
+                                                }
+                                            }
+                                            showToast("已复制上一帧值")
+                                        },
+                                        onEasing = { easing ->
+                                            commitEdit { p ->
+                                                p.updateClip(selected.id) { c ->
+                                                    c.copy(
+                                                        keyframes = KeyframeEval.setEasingAt(
+                                                            c, sheetAt, easing,
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                            keyframeSheetAt = null
+                                        },
+                                    )
+                                }
                             }
                             Spacer(Modifier.height(96.dp))
                         }
@@ -1391,6 +1557,101 @@ private fun ToolbarChip(
             },
         )
     }
+}
+
+/**
+ * Small list of the properties sharing one keyframe time, with 删除 /
+ * 复制上一帧值 / 缓动 (EDITOR-SPEC §8.2).
+ */
+@Composable
+internal fun KeyframeActionsDialog(
+    clip: Clip,
+    atMs: Long,
+    onDismiss: () -> Unit,
+    onDelete: () -> Unit,
+    onCopyPrevious: () -> Unit,
+    onEasing: (String) -> Unit,
+) {
+    val keys = KeyframeEval.keyframesAt(clip, atMs)
+    var easingMenu by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.SurfaceHi,
+        titleContentColor = Palette.Ink,
+        textContentColor = Palette.Muted,
+        title = {
+            Text("关键帧 · ${formatTimelineTime(KeyframeEval.timelineMsAt(clip, atMs))}")
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("这一时刻的属性", style = MaterialTheme.typography.labelMedium)
+                keys.forEach { key ->
+                    Text(
+                        text = "${keyframePropertyLabel(key.property)} = " +
+                            formatKeyframeValue(key.property, key.value),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Ink,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TimeChip(
+                        label = "缓动",
+                        active = easingMenu,
+                        onClick = { easingMenu = !easingMenu },
+                    )
+                    Text(
+                        text = keys.firstOrNull()?.easing?.let(::easingLabel) ?: "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Accent2,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                }
+                if (easingMenu) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        EASING_PRESETS.forEach { (label, name) ->
+                            TimeChip(
+                                label = label,
+                                active = keys.all { it.easing == name },
+                                onClick = { onEasing(name) },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDelete) { Text("删除", color = Palette.Danger) }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onCopyPrevious) {
+                    Text("复制上一帧值", color = Palette.Accent)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("关闭", color = Palette.Muted)
+                }
+            }
+        },
+    )
+}
+
+/** Chinese label of a stored easing name. */
+private fun easingLabel(name: String): String =
+    EASING_PRESETS.firstOrNull { it.second == name }?.first ?: "线性"
+
+/** Display value of a key, matching the inspector's units. */
+private fun formatKeyframeValue(property: String, value: Float): String = when (property) {
+    KeyframeEval.X, KeyframeEval.Y -> String.format(Locale.US, "%.2f", value)
+    KeyframeEval.SCALE, KeyframeEval.ALPHA, KeyframeEval.VOLUME ->
+        String.format(Locale.US, "%.0f%%", value * 100f)
+    KeyframeEval.ROTATION -> String.format(Locale.US, "%.0f°", value)
+    else -> String.format(Locale.US, "%.2f", value)
 }
 
 /** State of the numeric trim dialog opened by double-tapping a handle. */
@@ -1776,10 +2037,22 @@ private fun ClipInspector(
     onSpeedChange: (Float) -> Unit,
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
+    playheadMs: Long = 0L,
+    /** `◆` on an inspector row adds, removes or selects a key. */
+    keyframeSelection: KeyframeSelection? = null,    keyframeProperty: String? = null,
+    curveOpen: Boolean = false,
+    onToggleCurve: () -> Unit = {},
+    onKeyframeToggle: (String) -> Unit = {},
+    onKeyframeSelect: (String) -> Unit = {},
+    onCurveKeyframeDrag: (String, Long, Long, Float) -> Unit = { _, _, _, _ -> },
+    onCurveEditStart: () -> Unit = {},
+    onCurveEditEnd: () -> Unit = {},
+    onCurveEasing: (String, Long, String) -> Unit = { _, _, _ -> },
     onPickSticker: () -> Unit,
     onEditTime: (TrimHandle) -> Unit,
     onDelete: () -> Unit,
     onDuplicate: () -> Unit,
+    onSeekTo: (Long) -> Unit = {},
 ) {
     val kind = trackKindOf(clip)
     GlassCard(
@@ -1826,9 +2099,14 @@ private fun ClipInspector(
                 )
                 TrackKind.AUDIO -> AudioClipInspector(
                     clip = clip,
+                    originalAudio = originalAudio,
                     onClipChange = onClipChange,
                     onEditStart = onEditStart,
                     onEditEnd = onEditEnd,
+                    playheadMs = playheadMs,
+                    keyframeProperty = keyframeProperty,
+                    onToggleKeyframe = onKeyframeToggle,
+                    onSelectKeyframe = onKeyframeSelect,
                 )
                 else -> Column {
                     if (videoLayerCount > 1) {
@@ -1844,24 +2122,266 @@ private fun ClipInspector(
                         repository = repository,
                         onSpeedChange = onSpeedChange,
                     )
-                    // The bottom-most video track is the base picture the main
-                    // player shows; any track above it is a PIP overlay.
-                    if (videoLayerIndex in 0 until videoLayerCount - 1) {
-                        Spacer(Modifier.height(6.dp))
-                        PipTransformInspector(clip = clip, onClipChange = onClipChange)
-                    }
+                    // Transform rows for any video clip: the compositor applies
+                    // them to the base picture as well as to PIP layers, and
+                    // they carry the 位置/缩放/旋转/透明度 keyframe toggles.
+                    Spacer(Modifier.height(6.dp))
+                    PipTransformInspector(
+                        clip = clip,
+                        onClipChange = onClipChange,
+                        playheadMs = playheadMs,
+                        keyframeProperty = keyframeProperty,
+                        onToggleKeyframe = onKeyframeToggle,
+                        onSelectKeyframe = onKeyframeSelect,
+                        heading = if (videoLayerIndex in 0 until videoLayerCount - 1) {
+                            "画中画变换"
+                        } else {
+                            "画面变换"
+                        },
+                        showResetHint = videoLayerIndex in 0 until videoLayerCount - 1,
+                    )
                     AudioClipInspector(
                         clip = clip,
                         originalAudio = originalAudio,
                         onClipChange = onClipChange,
                         onEditStart = onEditStart,
                         onEditEnd = onEditEnd,
+                        playheadMs = playheadMs,
+                        keyframeProperty = keyframeProperty,
+                        onToggleKeyframe = onKeyframeToggle,
+                        onSelectKeyframe = onKeyframeSelect,
                     )
+                }
+            }
+            KeyframeCurveSection(
+                clip = clip,
+                playheadMs = playheadMs,
+                property = keyframeProperty,
+                selection = keyframeSelection,
+                open = curveOpen,
+                onToggleOpen = onToggleCurve,
+                onSelectProperty = onKeyframeSelect,
+                onKeyframeDrag = onCurveKeyframeDrag,
+                onEditStart = onCurveEditStart,
+                onEditEnd = onCurveEditEnd,
+                onEasing = onCurveEasing,
+                onSeek = onSeekTo,
+            )
+            val keys = KeyframeEval.times(clip)
+            if (keys.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "关键帧",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                    )
+                    keys.forEach { atMs ->
+                        val selected = keyframeSelection?.clipId == clip.id &&
+                            keyframeSelection.atMs == atMs
+                        Text(
+                            text = "◆",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) Palette.Accent else Palette.Audio,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    onSeekTo(KeyframeEval.timelineMsAt(clip, atMs))
+                                }
+                                .padding(horizontal = 2.dp),
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+/**
+ * Expandable curve panel (EDITOR-SPEC §8.3): a 64 dp polyline of the active
+ * property over the clip with draggable control points and a per-segment
+ * easing preset. No free bezier handles.
+ */
+@Composable
+private fun KeyframeCurveSection(
+    clip: Clip,
+    playheadMs: Long,
+    property: String?,
+    selection: KeyframeSelection?,
+    open: Boolean,
+    onToggleOpen: () -> Unit,
+    onSelectProperty: (String) -> Unit,
+    onKeyframeDrag: (String, Long, Long, Float) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onEasing: (String, Long, String) -> Unit,
+    onSeek: (Long) -> Unit,
+) {
+    val properties = KEYFRAME_PROPERTIES.filter { prop ->
+        KeyframeEval.has(clip, prop) || prop == property
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "关键帧曲线",
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.Muted,
+            modifier = Modifier.weight(1f),
+        )
+        properties.forEach { prop ->
+            TimeChip(
+                label = keyframePropertyLabel(prop),
+                active = prop == property,
+                onClick = { onSelectProperty(prop) },
+            )
+        }
+        TimeChip(
+            label = if (open) "收起" else "展开",
+            active = open,
+            onClick = onToggleOpen,
+        )
+    }
+    AnimatedVisibility(visible = open && property != null) {
+        val active = property
+        if (active != null) {
+            Column(Modifier.padding(top = 6.dp)) {
+                val selectedMs = selection
+                    ?.takeIf { it.clipId == clip.id }
+                    ?.atMs
+                KeyframeCurve(
+                    clip = clip,
+                    property = active,
+                    playheadMs = playheadMs,
+                    selectedMs = selectedMs,
+                    onKeyframeDrag = { fromMs, toMs, value ->
+                        onKeyframeDrag(active, fromMs, toMs, value)
+                    },
+                    onKeyframeTap = { atMs ->
+                        onSeek(KeyframeEval.timelineMsAt(clip, atMs))
+                    },
+                    onEditStart = onEditStart,
+                    onEditEnd = onEditEnd,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "缓动",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                    )
+                    val selectedKey = selectedMs
+                        ?.let { atMs ->
+                            clip.keyframes.firstOrNull {
+                                it.property == active && it.atMs == atMs
+                            }
+                        }
+                    EASING_PRESETS.forEach { (label, name) ->
+                        TimeChip(
+                            label = label,
+                            active = selectedKey?.easing == name,
+                            onClick = {
+                                if (selectedMs != null) {
+                                    onEasing(active, selectedMs, name)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** `位置 X` etc. for the inspector rows and the curve chips. */
+internal fun keyframePropertyLabel(property: String): String = when (property) {
+    KeyframeEval.X -> "位置 X"
+    KeyframeEval.Y -> "位置 Y"
+    KeyframeEval.SCALE -> "缩放"
+    KeyframeEval.ROTATION -> "旋转"
+    KeyframeEval.ALPHA -> "透明度"
+    KeyframeEval.VOLUME -> "音量"
+    else -> property
+}
+
+/** Properties the `◆` button supports, in inspector order. */
+private val KEYFRAME_PROPERTIES = listOf(
+    KeyframeEval.X,
+    KeyframeEval.Y,
+    KeyframeEval.SCALE,
+    KeyframeEval.ROTATION,
+    KeyframeEval.ALPHA,
+    KeyframeEval.VOLUME,
+)
+
+/** Easing presets offered per key (EDITOR-SPEC §8.2): label to stored name. */
+private val EASING_PRESETS = listOf(
+    "线性" to "LINEAR",
+    "缓入" to "EASE_IN",
+    "缓出" to "EASE_OUT",
+    "缓入缓出" to "EASE_IN_OUT",
+)
+
+/**
+ * `◆` toggle beside one property row: filled when the property has a key at
+ * the playhead, hollow when it has keys elsewhere, outlined otherwise.
+ */
+@Composable
+private fun KeyframeToggle(
+    property: String,
+    clip: Clip,
+    playheadMs: Long,
+    activeProperty: String?,
+    onToggle: (String) -> Unit,
+) {
+    val localMs = KeyframeEval.keyframeMsAt(clip, playheadMs)
+    val onKey = KeyframeEval.hasKeyAt(clip, property, localMs)
+    val animated = KeyframeEval.has(clip, property)
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(
+                when {
+                    onKey -> Palette.Accent.copy(alpha = 0.22f)
+                    property == activeProperty -> Palette.SurfaceHi
+                    else -> Color.Transparent
+                },
+            )
+            .clickable(
+                onClickLabel = if (onKey) "删除关键帧" else "添加关键帧",
+            ) { onToggle(property) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "◆",
+            style = MaterialTheme.typography.labelMedium,
+            color = when {
+                onKey -> Palette.Accent
+                animated -> Palette.Accent2
+                else -> Palette.Muted.copy(alpha = 0.7f)
+            },
+        )
+    }
+}
+
+/** `位置 X` etc. for the inspector rows and the curve chips. */
 
 @Composable
 private fun TextInspector(
@@ -2114,20 +2634,42 @@ private fun VideoLayerToolbar(
 private fun PipTransformInspector(
     clip: Clip,
     onClipChange: (Clip) -> Unit,
+    playheadMs: Long = 0L,
+    keyframeProperty: String? = null,
+    onToggleKeyframe: (String) -> Unit = {},
+    onSelectKeyframe: (String) -> Unit = {},
+    heading: String = "画中画变换",
+    showResetHint: Boolean = true,
 ) {
     val transform = clip.transform
     fun update(value: com.mymd.app.model.Transform) {
         onClipChange(clip.copy(transform = com.mymd.app.model.clampPipTransform(value)))
     }
+    // The ◆ cell of one property row; tapping it also makes the curve panel
+    // follow that property.
+    val toggleFor: (String) -> @Composable () -> Unit = { property ->
+        {
+            KeyframeToggle(
+                property = property,
+                clip = clip,
+                playheadMs = playheadMs,
+                activeProperty = keyframeProperty,
+                onToggle = { prop ->
+                    onSelectKeyframe(prop)
+                    onToggleKeyframe(prop)
+                },
+            )
+        }
+    }
     Column {
         Text(
-            text = "画中画变换",
+            text = heading,
             style = MaterialTheme.typography.titleSmall,
             color = Palette.Ink,
             modifier = Modifier.padding(bottom = 6.dp),
         )
         StepperRow(
-            label = "X",
+            label = "位置 X",
             value = String.format(Locale.US, "%.2f", transform.x),
             editText = String.format(Locale.US, "%.2f", transform.x),
             minusEnabled = transform.x > -1f,
@@ -2135,9 +2677,10 @@ private fun PipTransformInspector(
             onMinus = { update(transform.copy(x = transform.x - 0.05f)) },
             onPlus = { update(transform.copy(x = transform.x + 0.05f)) },
             onInput = { update(transform.copy(x = it)) },
+            keyframe = toggleFor(KeyframeEval.X),
         )
         StepperRow(
-            label = "Y",
+            label = "位置 Y",
             value = String.format(Locale.US, "%.2f", transform.y),
             editText = String.format(Locale.US, "%.2f", transform.y),
             minusEnabled = transform.y > -1f,
@@ -2145,6 +2688,7 @@ private fun PipTransformInspector(
             onMinus = { update(transform.copy(y = transform.y - 0.05f)) },
             onPlus = { update(transform.copy(y = transform.y + 0.05f)) },
             onInput = { update(transform.copy(y = it)) },
+            keyframe = toggleFor(KeyframeEval.Y),
         )
         StepperRow(
             label = "缩放",
@@ -2155,6 +2699,7 @@ private fun PipTransformInspector(
             onMinus = { update(transform.copy(scale = transform.scale - 0.05f)) },
             onPlus = { update(transform.copy(scale = transform.scale + 0.05f)) },
             onInput = { update(transform.copy(scale = it / 100f)) },
+            keyframe = toggleFor(KeyframeEval.SCALE),
         )
         StepperRow(
             label = "旋转",
@@ -2165,9 +2710,10 @@ private fun PipTransformInspector(
             onMinus = { update(transform.copy(rotation = transform.rotation - 5f)) },
             onPlus = { update(transform.copy(rotation = transform.rotation + 5f)) },
             onInput = { update(transform.copy(rotation = it)) },
+            keyframe = toggleFor(KeyframeEval.ROTATION),
         )
         StepperRow(
-            label = "不透明度",
+            label = "透明度",
             value = String.format(Locale.US, "%.0f%%", clampPipAlpha(transform.alpha) * 100f),
             editText = String.format(Locale.US, "%.0f", clampPipAlpha(transform.alpha) * 100f),
             minusEnabled = transform.alpha > 0f,
@@ -2175,25 +2721,29 @@ private fun PipTransformInspector(
             onMinus = { update(transform.copy(alpha = transform.alpha - 0.05f)) },
             onPlus = { update(transform.copy(alpha = transform.alpha + 0.05f)) },
             onInput = { update(transform.copy(alpha = it / 100f)) },
+            keyframe = toggleFor(KeyframeEval.ALPHA),
         )
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PillButton("重置", onClick = {
                 onClipChange(clip.copy(transform = defaultPipTransform()))
             })
-            Text(
-                text = "复位到右上角 40%",
-                style = MaterialTheme.typography.labelSmall,
-                color = Palette.Muted,
-                modifier = Modifier.align(Alignment.CenterVertically),
-            )
+            if (showResetHint) {
+                Text(
+                    text = "复位到右上角 40%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
+            }
         }
     }
 }
 
 /**
  * One `− value +` numeric field row for the PIP inspector. Tapping the value
- * starts inline entry; the steppers cover the common case.
+ * starts inline entry; the steppers cover the common case. [keyframe] adds the
+ * `◆` toggle on the right (issue #14).
  */
 @Composable
 private fun StepperRow(
@@ -2205,6 +2755,7 @@ private fun StepperRow(
     plusEnabled: Boolean = true,
     editText: String = value,
     onInput: ((Float) -> Unit)? = null,
+    keyframe: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -2237,6 +2788,7 @@ private fun StepperRow(
             )
         }
         ToolbarChip(label = "+", enabled = plusEnabled, onClick = onPlus)
+        if (keyframe != null) keyframe()
     }
 }
 
@@ -2282,6 +2834,10 @@ private fun AudioClipInspector(
     onClipChange: (Clip) -> Unit,
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
+    playheadMs: Long = 0L,
+    keyframeProperty: String? = null,
+    onToggleKeyframe: (String) -> Unit = {},
+    onSelectKeyframe: (String) -> Unit = {},
 ) {
     Column {
         Row(
@@ -2294,6 +2850,16 @@ private fun AudioClipInspector(
                 style = MaterialTheme.typography.bodySmall,
                 color = Palette.Muted,
                 modifier = Modifier.weight(1f),
+            )
+            KeyframeToggle(
+                property = KeyframeEval.VOLUME,
+                clip = clip,
+                playheadMs = playheadMs,
+                activeProperty = keyframeProperty,
+                onToggle = { prop ->
+                    onSelectKeyframe(prop)
+                    onToggleKeyframe(prop)
+                },
             )
             TimeChip(
                 label = if (clip.muted) "取消静音" else "静音",

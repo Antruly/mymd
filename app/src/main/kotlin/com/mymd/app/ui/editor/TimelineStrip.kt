@@ -46,6 +46,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -63,6 +64,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.model.Clip
+import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
@@ -90,9 +92,16 @@ private const val LONG_PRESS_MS = 480L
 private const val THUMB_DEBOUNCE_MS = 80L
 private const val THUMB_CACHE_STEP_MS = 100L
 private const val THUMB_CACHE_LIMIT = 32
+
+/** Keyframe diamond drawn radius and its (larger) tap target radius, dp. */
+private const val KEYFRAME_RADIUS_DP = 4f
+private const val KEYFRAME_TAP_DP = 12f
 internal const val MIN_CLIP_DURATION_MS = MIN_CLIP_MS
 
-internal enum class DragMode { PAN, SEEK, MOVE, TRIM_LEFT, TRIM_RIGHT }
+internal enum class DragMode { PAN, SEEK, MOVE, TRIM_LEFT, TRIM_RIGHT, KEYFRAME }
+
+/** Which keyframe diamond the curve panel and strip highlight (clip-local time). */
+data class KeyframeSelection(val clipId: String, val atMs: Long)
 
 /** Which trim handle a gesture or the numeric dialog targets. */
 enum class TrimHandle { LEFT, RIGHT }
@@ -159,6 +168,12 @@ fun TimelineStrip(
     onToggleOriginalAudio: () -> Unit = {},
     /** Cached RMS envelopes for AUDIO clips, keyed by clip id. */
     waveforms: Map<String, FloatArray> = emptyMap(),
+    /** Highlighted keyframe diamond (issue #14). */
+    selectedKeyframe: KeyframeSelection? = null,
+    /** Tapped a diamond; [atMs] is clip-local. */
+    onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
+    /** Dragged a diamond: [fromMs]/[toMs] are clip-local, snapped to 10 ms. */
+    onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
     thumbnailLoader: ThumbnailLoader? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -199,6 +214,9 @@ fun TimelineStrip(
     val onTrimRejectedState by rememberUpdatedState(onTrimRejected)
     val onEdgeDoubleTapState by rememberUpdatedState(onEdgeDoubleTap)
     val onLongPressState by rememberUpdatedState(onLongPressClip)
+    val selectedKeyframeState by rememberUpdatedState(selectedKeyframe)
+    val onKeyframeTapState by rememberUpdatedState(onKeyframeTap)
+    val onKeyframeDragState by rememberUpdatedState(onKeyframeDrag)
 
     // Restore the persisted zoom when the project is (re)opened.
     LaunchedEffect(project.id, project.zoomPxPerSec) {
@@ -300,6 +318,13 @@ fun TimelineStrip(
                                     },
                                     onClearSnap = { snapGuide = null },
                                     onZoomLabel = { zoomLabel = it },
+                                    selectedKeyframe = { selectedKeyframeState },
+                                    onKeyframeTap = { clip, atMs ->
+                                        onKeyframeTapState(clip, atMs)
+                                    },
+                                    onKeyframeDrag = { clip, fromMs, toMs ->
+                                        onKeyframeDragState(clip, fromMs, toMs)
+                                    },
                                 )
                             },
                     ) {
@@ -314,6 +339,7 @@ fun TimelineStrip(
                             densityPx = densityPx,
                             originalAudio = originalAudio,
                             waveforms = waveforms,
+                            selectedKeyframe = selectedKeyframe,
                         )
                     }
                     trimPreview?.let { preview ->
@@ -360,6 +386,7 @@ private fun DrawScope.drawStrip(
     densityPx: Float,
     originalAudio: Boolean = true,
     waveforms: Map<String, FloatArray> = emptyMap(),
+    selectedKeyframe: KeyframeSelection? = null,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = TRACK_HEIGHT_DP * densityPx
@@ -513,6 +540,34 @@ private fun DrawScope.drawStrip(
                     size = Size(handleW * 1.6f, handleH),
                     cornerRadius = CornerRadius(1.5f * densityPx),
                 )
+            }
+            // Keyframe diamonds on the selected clip (issue #14). One diamond
+            // per distinct local time, even when several properties share it.
+            if (selected && clip.keyframes.isNotEmpty()) {
+                val diamondHalf = KEYFRAME_RADIUS_DP * densityPx
+                val centerY = clipTop + clipHeight * 0.5f
+                val highlighted = selectedKeyframe?.takeIf { it.clipId == clip.id }
+                KeyframeEval.times(clip).forEach { atMs ->
+                    val keyX = (KeyframeEval.timelineMsAt(clip, atMs) / 1000f - offsetSec) * pps
+                    if (keyX < x - diamondHalf || keyX > x + clipWidth + diamondHalf) {
+                        return@forEach
+                    }
+                    val isSelected = highlighted?.atMs == atMs
+                    val color = if (isSelected) Palette.Ink else Palette.Audio
+                    val path = Path().apply {
+                        moveTo(keyX, centerY - diamondHalf)
+                        lineTo(keyX + diamondHalf, centerY)
+                        lineTo(keyX, centerY + diamondHalf)
+                        lineTo(keyX - diamondHalf, centerY)
+                        close()
+                    }
+                    drawPath(path, color)
+                    drawPath(
+                        path,
+                        if (isSelected) Palette.Accent else Color(0xFF0C1626),
+                        style = Stroke(width = 1.5f * densityPx),
+                    )
+                }
             }
         }
     }
@@ -879,6 +934,9 @@ private suspend fun PointerInputScope.timelineGestures(
     onClearSnap: () -> Unit,
     onZoomLabel: (String) -> Unit,
     onPanEnd: (Float) -> Unit,
+    selectedKeyframe: () -> KeyframeSelection? = { null },
+    onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
+    onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
 ) {
     val rulerPx = RULER_HEIGHT_DP.dp.toPx()
     val trackPx = TRACK_HEIGHT_DP.dp.toPx()
@@ -891,6 +949,10 @@ private suspend fun PointerInputScope.timelineGestures(
     // a double tap, which opens the numeric trim dialog.
     var lastHandleTapMs = 0L
     var lastHandleTapKey: String? = null
+    // Original clip and local time of an in-flight keyframe diamond drag, plus
+    // its current position so each step moves the diamond from where it is.
+    var keyframeDragStart: Pair<Clip, Long>? = null
+    var keyframeDragCurrent: Long? = null
 
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
@@ -925,7 +987,34 @@ private suspend fun PointerInputScope.timelineGestures(
             t.clips.lastOrNull { tMs >= it.timelineStartMs && tMs < it.endMs() }
         }
         val locked = track?.locked == true
-        val zone: Zone? = if (hit != null && !locked) {
+        // Lane row's top edge (window pixels), used to hoist the thumbnail and
+        // to place the keyframe diamond hit test.
+        val laneTop: Float = when {
+            down.position.y < rulerPx -> rulerPx
+            else -> {
+                val index = ((down.position.y - rulerPx) / (trackPx + gapPx)).toInt()
+                rulerPx + index * (trackPx + gapPx)
+            }
+        }
+        // Keyframe diamonds are hit before trim edges and clip moves, but only
+        // on the selected clip: every other clip keeps its normal gestures.
+        val keyframeHit: Pair<Clip, Long>? = if (hit != null && !locked &&
+            hit.id == selectedClipId() && hit.keyframes.isNotEmpty()
+        ) {
+            val centerY = laneTop + trackPx / 2f
+            val tapPx = KEYFRAME_TAP_DP.dp.toPx()
+            KeyframeEval.times(hit)
+                .map { atMs ->
+                    val keyX = (KeyframeEval.timelineMsAt(hit, atMs) / 1000f - offsetAtDown) * ppsAtDown
+                    atMs to Offset(keyX, centerY)
+                }
+                .filter { (_, point) -> (down.position - point).getDistance() <= tapPx }
+                .minByOrNull { (_, point) -> (down.position - point).getDistance() }
+                ?.let { (atMs, _) -> hit to atMs }
+        } else {
+            null
+        }
+        val zone: Zone? = if (hit != null && !locked && keyframeHit == null) {
             val left = edgeX(hit, TrimHandle.LEFT)
             val right = edgeX(hit, TrimHandle.RIGHT)
             when {
@@ -939,6 +1028,7 @@ private suspend fun PointerInputScope.timelineGestures(
         }
         val mode = when {
             ruler -> DragMode.SEEK
+            keyframeHit != null -> DragMode.KEYFRAME
             zone == Zone.LEFT -> DragMode.TRIM_LEFT
             zone == Zone.RIGHT -> DragMode.TRIM_RIGHT
             hit != null -> DragMode.MOVE
@@ -950,14 +1040,6 @@ private suspend fun PointerInputScope.timelineGestures(
             else -> null
         }
         // Lane row's top edge (window pixels), used to hoist the thumbnail.
-        val laneTop: Float = when {
-            down.position.y < rulerPx -> rulerPx
-            else -> {
-                val index = ((down.position.y - rulerPx) / (trackPx + gapPx)).toInt()
-                rulerPx + index * (trackPx + gapPx)
-            }
-        }
-
         var origin = hit
         var last = down.position
         var totalDx = 0f
@@ -1040,7 +1122,13 @@ private suspend fun PointerInputScope.timelineGestures(
                         anchorFor(edgeX(c, trimHandle), laneTop),
                     )
                 }
-                if ((mode == DragMode.MOVE || trimHandle != null) && origin != null) {
+                if ((mode == DragMode.MOVE || trimHandle != null ||
+                        mode == DragMode.KEYFRAME) && origin != null
+                ) {
+                    if (mode == DragMode.KEYFRAME) {
+                        keyframeDragStart = keyframeHit
+                        keyframeDragCurrent = keyframeHit?.second
+                    }
                     editStarted = true
                     onEditStart()
                 }
@@ -1121,6 +1209,23 @@ private suspend fun PointerInputScope.timelineGestures(
                             }
                         }
                     }
+                    DragMode.KEYFRAME -> {
+                        // Diamonds slide along the clip at 10 ms steps; the
+                        // callbacks report the new clip-local time so the
+                        // screen can update the project (one undo step).
+                        val start = keyframeDragStart
+                        val current = keyframeDragCurrent
+                        if (start != null && current != null) {
+                            val span = KeyframeEval.clipSpanMs(start.first)
+                            val targetMs = KeyframeEval.snapKeyframeMs(
+                                start.second + pxToMs(totalDx, ppsProvider()),
+                            ).coerceIn(0L, span)
+                            if (targetMs != current) {
+                                onKeyframeDrag(start.first, current, targetMs)
+                                keyframeDragCurrent = targetMs
+                            }
+                        }
+                    }
                 }
                 change.consume()
             }
@@ -1138,6 +1243,10 @@ private suspend fun PointerInputScope.timelineGestures(
 
         if (!moved) {
             when {
+                mode == DragMode.KEYFRAME && keyframeHit != null -> {
+                    // A tap opens the diamond's small property list.
+                    onKeyframeTap(keyframeHit.first, keyframeHit.second)
+                }
                 mode == DragMode.SEEK ->
                     onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
                 hit != null -> {
@@ -1165,6 +1274,8 @@ private suspend fun PointerInputScope.timelineGestures(
             val edited = origin
             if (edited != null && selectedClipId() != edited.id) onSelect(edited)
         }
+        keyframeDragStart = null
+        keyframeDragCurrent = null
     }
 }
 

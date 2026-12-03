@@ -200,6 +200,139 @@ class KeyframeEvalTest {
 
     // --- maintenance -------------------------------------------------------
 
+    // --- interactive keyframe editing (issue #14) --------------------------
+
+    @Test
+    fun timelinePositionOfAKeyIsTheInverseOfLocalMsAtAtOneAndTwoTimes() {
+        val one = clip(inMs = 0, outMs = 4_000, start = 2_000, speed = 1f)
+        assertEquals(2_000L, KeyframeEval.timelineMsAt(one, 0))
+        assertEquals(3_000L, KeyframeEval.timelineMsAt(one, 1_000))
+        assertEquals(3_500L, KeyframeEval.timelineMsAt(one, 1_500))
+        assertEquals(500L, KeyframeEval.localMsAt(one, 2_500))
+
+        val two = clip(inMs = 0, outMs = 4_000, start = 2_000, speed = 2f)
+        // Local 1000 ms plays at timeline 2500 ms, and back again.
+        assertEquals(2_500L, KeyframeEval.timelineMsAt(two, 1_000))
+        assertEquals(1_000L, KeyframeEval.localMsAt(two, 2_500))
+        assertEquals(3_000L, KeyframeEval.timelineMsAt(two, 2_000))
+        assertEquals(2_000L, KeyframeEval.localMsAt(two, 3_000))
+    }
+
+    @Test
+    fun keyframeConversionRoundTripsAcrossSpeeds() {
+        listOf(1f, 2f).forEach { speed ->
+            val c = clip(inMs = 500, outMs = 4_500, start = 7_000, speed = speed)
+            listOf(0L, 250L, 1_000L, 3_500L).forEach { localMs ->
+                val timeline = KeyframeEval.timelineMsAt(c, localMs)
+                assertEquals(
+                    "speed $speed local $localMs",
+                    localMs,
+                    KeyframeEval.localMsAt(c, timeline),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun toggleAddsAtThePlayheadThenRemovesTheSameTimestamp() {
+        val c = clip(outMs = 2_000, start = 1_000, keyframes = emptyList())
+        val added = KeyframeEval.toggleKeyframe(c, KeyframeEval.ALPHA, 500L)
+        assertTrue(added.added)
+        assertEquals(1, added.keyframes.size)
+        assertEquals(500L, added.keyframes.single().atMs)
+        assertClose(1f, added.keyframes.single().value)
+
+        val withKey = c.copy(keyframes = added.keyframes)
+        val removed = KeyframeEval.toggleKeyframe(withKey, KeyframeEval.ALPHA, 500L)
+        assertFalse(removed.added)
+        assertTrue(removed.keyframes.isEmpty())
+    }
+
+    @Test
+    fun toggleSnapsToThe10msGridSoRepeatedTapsHitTheSameKey() {
+        val c = clip(outMs = 2_000, start = 0L)
+        val first = KeyframeEval.toggleKeyframe(c, KeyframeEval.X, 1_004L)
+        assertEquals(1_000L, first.keyframes.single().atMs)
+        val second = KeyframeEval.toggleKeyframe(
+            c.copy(keyframes = first.keyframes),
+            KeyframeEval.X,
+            1_002L,
+        )
+        assertFalse(second.added)
+        assertTrue(second.keyframes.isEmpty())
+    }
+
+    @Test
+    fun toggleOnlyTouchesTheGivenPropertyAtThatTime() {
+        val c = clip(
+            outMs = 2_000,
+            keyframes = listOf(key(500, KeyframeEval.ALPHA, 0.5f)),
+        )
+        val added = KeyframeEval.toggleKeyframe(c, KeyframeEval.SCALE, 500L)
+        assertTrue(added.added)
+        assertEquals(setOf(KeyframeEval.ALPHA, KeyframeEval.SCALE), added.keyframes.map { it.property }.toSet())
+        val removed = KeyframeEval.toggleKeyframe(
+            c.copy(keyframes = added.keyframes),
+            KeyframeEval.SCALE,
+            500L,
+        )
+        assertFalse(removed.added)
+        assertEquals(listOf(KeyframeEval.ALPHA), removed.keyframes.map { it.property })
+    }
+
+    @Test
+    fun movingADiamondMovesEveryPropertyAtThatTimeAndClampsInsideTheClip() {
+        val c = clip(
+            outMs = 2_000,
+            keyframes = listOf(
+                key(500, KeyframeEval.X, 0.1f),
+                key(500, KeyframeEval.Y, 0.2f),
+                key(1_000, KeyframeEval.X, 0.3f),
+            ),
+        )
+        val moved = KeyframeEval.moveKeyframesAt(c, 500L, 800L)
+        assertEquals(listOf(800L, 800L, 1_000L), moved.map { it.atMs })
+        val clamped = KeyframeEval.moveKeyframesAt(c, 500L, 9_000L)
+        // The key already at 2000 (local 1000 is untouched) plus both moved
+        // properties at the clamp boundary.
+        assertEquals(listOf(1_000L, 2_000L, 2_000L), clamped.map { it.atMs })
+    }
+
+    @Test
+    fun mergeEditUpdatesTheKeyOnThePlayheadAndKeepsTheStaticValue() {
+        val c = clip(
+            outMs = 2_000,
+            start = 1_000,
+            keyframes = listOf(key(500, KeyframeEval.SCALE, 1f)),
+        )
+        val edited = c.copy(transform = c.transform.copy(scale = 1.8f))
+        val merged = KeyframeEval.mergeEdit(c, edited, timelineMs = 1_500)
+        // Static value untouched, the key at local 500 ms carries the change.
+        assertClose(1f, merged.transform.scale)
+        assertClose(1.8f, merged.keyframes.single().value)
+
+        // Away from the key the ordinary static edit wins.
+        val elsewhere = KeyframeEval.mergeEdit(c, edited, timelineMs = 1_100)
+        assertClose(1.8f, elsewhere.transform.scale)
+        assertClose(1f, elsewhere.keyframes.single().value)
+    }
+
+    @Test
+    fun copyPreviousValuesUsesTheEarlierKeyOfEachProperty() {
+        val c = clip(
+            outMs = 2_000,
+            keyframes = listOf(
+                key(0, KeyframeEval.X, 0.25f),
+                key(1_000, KeyframeEval.X, 0.75f),
+                key(1_000, KeyframeEval.ALPHA, 0.4f),
+            ),
+        )
+        val copied = KeyframeEval.copyPreviousValues(c, 1_000L)
+        assertClose(0.25f, copied.first { it.property == KeyframeEval.X && it.atMs == 1_000L }.value)
+        // No earlier alpha key: unchanged.
+        assertClose(0.4f, copied.first { it.property == KeyframeEval.ALPHA }.value)
+    }
+
     @Test
     fun splitAtTheMiddleSharesTheBoundaryKey() {
         val c = clip(outMs = 1_000, keyframes = listOf(

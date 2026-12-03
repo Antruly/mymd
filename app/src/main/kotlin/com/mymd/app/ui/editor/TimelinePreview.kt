@@ -52,6 +52,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import com.mymd.app.model.Clip
+import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MAX_STICKER_SCALE
 import com.mymd.app.model.MIN_STICKER_SCALE
 import com.mymd.app.model.PipSnap
@@ -637,17 +638,27 @@ fun TimelinePreview(
             ) {
                 if (size.width <= 0f || size.height <= 0f) return@ComposeCanvas
                 overlayClips.forEach { clip ->
-                    val cx = (0.5f + clip.transform.x).coerceIn(0f, 1f)
-                    val cy = (0.5f + clip.transform.y).coerceIn(0f, 1f)
-                    val text = clip.text
+                    // The ExoPlayer fallback does not composite keyframed
+                    // transforms itself, so evaluate them at the playhead here
+                    // (issue #14). Same evaluator as the GL path.
+                    val shown = if (clip.keyframes.isEmpty()) {
+                        clip
+                    } else {
+                        clip.copy(
+                            transform = KeyframeEval.evaluatedTransformAt(clip, playhead),
+                        )
+                    }
+                    val cx = (0.5f + shown.transform.x).coerceIn(0f, 1f)
+                    val cy = (0.5f + shown.transform.y).coerceIn(0f, 1f)
+                    val text = shown.text
                     if (text != null && clip.id != editingClipId) {
                         if (text.text.isNotBlank()) {
                             drawTextOverlay(
                                 text = text,
                                 centerX = cx,
                                 centerY = cy,
-                                alpha = clip.transform.alpha,
-                                rotation = clip.transform.rotation,
+                                alpha = shown.transform.alpha,
+                                rotation = shown.transform.rotation,
                             )
                         } else if (clip.id == selectedTextClipId) {
                             // Empty text keeps its placeholder in the preview
@@ -656,14 +667,14 @@ fun TimelinePreview(
                                 text = text,
                                 centerX = cx,
                                 centerY = cy,
-                                alpha = clip.transform.alpha * 0.5f,
-                                rotation = clip.transform.rotation,
+                                alpha = shown.transform.alpha * 0.5f,
+                                rotation = shown.transform.rotation,
                                 placeholder = TEXT_PLACEHOLDER,
                             )
                         }
                     }
-                    if (clip.text == null) {
-                        drawStickerClip(clip, clip.stickerPath?.let { bitmaps[it] })
+                    if (shown.text == null) {
+                        drawStickerClip(shown, shown.stickerPath?.let { bitmaps[it] })
                     }
                 }
 

@@ -105,6 +105,278 @@ object KeyframeEval {
             .coerceIn(0L, spanMs(clip))
     }
 
+    /**
+     * Inverse of [localMsAt]: the timeline position of a clip-local time.
+     * A key at local 1000 ms on a 2× clip starting at 3000 ms sits at 3500 ms.
+     */
+    fun timelineMsAt(clip: Clip, localMs: Long): Long {
+        val speed = clip.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
+        return clip.timelineStartMs +
+            (localMs.toDouble() / speed).roundToLong()
+    }
+
+    /** Keyframe edits land on a 10 ms grid (EDITOR-SPEC §8.2). */
+    const val SNAP_MS = 10L
+
+    /** Rounds [atMs] to the nearest 10 ms keyframe grid point. */
+    fun snapKeyframeMs(atMs: Long): Long =
+        ((atMs + SNAP_MS / 2) / SNAP_MS) * SNAP_MS
+
+    /** The playhead mapped to a snapped, in-clip keyframe time. */
+    fun keyframeMsAt(clip: Clip, timelineMs: Long): Long =
+        snapKeyframeMs(localMsAt(clip, timelineMs)).coerceIn(0L, spanMs(clip))
+
+    /** Source span of [clip] in local milliseconds; the last valid key time. */
+    fun clipSpanMs(clip: Clip): Long = spanMs(clip)
+
+    /** Distinct keyframe times on [clip], ascending. */
+    fun times(clip: Clip): List<Long> =
+        clip.keyframes.map { it.atMs }.distinct().sorted()
+
+    /** Keys at exactly [atMs], ordered by input order. */
+    fun keyframesAt(clip: Clip, atMs: Long): List<Keyframe> =
+        clip.keyframes.filter { it.atMs == atMs }
+
+    /** True when [property] has a key exactly at [atMs]. */
+    fun hasKeyAt(clip: Clip, property: String, atMs: Long): Boolean =
+        clip.keyframes.any { it.property == property && it.atMs == atMs }
+
+    /** Result of [toggleKeyframe]: the new list and whether a key was added. */
+    data class ToggleResult(val keyframes: List<Keyframe>, val added: Boolean)
+
+    /**
+     * Adds [property]'s current value at [localMs] when there is no key there,
+     * otherwise removes that property's key. The time is snapped to 10 ms and
+     * clamped inside the clip, so tapping twice at the same playhead position
+     * reliably adds then removes the same key (issue #14).
+     */
+    fun toggleKeyframe(
+        clip: Clip,
+        property: String,
+        localMs: Long,
+    ): ToggleResult {
+        val at = snapKeyframeMs(localMs).coerceIn(0L, spanMs(clip))
+        return if (hasKeyAt(clip, property, at)) {
+            ToggleResult(removeKeyframesAt(clip, at, property), added = false)
+        } else {
+            ToggleResult(
+                setKeyframe(clip, property, at, valueAt(clip, property, at)),
+                added = true,
+            )
+        }
+    }
+
+    /** Adds or replaces [property]'s key at [atMs] with [value]. */
+    fun setKeyframe(
+        clip: Clip,
+        property: String,
+        atMs: Long,
+        value: Float,
+        easing: String = "LINEAR",
+    ): List<Keyframe> {
+        val at = atMs.coerceIn(0L, spanMs(clip))
+        val kept = clip.keyframes.filterNot { it.property == property && it.atMs == at }
+        return (kept + Keyframe(atMs = at, property = property, value = value, easing = easing))
+            .sortedBy { it.atMs }
+    }
+
+    /** Removes keys at [atMs] (all properties when [property] is null). */
+    fun removeKeyframesAt(
+        clip: Clip,
+        atMs: Long,
+        property: String? = null,
+    ): List<Keyframe> = clip.keyframes.filterNot { key ->
+        key.atMs == atMs && (property == null || key.property == property)
+    }
+
+    /**
+     * Moves every key at [fromMs] (all properties sharing the diamond) to
+     * [toMs], clamped inside the clip. A destination key of the same property
+     * is overwritten so a property never has two keys at one time.
+     */
+    fun moveKeyframesAt(clip: Clip, fromMs: Long, toMs: Long): List<Keyframe> {
+        val from = fromMs.coerceIn(0L, spanMs(clip))
+        val to = toMs.coerceIn(0L, spanMs(clip))
+        if (from == to) return clip.keyframes
+        val moving = clip.keyframes.filter { it.atMs == from }
+        if (moving.isEmpty()) return clip.keyframes
+        val movedProperties = moving.mapTo(HashSet()) { it.property }
+        val kept = clip.keyframes.filterNot { key ->
+            key.atMs == from || (key.atMs == to && key.property in movedProperties)
+        }
+        return (kept + moving.map { it.copy(atMs = to) }).sortedBy { it.atMs }
+    }
+
+    /** Moves one property's key from [fromMs] to [toMs]. */
+    fun moveKeyframe(
+        clip: Clip,
+        property: String,
+        fromMs: Long,
+        toMs: Long,
+    ): List<Keyframe> {
+        val from = fromMs.coerceIn(0L, spanMs(clip))
+        val to = toMs.coerceIn(0L, spanMs(clip))
+        if (from == to) return clip.keyframes
+        val moving = clip.keyframes.firstOrNull { it.property == property && it.atMs == from }
+            ?: return clip.keyframes
+        val kept = clip.keyframes.filterNot {
+            (it.property == property && it.atMs == from) || (it.property == property && it.atMs == to)
+        }
+        return (kept + moving.copy(atMs = to)).sortedBy { it.atMs }
+    }
+
+    /** Replaces the value of [property]'s key at [atMs]; other keys unchanged. */
+    fun setKeyframeValue(
+        clip: Clip,
+        property: String,
+        atMs: Long,
+        value: Float,
+    ): List<Keyframe> = clip.keyframes.map { key ->
+        if (key.property == property && key.atMs == atMs) key.copy(value = value) else key
+    }
+
+    /** Applies [easing] to the keys at [atMs] (one property when given). */
+    fun setEasingAt(
+        clip: Clip,
+        atMs: Long,
+        easing: String,
+        property: String? = null,
+    ): List<Keyframe> = clip.keyframes.map { key ->
+        if (key.atMs == atMs && (property == null || key.property == property)) {
+            key.copy(easing = easing)
+        } else {
+            key
+        }
+    }
+
+    /** The closest key of [property] strictly before [atMs], or null. */
+    fun previousKey(clip: Clip, property: String, atMs: Long): Keyframe? =
+        clip.keyframes
+            .filter { it.property == property && it.atMs < atMs }
+            .maxByOrNull { it.atMs }
+
+    /**
+     * `复制上一帧值`: gives each key at [atMs] the value of its property's
+     * previous key. Properties without an earlier key keep their value.
+     */
+    fun copyPreviousValues(clip: Clip, atMs: Long): List<Keyframe> =
+        clip.keyframes.map { key ->
+            if (key.atMs != atMs) return@map key
+            val previous = previousKey(clip, key.property, atMs)
+            if (previous != null) key.copy(value = previous.value) else key
+        }
+
+    /**
+     * The clip's transform evaluated at [timelineMs]. Used by the ExoPlayer
+     * fallback, which does not run the GL keyframe path (issue #14).
+     */
+    fun evaluatedTransformAt(clip: Clip, timelineMs: Long): Transform {
+        val local = localMsAt(clip, timelineMs)
+        return Transform(
+            scale = valueAt(clip, SCALE, local),
+            x = valueAt(clip, X, local),
+            y = valueAt(clip, Y, local),
+            rotation = valueAt(clip, ROTATION, local),
+            alpha = valueAt(clip, ALPHA, local),
+        )
+    }
+
+    /** The clip's volume evaluated at [timelineMs] (ExoPlayer fallback). */
+    fun evaluatedVolumeAt(clip: Clip, timelineMs: Long): Float =
+        valueAt(clip, VOLUME, localMsAt(clip, timelineMs))
+
+    /**
+     * Returns [clip] with [property]'s static value replaced by [value],
+     * clamped to the property's valid range. Keyframes are left untouched;
+     * this is what an inspector edit writes when the playhead is not on a key.
+     */
+    fun withStaticValue(clip: Clip, property: String, value: Float): Clip = when (property) {
+        X -> clip.copy(transform = clip.transform.copy(x = clampPipOffset(value)))
+        Y -> clip.copy(transform = clip.transform.copy(y = clampPipOffset(value)))
+        SCALE -> clip.copy(transform = clip.transform.copy(scale = clampPipScale(value)))
+        ROTATION -> clip.copy(transform = clip.transform.copy(rotation = clampPipRotation(value)))
+        ALPHA -> clip.copy(transform = clip.transform.copy(alpha = clampPipAlpha(value)))
+        VOLUME -> clip.copy(volume = if (value.isFinite()) value.coerceIn(0f, 2f) else clip.volume)
+        else -> clip
+    }
+
+    /** Valid value range of [property], used by the curve panel's y axis. */
+    fun valueRange(property: String): Pair<Float, Float> = when (property) {
+        X, Y -> -1f to 1f
+        SCALE -> com.mymd.app.model.PIP_MIN_SCALE to com.mymd.app.model.PIP_MAX_SCALE
+        ROTATION -> -180f to 180f
+        ALPHA -> 0f to 1f
+        VOLUME -> 0f to 2f
+        else -> 0f to 1f
+    }
+
+    /** Clamps [value] to the property's valid range (identity for unknowns). */
+    fun clampValue(property: String, value: Float): Float = when (property) {
+        X, Y -> clampPipOffset(value)
+        SCALE -> clampPipScale(value)
+        ROTATION -> clampPipRotation(value)
+        ALPHA -> clampPipAlpha(value)
+        VOLUME -> if (value.isFinite()) value.coerceIn(0f, 2f) else 1f
+        else -> value
+    }
+
+    /**
+     * Moves one key to [toMs] and sets its value in one step. The destination
+     * is clamped inside the clip and shares the 10 ms grid.
+     */
+    fun updateKey(
+        clip: Clip,
+        property: String,
+        fromMs: Long,
+        toMs: Long,
+        value: Float,
+    ): List<Keyframe> {
+        val from = fromMs.coerceIn(0L, spanMs(clip))
+        val to = snapKeyframeMs(toMs).coerceIn(0L, spanMs(clip))
+        val key = clip.keyframes.firstOrNull { it.property == property && it.atMs == from }
+            ?: return clip.keyframes
+        val kept = clip.keyframes.filterNot {
+            it.property == property && (it.atMs == from || it.atMs == to)
+        }
+        return (kept + key.copy(atMs = to, value = clampValue(property, value)))
+            .sortedBy { it.atMs }
+    }
+
+    /**
+     * Inspector edits honour keyframes (issue #14): when the playhead sits on a
+     * key of a property whose value the inspector changed, the key is updated
+     * and the clip's static value is left alone. Properties without a key at
+     * the playhead keep the ordinary static-value behaviour.
+     */
+    fun mergeEdit(clip: Clip, edited: Clip, timelineMs: Long): Clip {
+        val at = snapKeyframeMs(localMsAt(clip, timelineMs)).coerceIn(0L, spanMs(clip))
+        var result = edited
+        val animated = listOf(X, Y, SCALE, ROTATION, ALPHA, VOLUME)
+        animated.forEach { property ->
+            val oldValue = staticValue(clip, property)
+            val newValue = staticValue(edited, property)
+            if (oldValue == newValue) return@forEach
+            if (!hasKeyAt(clip, property, at)) return@forEach
+            // Keep the static value as it was; the key carries the change.
+            result = withStaticValue(result, property, oldValue)
+            val existing = result.keyframes.firstOrNull {
+                it.property == property && it.atMs == at
+            }
+            result = result.copy(
+                keyframes = setKeyframeValue(result, property, at, newValue).map { key ->
+                    // A brand-new key starts linear; an existing one keeps its easing.
+                    if (key.property == property && key.atMs == at) {
+                        key.copy(easing = existing?.easing ?: "LINEAR")
+                    } else {
+                        key
+                    }
+                },
+            )
+        }
+        return result
+    }
+
+
     // --- maintenance -------------------------------------------------------
 
     /**

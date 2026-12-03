@@ -5,6 +5,9 @@ import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.TransitionOverlap
+import com.mymd.app.model.TransitionOverlapView
+import com.mymd.app.model.TransitionWindow
 import com.mymd.app.ui.editor.TimelineMap
 
 /**
@@ -99,51 +102,113 @@ object RenderTimeline {
         textures: Map<String, Int>,
         sourceSizes: Map<String, SourceSize> = emptyMap(),
         texMatrices: Map<String, FloatArray> = emptyMap(),
+        /** Extra textures keyed by clip id, for the outgoing side of a transition. */
+        clipTextures: Map<String, ClipTexture> = emptyMap(),
     ): List<GlLayer> {
         val ordered = mutableListOf<GlLayer>()
         project.tracks.forEachIndexed { index, track ->
             if (track.kind != TrackKind.VIDEO || !track.visible) return@forEachIndexed
+            val trackZ = project.tracks.size - 1 - index
+            val overlap = transitionAt(track, timelineMs)
+            if (overlap != null) {
+                // Both neighbours are decoded during the window (issue #16).
+                // Draw the incoming picture below the outgoing one so a
+                // slide/zoom reveals it as the outgoing layer moves off; for a
+                // dissolve both are opaque-bitmap blends and z does not matter.
+                val prevTexture = clipTextures[overlap.prev.id]
+                val nextTexture = clipTextures[overlap.next.id]
+                if (prevTexture == null || nextTexture == null) {
+                    // One side is still decoding (an image or a failed codec):
+                    // fall back to the current clip so the picture never blanks.
+                    val fallback = textures[track.id] ?: return@forEachIndexed
+                    val slice = sliceAt(track, timelineMs) ?: return@forEachIndexed
+                    val placed = effectiveStartOf(track, slice.clip)
+                    val matrix = layerMatrix(
+                        project, slice.clip, placed, timelineMs, sourceSizes[track.id],
+                    )
+                    val localMs = clipLocalMs(slice.clip, timelineMs, placed)
+                    ordered += GlLayer(
+                        textureId = fallback,
+                        matrix = matrix,
+                        alpha = KeyframeEval.valueAt(slice.clip, KeyframeEval.ALPHA, localMs)
+                            .coerceIn(0f, 1f),
+                        z = trackZ * BASE_Z_STEP,
+                        external = true,
+                        texMatrix = texMatrices[track.id] ?: IDENTITY,
+                    )
+                    return@forEachIndexed
+                }
+                val frame = TransitionBlend.frameAt(
+                    TransitionOverlap(
+                        overlap.prev,
+                        overlap.next,
+                        overlap.transition,
+                        overlap.startMs,
+                        overlap.endMs,
+                    ),
+                    timelineMs,
+                )
+                val prevMatrix = layerMatrix(
+                    project, overlap.prev, overlap.prevEffective.startMs,
+                    timelineMs, prevTexture.size,
+                )
+                val nextMatrix = layerMatrix(
+                    project, overlap.next, overlap.nextEffective.startMs,
+                    timelineMs, nextTexture.size,
+                )
+                val baseZ = trackZ * BASE_Z_STEP
+                // Outgoing underneath, incoming above: a dissolve fades the
+                // incoming picture in over the outgoing one, and a slide
+                // pushes the arriving picture over the leaving one.
+                ordered += GlLayer(
+                    textureId = prevTexture.textureId,
+                    matrix = applyTransition(
+                        prevMatrix, frame.outgoingOffsetX, frame.outgoingOffsetY,
+                        frame.outgoingScale,
+                    ),
+                    alpha = frame.outgoingAlpha,
+                    z = baseZ,
+                    external = prevTexture.external,
+                    texMatrix = prevTexture.texMatrix,
+                )
+                ordered += GlLayer(
+                    textureId = nextTexture.textureId,
+                    matrix = applyTransition(
+                        nextMatrix, frame.incomingOffsetX, frame.incomingOffsetY,
+                        frame.incomingScale,
+                    ),
+                    alpha = frame.incomingAlpha,
+                    z = baseZ + 1,
+                    external = nextTexture.external,
+                    texMatrix = nextTexture.texMatrix,
+                )
+                // Fade-through-black: an opaque black quad over both pictures.
+                if (frame.blackAlpha > 0f) {
+                    ordered += GlLayer(
+                        textureId = BLACK_TEXTURE,
+                        matrix = FULL_FRAME,
+                        alpha = frame.blackAlpha.coerceIn(0f, 1f),
+                        z = baseZ + 2,
+                        external = false,
+                    )
+                }
+                return@forEachIndexed
+            }
             val textureId = textures[track.id] ?: return@forEachIndexed
             val slice = sliceAt(track, timelineMs) ?: return@forEachIndexed
-            val clip = slice.clip
-            val localMs = KeyframeEval.localMsAt(clip, timelineMs)
-            val scale = KeyframeEval.valueAt(clip, KeyframeEval.SCALE, localMs)
-            val x = KeyframeEval.valueAt(clip, KeyframeEval.X, localMs)
-            val y = KeyframeEval.valueAt(clip, KeyframeEval.Y, localMs)
-            val rotation = KeyframeEval.valueAt(clip, KeyframeEval.ROTATION, localMs)
-            val alpha = KeyframeEval.valueAt(clip, KeyframeEval.ALPHA, localMs)
-            val source = sourceSizes[track.id]
-                ?: SourceSize(project.width, project.height)
-            val fit = GlMatrix.fitMatrix(
-                source.width, source.height, project.width, project.height,
-            )
-            // Rotate in pixel space, not NDC: the project frame is usually not
-            // square, so an NDC rotation would shear the picture. [fit] already
-            // keeps the source aspect; its pixel size times [scale] is the
-            // layer's on-frame extent.
-            val fittedWidthPx = fit[0] * project.width
-            val fittedHeightPx = fit[5] * project.height
-            val scaled = GlMatrix.pixelMatrix(
-                frameWidth = project.width,
-                frameHeight = project.height,
-                widthPx = fittedWidthPx * scale,
-                heightPx = fittedHeightPx * scale,
-                rotationDeg = rotation,
-            )
-            val model = GlMatrix.modelMatrix(
-                x = x,
-                y = y,
-                scaleX = 1f,
-                scaleY = 1f,
-                rotationDeg = 0f,
-            )
+            // Transitions shift a clip's placement, so keyframes must be read
+            // against the effective start, not the nominal timelineStartMs.
+            val placed = effectiveStartOf(track, slice.clip)
+            val matrix = layerMatrix(project, slice.clip, placed, timelineMs, sourceSizes[track.id])
+            val localMs = clipLocalMs(slice.clip, timelineMs, placed)
+            val alpha = KeyframeEval.valueAt(slice.clip, KeyframeEval.ALPHA, localMs)
             ordered += GlLayer(
                 textureId = textureId,
-                matrix = GlMatrix.multiply(model, scaled),
+                matrix = matrix,
                 alpha = alpha.coerceIn(0f, 1f),
                 // First track is topmost: give it the highest z so it is drawn
                 // last, on top of the tracks below it.
-                z = project.tracks.size - 1 - index,
+                z = trackZ * BASE_Z_STEP,
                 external = true,
                 texMatrix = texMatrices[track.id] ?: IDENTITY,
             )
@@ -151,5 +216,131 @@ object RenderTimeline {
         return ordered.sortedBy { it.z }
     }
 
+    /** A texture for one clip: its GL handle, whether it is OES, and its size. */
+    data class ClipTexture(
+        val textureId: Int,
+        val external: Boolean,
+        val size: SourceSize?,
+        val texMatrix: FloatArray?,
+    )
+
+    /** The transition overlap of [track] at [timelineMs], if any (issue #16). */
+    fun transitionAt(track: Track, timelineMs: Long): TransitionOverlapView? {
+        if (track.clips.size < 2) return null
+        return mapOf(track).overlapAt(timelineMs)
+    }
+
+    /** Effective start of [clip] on [track] at [timelineMs]. */
+    private fun effectiveStartOf(track: Track, clip: Clip): Long =
+        TransitionWindow.layout(track.clips).clipOf(clip.id)?.startMs
+            ?: clip.timelineStartMs
+
+    /**
+     * The clips of [project] both sides of whose transition are on screen at
+     * [timelineMs], each with the effective start it is played against.
+     */
+    fun transitionClipsAt(
+        project: Project,
+        timelineMs: Long,
+    ): List<Pair<Clip, Long>> {
+        val result = mutableListOf<Pair<Clip, Long>>()
+        project.tracks.forEach { track ->
+            if (track.kind != TrackKind.VIDEO || !track.visible) return@forEach
+            val overlap = transitionAt(track, timelineMs) ?: return@forEach
+            result += overlap.prev to overlap.prevEffective.startMs
+            result += overlap.next to overlap.nextEffective.startMs
+        }
+        return result
+    }
+
+    /**
+     * Source position of [clip] at [timelineMs]; [startMs] overrides the
+     * clip's nominal start so an overlapping clip follows effective time.
+     */
+    fun sourceForClipAt(clip: Clip, timelineMs: Long, startMs: Long? = null): Long {
+        val start = startMs ?: clip.timelineStartMs
+        val offset = (timelineMs - start).coerceAtLeast(0L)
+        val speed = clip.speed.toDouble().takeIf { it > 0.0 } ?: 1.0
+        return (clip.inMs + offset * speed).toLong()
+            .coerceIn(clip.inMs, clip.outMs)
+    }
+
+    /** Keyframes at the clip's local time for its effective start. */
+    private fun clipLocalMs(clip: Clip, timelineMs: Long, startMs: Long): Long {
+        val offset = (timelineMs - startMs).coerceAtLeast(0L)
+        val speed = clip.speed.toDouble().takeIf { it > 0.0 } ?: 1.0
+        return (offset * speed).toLong().coerceIn(0L, KeyframeEval.clipSpanMs(clip))
+    }
+
+    /**
+     * The model matrix of one clip at [timelineMs]: keyframed transform, fit
+     * into the project frame and scaled. [clipStartMs] overrides the clip's
+     * nominal start so an incoming clip's source time follows its effective
+     * placement inside a transition window.
+     */
+    private fun layerMatrix(
+        project: Project,
+        clip: Clip,
+        clipStartMs: Long?,
+        timelineMs: Long,
+        source: SourceSize?,
+    ): FloatArray {
+        val start = clipStartMs ?: clip.timelineStartMs
+        val localMs = clipLocalMs(clip, timelineMs, start)
+        val scale = KeyframeEval.valueAt(clip, KeyframeEval.SCALE, localMs)
+        val x = KeyframeEval.valueAt(clip, KeyframeEval.X, localMs)
+        val y = KeyframeEval.valueAt(clip, KeyframeEval.Y, localMs)
+        val rotation = KeyframeEval.valueAt(clip, KeyframeEval.ROTATION, localMs)
+        val size = source ?: SourceSize(project.width, project.height)
+        val fit = GlMatrix.fitMatrix(size.width, size.height, project.width, project.height)
+        val fittedWidthPx = fit[0] * project.width
+        val fittedHeightPx = fit[5] * project.height
+        val scaled = GlMatrix.pixelMatrix(
+            frameWidth = project.width,
+            frameHeight = project.height,
+            widthPx = fittedWidthPx * scale,
+            heightPx = fittedHeightPx * scale,
+            rotationDeg = rotation,
+        )
+        val model = GlMatrix.modelMatrix(
+            x = x,
+            y = y,
+            scaleX = 1f,
+            scaleY = 1f,
+            rotationDeg = 0f,
+        )
+        return GlMatrix.multiply(model, scaled)
+    }
+
+    /** Offsets a layer about the frame centre and scales it (slide / zoom). */
+    private fun applyTransition(
+        matrix: FloatArray,
+        offsetX: Float,
+        offsetY: Float,
+        scale: Float,
+    ): FloatArray {
+        if (offsetX == 0f && offsetY == 0f && scale == 1f) return matrix
+        val transform = GlMatrix.modelMatrix(
+            x = offsetX,
+            y = offsetY,
+            scaleX = scale,
+            scaleY = scale,
+            rotationDeg = 0f,
+        )
+        return GlMatrix.multiply(transform, matrix)
+    }
+
     private val IDENTITY: FloatArray = GlMatrix.identity()
+
+    /**
+     * Texture id the compositor substitutes with opaque black, used for the
+     * middle of a fade-through-black. Keeps [layersAt] free of a texture map
+     * entry while still drawing a real layer.
+     */
+    const val BLACK_TEXTURE = -1
+
+    /** z slots per track, leaving room for a transition's extra layers. */
+    private const val BASE_Z_STEP = 4
+
+    private val FULL_FRAME: FloatArray = GlMatrix.identity()
 }

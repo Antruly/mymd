@@ -9,8 +9,13 @@ import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.Project
 import com.mymd.app.model.STICKER_SIZE_FRACTION
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.Transition
+import com.mymd.app.model.TransitionKind
+import com.mymd.app.model.TransitionOverlap
+import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.clipsOf
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.estimatedTextWidth
 import com.mymd.app.model.overlayClipsInDrawOrder
 import com.mymd.app.model.stickerSidePx
@@ -109,8 +114,19 @@ object TimelineExportPlan {
             graph.append(segment.audio)
             graph.append("[${segment.audioLabel}];")
         }
-        val concatInputs = segments.joinToString("") { "[${it.videoLabel}][${it.audioLabel}]" }
-        graph.append("${concatInputs}concat=n=${segments.size}:v=1:a=1[vcat][acat];")
+
+        // Transitions (EDITOR-SPEC §9, issue #16) join adjacent segments with
+        // `xfade` / `acrossfade`, which consumes the overlap instead of
+        // concatenating both full lengths. Without transitions the original
+        // single concat is kept so existing projects export byte-for-byte the
+        // same graph.
+        val overlaps = TransitionWindow.overlapsOf(video).associateBy { it.next.id }
+        if (overlaps.isEmpty()) {
+            val concatInputs = segments.joinToString("") { "[${it.videoLabel}][${it.audioLabel}]" }
+            graph.append("${concatInputs}concat=n=${segments.size}:v=1:a=1[vcat][acat];")
+        } else {
+            appendTransitionChain(graph, segments, overlaps)
+        }
 
         // Audio mix (SPEC §10): the video clips' own sound is already aligned
         // in [acat], and every AUDIO clip is delayed to its timeline position.
@@ -253,7 +269,71 @@ object TimelineExportPlan {
         val videoLabel: String,
         val audio: String,
         val audioLabel: String,
+        /** The video clip this segment plays, null for gaps. */
+        val clipId: String? = null,
+        /** Timeline length of the piece, used to place the next transition. */
+        val durationMs: Long = 0L,
     )
+
+    /**
+     * Chains [segments] pairwise, using `xfade` when the incoming segment
+     * starts with a transition and a plain concat otherwise. The xfade offset
+     * is the accumulated duration so far minus the transition duration, i.e.
+     * the moment the incoming picture starts blending in; the accumulated
+     * duration then shrinks by exactly that overlap (matching the preview).
+     * Audio crossfades with `acrossfade` over the same span so sound stays in
+     * step with the picture.
+     *
+     * A transition only joins the *first* segment of the incoming clip; a gap
+     * or any other segment before it is concatenated hard. Segments that are
+     * not the clip a transition applies to are therefore never crossfaded.
+     */
+    private fun appendTransitionChain(
+        graph: StringBuilder,
+        segments: List<Segment>,
+        overlaps: Map<String, TransitionOverlap>,
+    ) {
+        if (segments.isEmpty()) {
+            graph.append("color=c=black:s=2x2:r=30:d=0.04,format=yuv420p[vcat];")
+            graph.append("anullsrc=r=48000:cl=stereo,atrim=duration=0.04,asetpts=PTS-STARTPTS[acat];")
+            return
+        }
+        var currentVideo = segments[0].videoLabel
+        var currentAudio = segments[0].audioLabel
+        var currentMs = segments[0].durationMs
+        var step = 0
+        for (index in 1 until segments.size) {
+            val segment = segments[index]
+            val transition = segment.clipId?.let { overlaps[it] }
+            val id = step++
+            val usesXfade = transition != null &&
+                transition.durationMs > 0L &&
+                transition.durationMs <= currentMs
+            if (usesXfade && transition != null) {
+                val duration = transition.durationMs
+                val durationSec = seconds(duration)
+                val offsetSec = seconds((currentMs - duration).coerceAtLeast(0L))
+                graph.append("[$currentVideo][${segment.videoLabel}]")
+                graph.append(
+                    "xfade=transition=${TransitionKind.xfadeName(transition.transition.kind)}" +
+                        ":duration=$durationSec:offset=$offsetSec[vt$id];",
+                )
+                graph.append("[$currentAudio][${segment.audioLabel}]")
+                graph.append("acrossfade=d=$durationSec:c1=tri:c2=tri[at$id];")
+                currentMs = (currentMs + segment.durationMs - duration).coerceAtLeast(0L)
+            } else {
+                graph.append("[$currentVideo][${segment.videoLabel}]")
+                graph.append("concat=n=2:v=1:a=0[vt$id];")
+                graph.append("[$currentAudio][${segment.audioLabel}]")
+                graph.append("concat=n=2:v=0:a=1[at$id];")
+                currentMs += segment.durationMs
+            }
+            currentVideo = "vt$id"
+            currentAudio = "at$id"
+        }
+        graph.append("[$currentVideo]null[vcat];")
+        graph.append("[$currentAudio]anull[acat];")
+    }
 
     /** Video and audio chains for clips plus the black/silent gaps between them. */
     private fun segmentFilters(
@@ -279,6 +359,7 @@ object TimelineExportPlan {
                 audio = "anullsrc=r=48000:cl=stereo,atrim=duration=${seconds(gapMs)}," +
                     "asetpts=PTS-STARTPTS",
                 audioLabel = "a$index",
+                durationMs = gapMs,
             )
         }
 
@@ -338,10 +419,15 @@ object TimelineExportPlan {
                 videoLabel = "v$index",
                 audio = audioChain,
                 audioLabel = "a$index",
+                clipId = clip.id,
+                durationMs = duration,
             )
             cursor = clip.timelineStartMs + duration
         }
-        gap(cursor, project.durationMs())
+        // The timeline ends after the last transition overlap has been
+        // consumed; trailing gaps still become black.
+        val tailMs = project.durationMs()
+        gap(cursor, tailMs)
         return out
     }
 
@@ -533,7 +619,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 stickerImages = stickerImages,
                 settings = settings,
             )
-            val expected = project.durationMs()
+            val expected = project.effectiveDurationMs()
             val result = editor.run(args, expected, onProgress)
             if (!result.ok) {
                 output.delete()

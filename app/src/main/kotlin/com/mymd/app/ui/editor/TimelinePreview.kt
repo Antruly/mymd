@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -58,11 +59,14 @@ import com.mymd.app.model.MIN_STICKER_SCALE
 import com.mymd.app.model.PipSnap
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
+import com.mymd.app.model.TransitionOverlap
 import com.mymd.app.model.overlayClipsInDrawOrderAt
 import com.mymd.app.model.pipClipAt
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
+import com.mymd.app.model.videoTransitionAt
 import com.mymd.app.render.GlPreviewView
+import com.mymd.app.render.TransitionBlend
 import com.mymd.app.ui.components.TextFrame
 import com.mymd.app.ui.components.drawStickerClip
 import com.mymd.app.ui.components.drawTextOverlay
@@ -431,6 +435,39 @@ fun TimelinePreview(
                     )
                 } else {
                     Box(Modifier.fillMaxSize().background(Color.Black))
+                }
+            }
+            // ExoPlayer fallback transition approximation (issue #16,
+            // EDITOR-SPEC §9): the player can only cross-fade its one surface,
+            // so every kind degrades to a dissolve of the incoming clip. The
+            // outgoing clip is not decoded here; the overlay fades the incoming
+            // picture in over the previous one, documented as degraded.
+            if (!useGl) {
+                val transition = project.videoTransitionAt(playhead)
+                if (transition != null) {
+                    val progress = TransitionBlend.fallbackOpacity(
+                        TransitionOverlap(
+                            transition.prev,
+                            transition.next,
+                            transition.transition,
+                            transition.startMs,
+                            transition.endMs,
+                        ),
+                        playhead,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 1f - progress)),
+                        contentAlignment = Alignment.BottomCenter,
+                    ) {
+                        Text(
+                            text = "转场预览（降级）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.6f),
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        )
+                    }
                 }
             }
             // Gaps > 120 ms show black with the timeline timecode (issue #4).

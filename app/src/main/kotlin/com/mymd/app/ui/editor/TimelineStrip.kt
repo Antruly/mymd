@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,11 +67,18 @@ import androidx.compose.ui.unit.sp
 import com.mymd.app.model.Clip
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
+import com.mymd.app.model.MIN_TRANSITION_MS
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.Transition
+import com.mymd.app.model.TransitionKind
+import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.builtinStickerLabel
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.effectiveClipOf
+import com.mymd.app.model.effectiveClips
+import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.endMs
 import com.mymd.app.model.trackOf
 import com.mymd.app.ui.theme.Palette
@@ -174,6 +182,10 @@ fun TimelineStrip(
     onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
     /** Dragged a diamond: [fromMs]/[toMs] are clip-local, snapped to 10 ms. */
     onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
+    /** Tapped a transition join badge (or its `+` bubble) to edit it. */
+    onTransitionTap: (Clip) -> Unit = {},
+    /** Long-pressed an existing transition badge on the incoming clip. */
+    onTransitionLongPress: (Clip) -> Unit = {},
     thumbnailLoader: ThumbnailLoader? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -194,7 +206,7 @@ fun TimelineStrip(
     // Fling host: animates scroll pixels, translated into timeline seconds.
     val flingState = androidx.compose.foundation.gestures.rememberScrollableState { delta ->
         val ppsLocal = pps
-        val maxOffset = TimelineZoom.maxOffsetSec(projectState.durationMs())
+        val maxOffset = TimelineZoom.maxOffsetSec(projectState.effectiveDurationMs())
         val before = offsetSec
         val after = (before - delta / ppsLocal).coerceIn(0f, maxOffset)
         offsetSec = after
@@ -304,7 +316,7 @@ fun TimelineStrip(
                                     onPanEnd = { velocityPx ->
                                         // Fling settles with animateScrollBy, bounded to 0..duration+2s.
                                         val pps = pps
-                                        val maxOffset = TimelineZoom.maxOffsetSec(projectState.durationMs())
+                                        val maxOffset = TimelineZoom.maxOffsetSec(projectState.effectiveDurationMs())
                                         val target = (offsetSec - velocityPx / pps).coerceIn(0f, maxOffset)
                                         flingJob?.cancel()
                                         flingJob = scope.launch {
@@ -354,6 +366,16 @@ fun TimelineStrip(
                             densityPx = densityPx,
                         )
                     }
+                    TransitionJoinLayer(
+                        project = project,
+                        pps = pps,
+                        offsetSec = offsetSec,
+                        rulerHeight = rulerHeight,
+                        trackHeight = trackHeight,
+                        trackGap = trackGap,
+                        onTap = onTransitionTap,
+                        onLongPress = onTransitionLongPress,
+                    )
                 }
             }
             Row(
@@ -395,7 +417,7 @@ private fun DrawScope.drawStrip(
     val height = size.height
     if (width <= 0f || height <= 0f) return
 
-    val durationMs = project.durationMs().coerceAtLeast(1L)
+    val durationMs = project.effectiveDurationMs().coerceAtLeast(1L)
     val endSec = (offsetSec + width / pps).coerceAtMost(durationMs / 1000f + 2f)
 
     // Ruler ticks and labels.
@@ -454,11 +476,16 @@ private fun DrawScope.drawStrip(
             cornerRadius = CornerRadius(6f * densityPx),
         )
         val trackAlpha = if (track.visible) 1f else 0.35f
+        // VIDEO clips draw at their effective positions so a transition's
+        // overlap is visible as two clips meeting inside the window (#16).
+        val placements = track.effectiveClips().associateBy { it.clip.id }
         track.clips.sortedBy { it.timelineStartMs }.forEach { clip ->
-            val durationSec = clip.durationMs() / 1000f
+            val placement = placements[clip.id]
+            val startMs = placement?.startMs ?: clip.timelineStartMs
+            val durationSec = (placement?.durationMs ?: clip.durationMs()) / 1000f
             if (durationSec <= 0f) return@forEach
-            val left = (clip.timelineStartMs / 1000f - offsetSec) * pps
-            val right = (clip.timelineStartMs / 1000f + durationSec - offsetSec) * pps
+            val left = (startMs / 1000f - offsetSec) * pps
+            val right = (startMs / 1000f + durationSec - offsetSec) * pps
             if (right < 0f || left > width) return@forEach
             val x = left.coerceAtLeast(0f)
             val clipWidth = (right.coerceAtMost(width) - x).coerceAtLeast(3f)
@@ -548,7 +575,8 @@ private fun DrawScope.drawStrip(
                 val centerY = clipTop + clipHeight * 0.5f
                 val highlighted = selectedKeyframe?.takeIf { it.clipId == clip.id }
                 KeyframeEval.times(clip).forEach { atMs ->
-                    val keyX = (KeyframeEval.timelineMsAt(clip, atMs) / 1000f - offsetSec) * pps
+                    val keyX = ((startMs + atMs / clip.speed.coerceAtLeast(0.25f)) / 1000f -
+                        offsetSec) * pps
                     if (keyX < x - diamondHalf || keyX > x + clipWidth + diamondHalf) {
                         return@forEach
                     }
@@ -898,7 +926,98 @@ internal fun trimClipTo(clip: Clip, handle: TrimHandle, targetMs: Long): Clip {
     }
 }
 
-/** Lays out [project] as one list of [ProjectEdit] entries per track (spec §17). */
+/**
+ * Absolute overlay drawing the transition affordances on the strip (issue #16):
+ * a small `＋` bubble at every adjacent join on a VIDEO track without a
+ * transition, and a badge on joins that have one. Taps open the picker;
+ * long-pressing a badge opens 修改 / 删除. Positions are recomputed from the
+ * live scroll state so they follow pan and zoom.
+ */
+@Composable
+private fun TransitionJoinLayer(
+    project: Project,
+    pps: Float,
+    offsetSec: Float,
+    rulerHeight: androidx.compose.ui.unit.Dp,
+    trackHeight: androidx.compose.ui.unit.Dp,
+    trackGap: androidx.compose.ui.unit.Dp,
+    onTap: (Clip) -> Unit,
+    onLongPress: (Clip) -> Unit,
+) {
+    project.tracks.forEachIndexed { index, track ->
+        if (track.kind != TrackKind.VIDEO || track.locked) return@forEachIndexed
+        val sorted = track.clips.sortedBy { it.timelineStartMs }
+        sorted.forEachIndexed { clipIndex, incoming ->
+            if (clipIndex == 0) return@forEachIndexed
+            val outgoing = sorted[clipIndex - 1]
+            if (!TransitionWindow.isAdjacent(outgoing, incoming)) return@forEachIndexed
+            if (TransitionWindow.maxDurationMs(outgoing, incoming) <
+                MIN_TRANSITION_MS
+            ) {
+                return@forEachIndexed
+            }
+            // A transition moves the incoming clip left to the overlap start,
+            // which is where the join is drawn, so the badge follows it.
+            val joinMs = track.effectiveClipOf(incoming.id)?.startMs
+                ?: incoming.timelineStartMs
+            // `x` is in strip pixels; convert before offsetting in dp.
+            val xPx = ((joinMs / 1000f - offsetSec) * pps) - 11f
+            val x = with(LocalDensity.current) { xPx.toDp() }
+            val laneTop = rulerHeight + (trackHeight + trackGap) * index
+            val existing = TransitionWindow.overlapFor(
+                outgoing,
+                incoming,
+                incoming.transitionIn,
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = x, y = laneTop + 2.dp)
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(
+                        when {
+                            existing != null -> Palette.Accent
+                            else -> Palette.SurfaceHi
+                        },
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (existing != null) Palette.Accent else Palette.Line,
+                        shape = RoundedCornerShape(percent = 50),
+                    )
+                    .pointerInput(incoming.id, incoming.transitionIn, pps, offsetSec) {
+                        detectTapGestures(
+                            onTap = { onTap(incoming) },
+                            onLongPress = {
+                                if (existing != null) onLongPress(incoming) else onTap(incoming)
+                            },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (existing != null) {
+                    val kind = incoming.transitionIn?.kind ?: TransitionKind.DISSOLVE
+                    Text(
+                        text = TransitionKind.shortLabel(kind),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.OnAccent,
+                    )
+                } else {
+                    Text(
+                        text = "＋",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** `叠化 · 0.5 s`, the badge subtitle in the picker and action sheet. */
+internal fun transitionSummary(transition: Transition): String =
+    "${TransitionKind.label(transition.kind)} · " +
+        String.format(java.util.Locale.US, "%.1f s", transition.durationMs / 1000f)
 fun Project.mediaClipsInOrder(): List<Clip> =
     tracks.flatMap { track -> track.clips.sortedBy { it.timelineStartMs } }
 
@@ -971,9 +1090,14 @@ private suspend fun PointerInputScope.timelineGestures(
         fun timeAt(x: Float): Long =
             ((offsetAtDown + x / ppsAtDown) * 1000f).roundToLong().coerceAtLeast(0L)
 
-        fun edgeX(clip: Clip, handle: TrimHandle): Float = when (handle) {
-            TrimHandle.LEFT -> (clip.timelineStartMs / 1000f - offsetAtDown) * ppsAtDown
-            TrimHandle.RIGHT -> (clip.endMs() / 1000f - offsetAtDown) * ppsAtDown
+        fun edgeX(forTrack: Track?, clip: Clip, handle: TrimHandle): Float {
+            val placed = forTrack?.effectiveClipOf(clip.id)
+            val start = placed?.startMs ?: clip.timelineStartMs
+            val end = placed?.endMs ?: clip.endMs()
+            return when (handle) {
+                TrimHandle.LEFT -> (start / 1000f - offsetAtDown) * ppsAtDown
+                TrimHandle.RIGHT -> (end / 1000f - offsetAtDown) * ppsAtDown
+            }
         }
 
         fun anchorFor(edgePxX: Float, laneY: Float): TrimAnchor = TrimAnchor(
@@ -984,7 +1108,12 @@ private suspend fun PointerInputScope.timelineGestures(
         val track = trackAt(down.position.y)
         val hit: Clip? = track?.let { t ->
             val tMs = timeAt(down.position.x)
-            t.clips.lastOrNull { tMs >= it.timelineStartMs && tMs < it.endMs() }
+            val placements = t.effectiveClips().associateBy { it.clip.id }
+            t.clips.lastOrNull { clip ->
+                val placed = placements[clip.id]
+                tMs >= (placed?.startMs ?: clip.timelineStartMs) &&
+                    tMs < (placed?.endMs ?: clip.endMs())
+            }
         }
         val locked = track?.locked == true
         // Lane row's top edge (window pixels), used to hoist the thumbnail and
@@ -1007,16 +1136,15 @@ private suspend fun PointerInputScope.timelineGestures(
                 .map { atMs ->
                     val keyX = (KeyframeEval.timelineMsAt(hit, atMs) / 1000f - offsetAtDown) * ppsAtDown
                     atMs to Offset(keyX, centerY)
-                }
-                .filter { (_, point) -> (down.position - point).getDistance() <= tapPx }
+                }                .filter { (_, point) -> (down.position - point).getDistance() <= tapPx }
                 .minByOrNull { (_, point) -> (down.position - point).getDistance() }
                 ?.let { (atMs, _) -> hit to atMs }
         } else {
             null
         }
         val zone: Zone? = if (hit != null && !locked && keyframeHit == null) {
-            val left = edgeX(hit, TrimHandle.LEFT)
-            val right = edgeX(hit, TrimHandle.RIGHT)
+            val left = edgeX(track, hit, TrimHandle.LEFT)
+            val right = edgeX(track, hit, TrimHandle.RIGHT)
             when {
                 right - left < minClipPx -> Zone.MIDDLE
                 abs(down.position.x - left) <= edgePx -> Zone.LEFT
@@ -1081,7 +1209,7 @@ private suspend fun PointerInputScope.timelineGestures(
                 val oldPps = ppsProvider()
                 val nextPps = TimelineZoom.scaledPxPerSec(oldPps, zoom)
                 val anchor = TimelineZoom.anchorTime(offsetProvider(), oldPps, centroid.x)
-                val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().durationMs())
+                val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().effectiveDurationMs())
                 val nextOffset = (anchor - centroid.x / nextPps - pan.x / nextPps)
                     .coerceIn(0f, maxOffset)
                 if (abs(nextPps - oldPps) > 0.01f) {
@@ -1119,7 +1247,7 @@ private suspend fun PointerInputScope.timelineGestures(
                     val c = origin!!
                     onTrimPreview(
                         TrimPreview(c.id, c.timelineStartMs, if (trimHandle == TrimHandle.LEFT) c.inMs else c.outMs),
-                        anchorFor(edgeX(c, trimHandle), laneTop),
+                        anchorFor(edgeX(track, c, trimHandle), laneTop),
                     )
                 }
                 if ((mode == DragMode.MOVE || trimHandle != null ||
@@ -1136,12 +1264,12 @@ private suspend fun PointerInputScope.timelineGestures(
             if (moved) {
                 when (mode) {
                     DragMode.PAN -> {
-                        val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().durationMs())
+                        val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().effectiveDurationMs())
                         setOffset((offsetProvider() - delta.x / ppsProvider()).coerceIn(0f, maxOffset))
                     }
                     DragMode.SEEK -> onSeek(
                         ((offsetProvider() + change.position.x / ppsProvider()) * 1000f)
-                            .roundToLong().coerceIn(0L, projectProvider().durationMs()),
+                            .roundToLong().coerceIn(0L, projectProvider().effectiveDurationMs()),
                     )
                     DragMode.MOVE, DragMode.TRIM_LEFT, DragMode.TRIM_RIGHT -> {
                         val base = origin
@@ -1187,8 +1315,8 @@ private suspend fun PointerInputScope.timelineGestures(
                                 if (trimHandle != null) {
                                     val halfPx = thumbPx / 2f
                                     val rawEdgeX = when (trimHandle) {
-                                        TrimHandle.LEFT -> edgeX(updated, TrimHandle.LEFT)
-                                        TrimHandle.RIGHT -> edgeX(updated, TrimHandle.RIGHT)
+                                        TrimHandle.LEFT -> edgeX(track, updated, TrimHandle.LEFT)
+                                        TrimHandle.RIGHT -> edgeX(track, updated, TrimHandle.RIGHT)
                                     }
                                     val centerX = rawEdgeX.coerceIn(halfPx, size.width - halfPx)
                                     onTrimPreview(
@@ -1248,7 +1376,7 @@ private suspend fun PointerInputScope.timelineGestures(
                     onKeyframeTap(keyframeHit.first, keyframeHit.second)
                 }
                 mode == DragMode.SEEK ->
-                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
+                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().effectiveDurationMs()))
                 hit != null -> {
                     // Double tap on a handle opens the numeric trim dialog
                     // (spec §5.2); a single tap just selects the clip.
@@ -1267,7 +1395,7 @@ private suspend fun PointerInputScope.timelineGestures(
                 }
                 else -> {
                     onSelect(null)
-                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().durationMs()))
+                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().effectiveDurationMs()))
                 }
             }
         } else if (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT) {

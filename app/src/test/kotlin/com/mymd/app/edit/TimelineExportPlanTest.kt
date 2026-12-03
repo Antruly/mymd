@@ -5,6 +5,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.Transition
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -103,6 +104,79 @@ class TimelineExportPlanTest {
         assertTrue(filter.contains("[0:a]atrim=start=0.500:end=2.500"))
         assertTrue(args.containsAll(listOf("-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart")))
         assertEquals("/out.mp4", args.last())
+    }
+
+    @Test
+    fun transitionEmitsXfadeWithTheOverlapOffset() {
+        val project = project(
+            listOf(
+                Track(
+                    "v", TrackKind.VIDEO, listOf(
+                        video("a", 0, 0, 3_000),
+                        video("b", 3_000, 0, 3_000).copy(
+                            transitionIn = Transition("DISSOLVE", 500),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        // The second clip starts blending 0.5 s before its own join, i.e. at
+        // 2.5 s on the first input, and the pair loses exactly 0.5 s.
+        assertTrue(
+            filter.contains("xfade=transition=dissolve:duration=0.500:offset=2.500"),
+        )
+        assertTrue(filter.contains("acrossfade=d=0.500"))
+        assertFalse(filter.contains("concat=n=2:v=1:a=1"))
+        assertTrue(filter.contains("null[vcat]"))
+    }
+
+    @Test
+    fun chainedTransitionsRecomputeTheNextOffset() {
+        val project = project(
+            listOf(
+                Track(
+                    "v", TrackKind.VIDEO, listOf(
+                        video("a", 0, 0, 3_000),
+                        video("b", 3_000, 0, 3_000).copy(
+                            transitionIn = Transition("DISSOLVE", 500),
+                        ),
+                        video("c", 6_000, 0, 3_000).copy(
+                            transitionIn = Transition("FADE", 500),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        // After the first dissolve the chain is 5.5 s long, so the second
+        // blend starts at 5.0 s, not at the nominal 5.5 s.
+        assertTrue(
+            filter.contains("xfade=transition=dissolve:duration=0.500:offset=2.500"),
+        )
+        assertTrue(
+            filter.contains("xfade=transition=fade:duration=0.500:offset=5.000"),
+        )
+    }
+
+    @Test
+    fun gapBeatsAHardCutWithoutTransitions() {
+        val project = project(
+            listOf(
+                Track(
+                    "v", TrackKind.VIDEO, listOf(
+                        video("a", 0, 0, 3_000),
+                        video("b", 3_000, 0, 3_000).copy(
+                            transitionIn = Transition("SLIDE_LEFT", 400),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+        assertTrue(filter.contains("xfade=transition=slideleft:duration=0.400:offset=2.600"))
     }
 
     @Test

@@ -120,7 +120,7 @@ object AudioMix {
         val labels = inputs.indices.joinToString("") { "[am$it]" }
         graph.append(labels)
         graph.append("amix=inputs=${inputs.size}:normalize=0:duration=longest:dropout_transition=0")
-        graph.append(",alimiter=limit=${decimal(LIMITER_LIMIT)}[$outputLabel]")
+        graph.append(",alimiter=limit=${decimal(LIMITER_LIMIT)}[$outputLabel];")
         return graph.toString()
     }
 

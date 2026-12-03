@@ -6,8 +6,10 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import com.mymd.app.model.Clip
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
+import com.mymd.app.model.TrackKind
 import com.mymd.app.model.videoTrack
 import com.mymd.app.ui.editor.TimelineMap
 import java.io.File
@@ -91,12 +93,19 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val sourcePath: String,
         val decoder: TrackDecoder,
         val external: GlCompositor.ExternalTexture,
+        /** Clip this slot is locked to during a transition; null = track slice. */
+        var clipId: String? = null,
     )
 
     private var compositor: GlCompositor? = null
     private val slots = LinkedHashMap<String, Slot>()
     private val maps = HashMap<String, TimelineMap>()
     private var mapProject: Project? = null
+
+    /** Clip key -> decoder for the outgoing/incoming sides of transitions. */
+    private val clipSlots = LinkedHashMap<String, Slot>()
+
+    private var blackTextureId = 0
 
     /** Source keys (`trackId|path`) whose codec could not be opened. */
     private val unavailable = HashSet<String>()
@@ -106,6 +115,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     private var forceDraw = true
     private var lastRenderedPositionMs = Long.MIN_VALUE
     private var settleUntilNs = 0L
+
+    /** Pump window after opening per-clip transition decoders (issue #16). */
+    private var clipSettleUntilNs = 0L
 
     private val driftGuard = AudioDriftGuard()
     private var lastDriftCheckNs = 0L
@@ -193,10 +205,16 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val project = project
         if (compositor != null && project != null && !fallbackTriggered) {
             // A seek needs several draws to pump the codec from its sync point
-            // even while paused.
+            // even while paused; a freshly opened per-clip transition decoder
+            // needs the same treatment (issue #16).
+            val pumping = frameTimeNanos < clipSettleUntilNs ||
+                slots.values.any { it.decoder.seekPending } ||
+                clipSlots.values.any { it.decoder.seekPending }
             val settling = frameTimeNanos < settleUntilNs &&
                 slots.values.any { it.decoder.seekPending }
-            if (playing || forceDraw || positionMs != lastRenderedPositionMs || settling) {
+            if (playing || forceDraw || positionMs != lastRenderedPositionMs ||
+                settling || pumping
+            ) {
                 renderFrame(compositor, project, frameTimeNanos)
             }
         }
@@ -222,7 +240,12 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             // The clock is authoritative: flush every decoder to the clip's
             // source position rather than decoding through a long jump. The
             // first frame is positioned by [TrackDecoder.prepare], so it never
-            // pays for flush-right-after-start.
+            // pays for flush-right-after-start. During a transition every
+            // per-clip decoder needs the seek too.
+            clipsNeedingTransition(project, ms).forEach { (clip, _) ->
+                val source = RenderTimeline.sourceForClipAt(clip, ms)
+                clipSlots[keyOfClip(clip)]?.decoder?.seek(source)
+            }
             slots.values.forEach { slot ->
                 val slice = RenderTimeline.sliceAt(slot.track, slot.map, ms)
                 if (slice != null) slot.decoder.seek(slice.sourceMs)
@@ -234,6 +257,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val textures = HashMap<String, Int>(slots.size)
         val sourceSizes = HashMap<String, RenderTimeline.SourceSize>(slots.size)
         val texMatrices = HashMap<String, FloatArray>(slots.size)
+        val clipTextures = HashMap<String, RenderTimeline.ClipTexture>()
         val failedTracks = ArrayList<String>(0)
         slots.values.toList().forEach { slot ->
             val slice = RenderTimeline.sliceAt(slot.track, slot.map, ms) ?: return@forEach
@@ -268,6 +292,36 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         }
         if (failedTracks.isNotEmpty()) evaluateFallback(project)
 
+        // Transition windows decode both neighbours outside the normal slot
+        // map, so one track can show two pictures at once (issue #16).
+        val transitionClips = clipsNeedingTransition(project, ms)
+        syncClipSlots(compositor, transitionClips)
+        transitionClips.forEach { (clip, startMs) ->
+            val slot = clipSlots[keyOfClip(clip)] ?: return@forEach
+            val source = RenderTimeline.sourceForClipAt(clip, ms, startMs)
+            slot.decoder.renderFrameAt(source)
+            if (slot.decoder.failed) return@forEach
+            val width = slot.decoder.width
+            val height = slot.decoder.height
+            if (width <= 0 || height <= 0) return@forEach
+            val sideways = slot.decoder.rotationDegrees % 180 != 0
+            val gotMatrix = runCatching {
+                slot.external.surfaceTexture.getTransformMatrix(texMatrix)
+            }.isSuccess
+            clipTextures[clip.id] = RenderTimeline.ClipTexture(
+                textureId = slot.decoder.textureId,
+                external = true,
+                size = RenderTimeline.SourceSize(
+                    width = if (sideways) height else width,
+                    height = if (sideways) width else height,
+                ),
+                texMatrix = if (gotMatrix) texMatrix.copyOf() else null,
+            )
+        }
+        // Drop per-clip decoders whose window has passed.
+        val desiredClipKeys = transitionClips.mapTo(HashSet()) { keyOfClip(it.first) }
+        clipSlots.keys.toList().filter { it !in desiredClipKeys }.forEach { releaseClipSlot(it) }
+
         // Empty layers clear to black; gaps therefore show black under the
         // Compose timecode overlay.
         val layers = RenderTimeline.layersAt(
@@ -276,7 +330,16 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             textures = textures,
             sourceSizes = sourceSizes,
             texMatrices = texMatrices,
-        )
+            clipTextures = clipTextures,
+        ).map { layer ->
+            // The fade midpoint is an opaque black quad standing in for the
+            // per-clip texture id [RenderTimeline.BLACK_TEXTURE].
+            if (layer.textureId == RenderTimeline.BLACK_TEXTURE) {
+                layer.copy(textureId = ensureBlackTexture(compositor))
+            } else {
+                layer
+            }
+        }
         compositor.drawFrame(layers, ms)
         lastRenderedPositionMs = ms
         forceDraw = false
@@ -285,6 +348,76 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     }
 
     // ---- decoders ------------------------------------------------------------
+
+    /**
+     * Clips whose transition windows include [ms], both sides, with the
+     * effective start each is played against (issue #16). These are decoded by
+     * [clipSlots] on top of the per-track decoders, so a single track can show
+     * two pictures while a transition runs.
+     */
+    private fun clipsNeedingTransition(project: Project, ms: Long): List<Pair<Clip, Long>> =
+        RenderTimeline.transitionClipsAt(project, ms)
+
+    private fun keyOfClip(clip: Clip): String = "clip|${clip.id}"
+
+    /**
+     * Opens a decoder per clip of an active transition and releases the ones
+     * whose window has passed. Each slot owns its own OES texture so the
+     * ordinary per-track slot is untouched.
+     */
+    private fun syncClipSlots(
+        compositor: GlCompositor,
+        clips: List<Pair<Clip, Long>>,
+    ) {
+        clips.forEach { (clip, startMs) ->
+            val key = keyOfClip(clip)
+            val existing = clipSlots[key]
+            if (existing != null && existing.sourcePath == clip.sourcePath) {
+                return@forEach
+            }
+            if (existing != null) releaseClipSlot(key)
+            if (clip.sourcePath.isBlank() || isImagePath(clip.sourcePath)) return@forEach
+            if (clip.sourcePath in unavailable) return@forEach
+            val external = compositor.createExternalTexture() ?: return@forEach
+            val decoder = TrackDecoder(File(clip.sourcePath), external.surfaceTexture, external.handle)
+            decoder.prepare(RenderTimeline.sourceForClipAt(clip, positionMs, startMs))
+            if (decoder.failed) {
+                Log.w(TAG, "transition decoder failed for ${File(clip.sourcePath).name}")
+                runCatching { decoder.release() }
+                compositor.releaseExternalTexture(external.handle)
+                unavailable += clip.sourcePath
+                return@forEach
+            }
+            clipSlots[key] = Slot(
+                trackId = key,
+                map = RenderTimeline.mapOf(Track(id = key, kind = TrackKind.VIDEO, clips = listOf(clip))),
+                track = Track(id = key, kind = TrackKind.VIDEO, clips = listOf(clip)),
+                sourcePath = clip.sourcePath,
+                decoder = decoder,
+                external = external,
+                clipId = clip.id,
+            )
+            // Keep the display loop running even while paused until the new
+            // decoder has produced its first frame.
+            clipSettleUntilNs = System.nanoTime() + SETTLE_NANOS
+        }
+    }
+
+    private fun releaseClipSlot(key: String) {
+        val slot = clipSlots.remove(key) ?: return
+        runCatching { slot.decoder.release() }
+        compositor?.releaseExternalTexture(slot.external.handle)
+    }
+
+    /** Opaque black 1×1 texture for the fade-through-black midpoint. */
+    private fun ensureBlackTexture(compositor: GlCompositor): Int {
+        if (blackTextureId > 0) return blackTextureId
+        val bitmap = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.BLACK)
+        blackTextureId = compositor.upload(bitmap)
+        if (blackTextureId <= 0) bitmap.recycle()
+        return blackTextureId
+    }
 
     private fun syncSlots(compositor: GlCompositor, project: Project) {
         val desired = RenderTimeline.decoderTracks(project)
@@ -361,6 +494,12 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             compositor?.releaseExternalTexture(slot.external.handle)
         }
         slots.clear()
+        clipSlots.values.forEach { slot ->
+            runCatching { slot.decoder.release() }
+            compositor?.releaseExternalTexture(slot.external.handle)
+        }
+        clipSlots.clear()
+        blackTextureId = 0
     }
 
     /**

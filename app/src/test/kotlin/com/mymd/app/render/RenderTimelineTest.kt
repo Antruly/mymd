@@ -169,7 +169,10 @@ class RenderTimelineTest {
             textures = mapOf("top" to 11, "mid" to 22, "bot" to 33),
         )
         assertEquals(listOf(33, 22, 11), layers.map { it.textureId })
-        assertEquals(listOf(0, 1, 2), layers.map { it.z })
+        // z only has to be strictly ascending in draw order; transition layers
+        // reserve extra slots between tracks (issue #16).
+        assertEquals(layers.map { it.z }.sorted(), layers.map { it.z })
+        assertEquals(3, layers.map { it.z }.distinct().size)
         // drawFrame sorts ascending itself, so the top track is painted last.
         assertTrue(layers.all { it.alpha == 1f })
     }

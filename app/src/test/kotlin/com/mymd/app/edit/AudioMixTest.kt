@@ -109,7 +109,7 @@ class AudioMixTest {
         assertTrue(fadeOutAt in 0 until delayAt)
         assertTrue(delayAt in 0 until mixAt)
         assertTrue(mixAt in 0 until limitAt)
-        assertTrue(graph.endsWith("[aout]"))
+        assertTrue(graph.trimEnd(';').endsWith("[aout]"))
         // The already-timed concat bed must not be delayed a second time.
         assertTrue(graph.contains("[acat]volume=1[am2]"))
     }

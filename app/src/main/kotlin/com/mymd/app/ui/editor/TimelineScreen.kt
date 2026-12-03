@@ -127,6 +127,11 @@ import com.mymd.app.model.StickerImportRules
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.DEFAULT_TRANSITION_MS
+import com.mymd.app.model.MIN_TRANSITION_MS
+import com.mymd.app.model.Transition
+import com.mymd.app.model.TransitionKind
+import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.addClip
 import com.mymd.app.model.addVideoClip
 import com.mymd.app.model.builtinStickerLabel
@@ -136,6 +141,7 @@ import com.mymd.app.model.defaultPipTransform
 import com.mymd.app.model.defaultStickerTransform
 import com.mymd.app.model.deleteClip
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
 import com.mymd.app.model.isStickerClip
@@ -235,6 +241,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var keyframeSheetAt by remember { mutableStateOf<Long?>(null) }
     // RMS envelopes for AUDIO clips, cached in `projects/<id>/waveform/`.
     var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
+    // Transition picker for the join before one clip (issue #16), and the
+    // action sheet opened by long-pressing an existing badge.
+    var transitionSheetFor by remember { mutableStateOf<String?>(null) }
+    var transitionActionsFor by remember { mutableStateOf<String?>(null) }
 
     suspend fun loadProject() {
         loading = true
@@ -512,6 +522,53 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             keyframeSelection = keyframeSelection?.copy(atMs = moved)
         }
         refreshPlayback()
+    }
+
+    /** The pair at the join before [clipId], previous first, or null. */
+    fun joinPair(clipId: String): Pair<Clip, Clip>? {
+        val base = project ?: return null
+        val track = base.trackOf(clipId) ?: return null
+        val sorted = track.clips.sortedBy { it.timelineStartMs }
+        val index = sorted.indexOfFirst { it.id == clipId }
+        if (index <= 0) return null
+        val prev = sorted[index - 1]
+        val incoming = sorted[index]
+        return if (TransitionWindow.isAdjacent(prev, incoming)) prev to incoming else null
+    }
+
+    /**
+     * Writes the transition before [incoming], clamping the duration to the
+     * 0.2–2 s range and half the shorter neighbour (spec §9). Invalid values
+     * are adjusted with a toast rather than rejected silently.
+     */
+    fun applyTransition(incoming: Clip, kind: String, durationMs: Int) {
+        val pair = joinPair(incoming.id)
+        if (pair == null) {
+            showToast("两段片段需要相邻")
+            return
+        }
+        val (prev, next) = pair
+        val requested = Transition(kind, durationMs)
+        val clamped = TransitionWindow.clamp(prev, next, requested)
+        if (clamped == null) {
+            showToast("两段太短，各至少需要 0.4 秒")
+            return
+        }
+        if (clamped.durationMs != requested.durationMs) {
+            showToast("时长已调整为 ${formatTransitionSeconds(clamped.durationMs)} 秒")
+        }
+        commitEdit { p -> p.updateClip(next.id) { it.copy(transitionIn = clamped) } }
+        transitionSheetFor = null
+        refreshPlayback()
+    }
+
+    /** Removes the transition before [clipId] (long-press → 删除). */
+    fun removeTransition(clipId: String) {
+        commitEdit { p -> p.updateClip(clipId) { it.copy(transitionIn = null) } }
+        transitionActionsFor = null
+        transitionSheetFor = null
+        refreshPlayback()
+        showToast("已删除转场")
     }
 
     val pickStickerImage = rememberLauncherForActivityResult(
@@ -867,6 +924,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     refreshPlayback()
                 },
                 thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
+                onTransitionTap = { clip -> transitionSheetFor = clip.id },
+                onTransitionLongPress = { clip -> transitionActionsFor = clip.id },
                 modifier = slotModifier,
             )
         }
@@ -904,7 +963,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     Spacer(Modifier.weight(1f))
                     Text(
                         text = "${formatDuration(playback.playheadMs)} / " +
-                            formatDuration(current.durationMs()),
+                            formatDuration(current.effectiveDurationMs()),
                         style = MaterialTheme.typography.bodySmall,
                         color = Palette.Muted,
                     )
@@ -1294,8 +1353,64 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         )
     }
 
-    longPressClip?.let { clip ->
-        val base = project
+    // Transition picker (issue #16): the 7 kinds and a 0.2–2 s slider for the
+    // join before the chosen clip.
+    val transitionTarget = transitionSheetFor?.let { id ->
+        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+    }
+    if (transitionTarget != null) {
+        val pair = joinPair(transitionTarget.id)
+        if (pair == null) {
+            transitionSheetFor = null
+        } else {
+            TransitionPickerSheet(
+                incoming = transitionTarget,
+                prev = pair.first,
+                onDismiss = { transitionSheetFor = null },
+                onApply = { kind, durationMs -> applyTransition(transitionTarget, kind, durationMs) },
+            )
+        }
+    }
+
+    // Long-press on an existing badge: 修改 / 删除.
+    val transitionActionTarget = transitionActionsFor?.let { id ->
+        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+    }
+    if (transitionActionTarget != null) {
+        val current = transitionActionTarget.transitionIn
+        if (current == null) {
+            transitionActionsFor = null
+        } else {
+            AlertDialog(
+                onDismissRequest = { transitionActionsFor = null },
+                containerColor = Palette.SurfaceHi,
+                titleContentColor = Palette.Ink,
+                textContentColor = Palette.Muted,
+                title = { Text("转场") },
+                text = { Text(transitionSummary(current)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        transitionActionsFor = null
+                        transitionSheetFor = transitionActionTarget.id
+                    }) {
+                        Text("修改", color = Palette.Accent)
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = { removeTransition(transitionActionTarget.id) }) {
+                            Text("删除", color = Palette.Danger)
+                        }
+                        TextButton(onClick = { transitionActionsFor = null }) {
+                            Text("取消", color = Palette.Muted)
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    longPressClip?.let { clip ->        val base = project
         val kind = base?.trackOf(clip.id)?.kind ?: trackKindOf(clip)
         val canCopySplitDelete = true
         val canMute = kind == TrackKind.VIDEO || kind == TrackKind.AUDIO
@@ -1653,6 +1768,140 @@ private fun formatKeyframeValue(property: String, value: Float): String = when (
     KeyframeEval.ROTATION -> String.format(Locale.US, "%.0f°", value)
     else -> String.format(Locale.US, "%.2f", value)
 }
+
+/**
+ * Transition picker (issue #16, EDITOR-SPEC §9): a horizontal row of the seven
+ * kinds, a duration slider bounded by the neighbours, and 添加/修改 + 删除.
+ * The duration is clamped as the slider moves, so the chip text always shows
+ * the value that will be stored.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TransitionPickerSheet(
+    incoming: Clip,
+    prev: Clip,
+    onDismiss: () -> Unit,
+    onApply: (kind: String, durationMs: Int) -> Unit,
+) {
+    val maxMs = TransitionWindow.maxDurationMs(prev, incoming)
+    val existing = TransitionWindow.overlapFor(prev, incoming, incoming.transitionIn)
+    var kind by remember(incoming.id, incoming.transitionIn) {
+        mutableStateOf(incoming.transitionIn?.kind ?: TransitionKind.DISSOLVE)
+    }
+    var durationMs by remember(incoming.id, incoming.transitionIn) {
+        mutableIntStateOf(
+            existing?.transition?.durationMs ?: DEFAULT_TRANSITION_MS,
+        )
+    }
+    if (maxMs < MIN_TRANSITION_MS) {
+        // The join shrank below 0.2 s: nothing to edit here.
+        LaunchedEffect(incoming.id) { onDismiss() }
+        return
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Palette.SurfaceHi,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                "转场",
+                style = MaterialTheme.typography.titleLarge,
+                color = Palette.Ink,
+            )
+            Text(
+                "两段之间的过渡 · 最长 ${formatTransitionSeconds(maxMs)} 秒",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TransitionKind.ALL.forEach { candidate ->
+                    val active = candidate == kind
+                    val shape = RoundedCornerShape(999.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(shape)
+                            .background(if (active) Palette.Accent else Palette.Surface)
+                            .border(
+                                width = 1.dp,
+                                color = if (active) Palette.Accent else Palette.Line,
+                                shape = shape,
+                            )
+                            .clickable { kind = candidate }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = TransitionKind.label(candidate),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (active) Palette.OnAccent else Palette.Ink,
+                        )
+                    }
+                }
+            }
+            Text(
+                "时长 ${formatTransitionSeconds(durationMs)} 秒",
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Accent2,
+            )
+            GlassSlider(
+                value = durationMs.toFloat().coerceIn(
+                    MIN_TRANSITION_MS.toFloat(),
+                    maxMs.toFloat(),
+                ),
+                onValueChange = { next ->
+                    // 50 ms steps keep the chip readable and the stored value
+                    // inside the legal window at both ends.
+                    val stepped = (next / 50f).roundToInt() * 50
+                    durationMs = stepped.coerceIn(
+                        MIN_TRANSITION_MS,
+                        maxMs,
+                    )
+                },
+                onValueChangeFinished = {},
+                valueRange = MIN_TRANSITION_MS.toFloat()..maxMs.toFloat(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = { onApply(kind, durationMs) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Palette.Accent,
+                        contentColor = Palette.OnAccent,
+                    ),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (existing != null) "保存" else "添加")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("取消", color = Palette.Muted)
+                }
+            }
+            Text(
+                text = "${TransitionKind.label(kind)} · 预览与导出一致",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+    }
+}
+
+/** `0.5` or `1.2`; whole seconds keep one decimal like the spec's `0.5 s`. */
+internal fun formatTransitionSeconds(ms: Int): String =
+    String.format(Locale.US, "%.1f", ms / 1000f)
 
 /** State of the numeric trim dialog opened by double-tapping a handle. */
 private data class TrimDialogState(
@@ -3114,7 +3363,7 @@ private fun ExportSheet(
     onStart: (ExportSettings) -> Unit,
 ) {
     var settings by remember(project.id) { mutableStateOf(initial.normalized()) }
-    val durationMs = project.durationMs()
+    val durationMs = project.effectiveDurationMs()
     val hasAudio = (project.originalAudio && project.videoClips().isNotEmpty()) ||
         project.tracks.any { track ->
             track.kind == TrackKind.AUDIO && !track.muted && track.clips.isNotEmpty()

@@ -434,6 +434,9 @@ class GlCompositor(private val output: Surface) {
                 )
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             } else {
+                // Non-texture ids (0, or the renderer's -1 black placeholder
+                // if that upload failed) draw nothing rather than sampling an
+                // unbound name (issue #16).
                 if (layer.textureId <= 0 || layer.matrix.size != 16) return@forEach
                 if (activeProgram != program) {
                     GLES30.glUseProgram(program)

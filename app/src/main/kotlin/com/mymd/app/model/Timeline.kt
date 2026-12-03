@@ -104,6 +104,11 @@ data class Clip(
     val stickerAsset: String? = null,
     /** Animation keys, positioned relative to the clip's timeline start. */
     val keyframes: List<Keyframe> = emptyList(),
+    /**
+     * Transition at the join with the previous clip on the same track
+     * (EDITOR-SPEC §9, issue #16). Null means a hard cut.
+     */
+    val transitionIn: Transition? = null,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -745,6 +750,12 @@ object TimelineJson {
         }
         clip.stickerPath?.let { put("stickerPath", it) }
         clip.stickerAsset?.let { put("stickerAsset", it) }
+        clip.transitionIn?.let { transition ->
+            put("transitionIn", JSONObject().apply {
+                put("kind", transition.kind)
+                put("durationMs", transition.durationMs)
+            })
+        }
         if (clip.keyframes.isNotEmpty()) {
             put("keyframes", JSONArray().apply {
                 clip.keyframes.forEach { key ->
@@ -807,6 +818,14 @@ object TimelineJson {
             },
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
             stickerAsset = json.optString("stickerAsset").takeIf { it.isNotBlank() },
+            transitionIn = json.optJSONObject("transitionIn")?.let { transition ->
+                Transition(
+                    kind = transition.optString("kind", TransitionKind.DISSOLVE)
+                        .takeIf { TransitionKind.isValid(it) } ?: TransitionKind.DISSOLVE,
+                    durationMs = transition.optInt("durationMs", DEFAULT_TRANSITION_MS)
+                        .coerceIn(MIN_TRANSITION_MS, MAX_TRANSITION_MS),
+                )
+            },
             keyframes = json.optJSONArray("keyframes")?.let { array ->
                 (0 until array.length()).map { i ->
                     val key = array.getJSONObject(i)

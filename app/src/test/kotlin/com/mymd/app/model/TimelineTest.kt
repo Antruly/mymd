@@ -169,6 +169,26 @@ class TimelineTest {
     }
 
     @Test
+    fun transitionInRoundTripsThroughJson() {
+        val withTransition = videoClip("a", 0).copy(
+            transitionIn = Transition(kind = TransitionKind.SLIDE_LEFT, durationMs = 750),
+        )
+        val p = project(Track("v", TrackKind.VIDEO, listOf(videoClip("z", 0), withTransition)))
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        assertEquals(
+            Transition("SLIDE_LEFT", 750),
+            decoded.tracks.flatMap { it.clips }.first { it.id == "a" }.transitionIn,
+        )
+        // Old files have no key at all and must load unchanged.
+        val old = """{"version":1,"id":"p","name":"旧","createdAt":0,"updatedAt":0,""" +
+            """"tracks":[{"id":"v","kind":"VIDEO","clips":[{"id":"x","sourcePath":"/x.mp4",""" +
+            """"sourceDurationMs":1000,"inMs":0,"outMs":1000,"timelineStartMs":0}]}]}"""
+        assertNull(
+            TimelineJson.decode(old)!!.tracks.single().clips.single().transitionIn,
+        )
+    }
+
+    @Test
     fun corruptJsonDecodesToNull() {
         assertNull(TimelineJson.decode(""))
         assertNull(TimelineJson.decode("{ not json"))

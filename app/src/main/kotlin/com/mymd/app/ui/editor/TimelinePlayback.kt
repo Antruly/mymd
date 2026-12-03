@@ -40,18 +40,39 @@ data class PlacedClip(val clip: Clip, val startMs: Long, val endMs: Long) {
  */
 class TimelineMap(project: Project) {
 
-    /** Playing order of the video track, gaps preserved. */
-    val clips: List<PlacedClip> = project.videoClips().map { clip ->
-        val start = clip.timelineStartMs.coerceAtLeast(0L)
-        PlacedClip(clip, start, start + clip.durationMs())
+    /** Transition-aware placement of the video track (issue #16). */
+    val layout: com.mymd.app.model.TransitionLayout =
+        com.mymd.app.model.TransitionWindow.layout(project.videoClips())
+
+    /** Overlap windows in effective timeline time. */
+    val overlaps: List<com.mymd.app.model.TransitionOverlapView> = layout.overlaps.mapNotNull { o ->
+        val prev = layout.clipOf(o.prev.id) ?: return@mapNotNull null
+        val next = layout.clipOf(o.next.id) ?: return@mapNotNull null
+        com.mymd.app.model.TransitionOverlapView(o, prev, next)
     }
+
+    /** Playing order of the video track, transitions applied, gaps preserved. */
+    val clips: List<PlacedClip> = layout.clips.map { PlacedClip(it.clip, it.startMs, it.endMs) }
 
     /** Furthest clip end, 0 for an empty project. */
     val endMs: Long = clips.maxOfOrNull { it.endMs } ?: 0L
 
-    /** Clip under [timelineMs], half-open `[startMs, endMs)`, or null in a gap. */
-    fun clipAt(timelineMs: Long): PlacedClip? =
-        clips.firstOrNull { timelineMs >= it.startMs && timelineMs < it.endMs }
+    /**
+     * Clip under [timelineMs], half-open `[startMs, endMs)`, or null in a gap.
+     * Inside a transition overlap the incoming clip wins, because the preview
+     * is already blending it in.
+     */
+    fun clipAt(timelineMs: Long): PlacedClip? {
+        val overlap = overlaps.firstOrNull { timelineMs >= it.startMs && timelineMs < it.endMs }
+        if (overlap != null) {
+            return clips.firstOrNull { it.clip.id == overlap.next.id }
+        }
+        return clips.firstOrNull { timelineMs >= it.startMs && timelineMs < it.endMs }
+    }
+
+    /** The transition window containing [timelineMs], if any. */
+    fun overlapAt(timelineMs: Long): com.mymd.app.model.TransitionOverlapView? =
+        overlaps.firstOrNull { timelineMs >= it.startMs && timelineMs < it.endMs }
 
     /**
      * Timeline position -> source position, honouring `speed` and `inMs`.
@@ -398,6 +419,8 @@ class TimelinePlayback(val player: ExoPlayer) {
         }
 
         activeImagePath = null
+        // TimelineMap already places clips after transitions, so the incoming
+        // clip's effective start is the correct audio origin (issue #16).
         val offset = (playheadMs - placed.startMs).coerceIn(0L, placed.durationMs)
         val sourceOffset = (offset * clip.speed.toDouble()).roundToLong()
             .coerceIn(0L, (clip.outMs - clip.inMs).coerceAtLeast(0L))

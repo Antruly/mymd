@@ -7,3 +7,4 @@ local.properties
 .DS_Store
 app/keystore/
 docs/icon-1024.png.bak
+.cc/

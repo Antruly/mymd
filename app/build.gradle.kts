@@ -11,8 +11,8 @@ android {
         applicationId = "com.mymd.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.2.2"
 
         buildConfigField("String", "REPO_OWNER", "\"Antruly\"")
         buildConfigField("String", "REPO_NAME", "\"mymd\"")
@@ -44,11 +44,12 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.findByName("mymd")
+            // Keep AGP's default debug signing when the release key is absent (CI).
+            signingConfigs.findByName("mymd")?.let { signingConfig = it }
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("mymd")
+            signingConfigs.findByName("mymd")?.let { signingConfig = it }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

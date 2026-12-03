@@ -10,6 +10,7 @@ import com.mymd.app.crypto.VaultMeta
 import com.mymd.app.crypto.VaultReader
 import com.mymd.app.crypto.WrongCredentialsException
 import com.mymd.app.model.VaultEntry
+import com.mymd.app.model.VaultKey
 import com.mymd.app.model.VaultFolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -379,6 +380,30 @@ class VaultStore(private val context: Context) {
             entry = candidate
         }
         entry ?: throw IllegalStateException("add failed")
+    }
+
+    /**
+     * Restores a backup zip over an empty/absent vault (fresh install). Used
+     * before the vault can be unlocked, so it only validates the zip layout;
+     * the real check happens when the user unlocks with key + password.
+     */
+    suspend fun restoreBackupInto(zip: File) = withContext(Dispatchers.IO) {
+        AppDirs.ensure()
+        val target = AppDirs.vault
+        var entries = 0
+        java.util.zip.ZipInputStream(zip.inputStream().buffered()).use { input ->
+            while (true) {
+                val entry = input.nextEntry ?: break
+                if (entry.isDirectory) continue
+                val name = entry.name.substringAfterLast('/')
+                val hex = name.removeSuffix(".bak")
+                if (hex.length != 32 || !hex.all { it in "0123456789abcdef" }) continue
+                File(target, name).outputStream().use { out -> input.copyTo(out) }
+                entries++
+            }
+        }
+        if (entries == 0) throw java.io.IOException("备份文件无效")
+        entries
     }
 
     /** Moves [entry] into the encrypted recycle bin (blob stays on disk). */
@@ -884,12 +909,177 @@ class VaultStore(private val context: Context) {
         }
     }
 
+    // ---- key ring (multiple vault keys) --------------------------------
+
+    /** All locally stored keys, newest last. */
+    fun keys(): List<VaultKey> = ring().map { VaultKey(it.id, it.label, it.createdAt) }
+
+    fun activeKeyId(): String? = activeId()
+
+    fun activeKey(): VaultKey? {
+        val id = activeId() ?: return null
+        return keys().firstOrNull { it.id == id }
+    }
+
+    /** Switches which key the vault opens with; locks the current session. */
+    fun selectKey(id: String): Boolean {
+        val record = ring().firstOrNull { it.id == id } ?: return false
+        prefs.edit().putString(KEY_ACTIVE, record.id).commit()
+        lock()
+        return true
+    }
+
+    fun renameKey(id: String, label: String): Boolean {
+        val trimmed = label.trim().ifEmpty { return false }
+        val records = ring().toMutableList()
+        val index = records.indexOfFirst { it.id == id }
+        if (index < 0) return false
+        records[index] = records[index].copy(label = trimmed)
+        return writeRing(records)
+    }
+
     /**
-     * Wraps [master] with the keystore key and commits it. Returns false when
-     * the keystore is unavailable or the commit fails.
+     * Drops a key from this device only. Encrypted blobs stay on disk, so the
+     * key file can be re-imported later to see them again.
+     */
+    fun removeKey(id: String): Boolean {
+        val records = ring().toMutableList()
+        if (records.size <= 1) return false
+        if (records.none { it.id == id }) return false
+        records.removeAll { it.id == id }
+        if (activeId() == id) prefs.edit().putString(KEY_ACTIVE, records.first().id).commit()
+        lock()
+        return writeRing(records)
+    }
+
+    /** Exports the text form of [id] (defaults to the active key). */
+    fun exportKeyTextById(id: String? = null): String? {
+        val target = id ?: activeId() ?: return null
+        val record = ring().firstOrNull { it.id == target } ?: return null
+        val master = LocalKeyVault.unwrap(record.wrapped) ?: return null
+        return try {
+            VaultCrypto.encodeKeyText(master)
+        } finally {
+            Arrays.fill(master, 0)
+        }
+    }
+
+    /** Adds an imported key as its own vault and makes it active. */
+    fun addKeyFromText(text: String, label: String): VaultKey? {
+        val master = decodeKeyText(text) ?: return null
+        val wrapped = LocalKeyVault.wrap(master) ?: return null
+        val record = KeyRecord(
+            id = java.util.UUID.randomUUID().toString().replace("-", "").take(12),
+            label = label.trim().ifEmpty { "密钥 " + (ring().size + 1) },
+            wrapped = wrapped,
+            createdAt = System.currentTimeMillis(),
+        )
+        val records = ring().toMutableList()
+        // Same key imported twice: keep one record and just select it.
+        val existing = records.firstOrNull {
+            val m = LocalKeyVault.unwrap(it.wrapped)
+            val same = m != null && m.contentEquals(master)
+            m?.let { m2 -> Arrays.fill(m2, 0) }
+            same
+        }
+        if (existing != null) {
+            prefs.edit().putString(KEY_ACTIVE, existing.id).commit()
+            lock()
+            Arrays.fill(master, 0)
+            return VaultKey(existing.id, existing.label, existing.createdAt)
+        }
+        records += record
+        if (!writeRing(records)) {
+            Arrays.fill(master, 0)
+            return null
+        }
+        prefs.edit().putString(KEY_ACTIVE, record.id).commit()
+        lock()
+        Arrays.fill(master, 0)
+        return VaultKey(record.id, record.label, record.createdAt)
+    }
+
+    private data class KeyRecord(val id: String, val label: String, val wrapped: String, val createdAt: Long)
+
+    private fun ring(): List<KeyRecord> {
+        migrateSingleKeyIfNeeded()
+        val raw = prefs.getString(KEY_RING, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { i ->
+                val o = array.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id")
+                val wrapped = o.optString("wrapped")
+                if (id.isEmpty() || wrapped.isEmpty()) return@mapNotNull null
+                KeyRecord(
+                    id = id,
+                    label = o.optString("label").ifEmpty { "密钥" },
+                    wrapped = wrapped,
+                    createdAt = o.optLong("createdAt", 0L),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writeRing(records: List<KeyRecord>): Boolean {
+        val array = JSONArray()
+        records.forEach { r ->
+            array.put(
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("label", r.label)
+                    put("wrapped", r.wrapped)
+                    put("createdAt", r.createdAt)
+                },
+            )
+        }
+        return prefs.edit().putString(KEY_RING, array.toString()).commit()
+    }
+
+    private fun activeId(): String? {
+        migrateSingleKeyIfNeeded()
+        prefs.getString(KEY_ACTIVE, null)?.let { if (ring().any { r -> r.id == it }) return it }
+        return ring().firstOrNull()?.id
+    }
+
+    /** Moves a pre-keyring install onto the new storage exactly once. */
+    private fun migrateSingleKeyIfNeeded() {
+        if (prefs.getString(KEY_RING, null) != null) return
+        val legacyWrapped = prefs.getString(KEY_MASTER_WRAPPED, null) ?: return
+        val record = KeyRecord(
+            id = java.util.UUID.randomUUID().toString().replace("-", "").take(12),
+            label = "默认保险箱",
+            wrapped = legacyWrapped,
+            createdAt = System.currentTimeMillis(),
+        )
+        writeRing(listOf(record))
+        prefs.edit().putString(KEY_ACTIVE, record.id).commit()
+    }
+
+    /**
+     * Wraps [master] with the keystore key and commits it into the active ring
+     * record (creating one on first use). Returns false when the keystore is
+     * unavailable or the commit fails.
      */
     private fun storeMaster(master: ByteArray): Boolean {
         val wrapped = LocalKeyVault.wrap(master) ?: return false
+        migrateSingleKeyIfNeeded()
+        val records = ring().toMutableList()
+        val active = prefs.getString(KEY_ACTIVE, null)
+        val position = records.indexOfFirst { it.id == active }
+        if (position >= 0) {
+            records[position] = records[position].copy(wrapped = wrapped)
+        } else {
+            val record = KeyRecord(
+                id = java.util.UUID.randomUUID().toString().replace("-", "").take(12),
+                label = "默认保险箱",
+                wrapped = wrapped,
+                createdAt = System.currentTimeMillis(),
+            )
+            records += record
+            prefs.edit().putString(KEY_ACTIVE, record.id).commit()
+        }
+        if (!writeRing(records)) return false
         return prefs.edit()
             .putString(KEY_MASTER_WRAPPED, wrapped)
             .remove(KEY_MASTER_B64)
@@ -901,6 +1091,12 @@ class VaultStore(private val context: Context) {
      * to the wrapped form on first read; null means "no key available".
      */
     private fun masterKeyFromPrefs(): ByteArray? {
+        val id = activeId()
+        if (id != null) {
+            ring().firstOrNull { it.id == id }?.let { record ->
+                return LocalKeyVault.unwrap(record.wrapped)?.takeIf { it.size == MASTER_SIZE }
+            }
+        }
         prefs.getString(KEY_MASTER_WRAPPED, null)?.let { wrapped ->
             return LocalKeyVault.unwrap(wrapped)?.takeIf { it.size == MASTER_SIZE }
         }
@@ -1220,6 +1416,8 @@ class VaultStore(private val context: Context) {
 
         private const val PREFS_NAME = "vault"
         private const val KEY_MASTER_WRAPPED = "master_wrapped"
+        private const val KEY_RING = "keyring"
+        private const val KEY_ACTIVE = "active_key"
         private const val KEY_MASTER_B64 = "master_b64"
         private const val MASTER_SIZE = 32
         private const val CANARY_TAG = "canary"

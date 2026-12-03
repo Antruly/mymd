@@ -325,6 +325,9 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var pendingRename by remember { mutableStateOf<VaultFolder?>(null) }
     var createFolderOpen by remember { mutableStateOf(false) }
     var confirmKeySwitch by remember { mutableStateOf(false) }
+    var keysOpen by remember { mutableStateOf(false) }
+    var ConfirmKeyAdd by remember { mutableStateOf(false) }
+    var pendingRestore by remember { mutableStateOf<List<Pair<String, android.net.Uri>>>(emptyList()) }
 
     // Keep the original after encrypting unless the user turns this off.
     var deleteOriginal by remember { mutableStateOf(true) }
@@ -346,6 +349,8 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     suspend fun refresh() {
         // Blobs without an index row can appear after an interrupted import or
         // an index restore; re-attach them instead of losing data.
+        // Keep a ciphertext copy in Downloads so an uninstall cannot lose it.
+        runCatching { com.mymd.app.data.VaultAutoBackup.runIfNeeded(context, store) }
         val recovered = runCatching { store.recoverOrphans() }.getOrDefault(0)
         if (recovered > 0) snackbarHostState.showSnackbar("已恢复 $recovered 个未索引的加密文件")
         trashedCount = runCatching { store.trashedEntries().size }.getOrDefault(0)
@@ -427,6 +432,32 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     }
 
     // SAF: replace / import a `.mymdkey` text file.
+    val restoreLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        awaitingPicker = false
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val tmp = File(context.cacheDir, "restore.zip")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { input.copyTo(it) }
+                    }
+                    store.restoreBackupInto(tmp)
+                    tmp.delete()
+                }.isSuccess
+            }
+            if (ok) {
+                vaultExists = store.hasVault()
+                snackbarHostState.showSnackbar("已恢复，请导入密钥并解锁")
+                refresh()
+            } else {
+                snackbarHostState.showSnackbar("备份文件无效")
+            }
+        }
+    }
+
     val keyFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -435,7 +466,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
         scope.launch {
             val text = withContext(Dispatchers.IO) { readTextDocument(context, uri) }
             val imported = text != null && withContext(Dispatchers.IO) {
-                store.importKeyText(text)
+                store.addKeyFromText(text, "导入的密钥") != null
             }
             if (imported) {
                 localKey = store.localKeyAvailable()
@@ -443,6 +474,13 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
             } else {
                 snackbarHostState.showSnackbar("密钥文件无效")
             }
+        }
+    }
+    LaunchedEffect(ConfirmKeyAdd) {
+        if (ConfirmKeyAdd) {
+            ConfirmKeyAdd = false
+            awaitingPicker = true
+            keyFileLauncher.launch(arrayOf("text/*", "application/octet-stream"))
         }
     }
 
@@ -651,6 +689,10 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
             )
             when {
                 !vaultExists -> CreateVaultContent(
+                    onRestore = {
+                        awaitingPicker = true
+                        restoreLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                    },
                     onCreate = { password ->
                         scope.launch {
                             val chars = password.toCharArray()
@@ -685,6 +727,8 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                         }
                     },
                     onChooseKeyFile = { confirmKeySwitch = true },
+                    onManageKeys = { keysOpen = true },
+                    keyCount = store.keys().size,
                     onPasteKey = { text ->
                         scope.launch {
                             val imported = withContext(Dispatchers.IO) {
@@ -753,6 +797,121 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                     onDeleteEntry = { pendingDelete = it },
                 )
             }
+        }
+
+        if (keysOpen) {
+            val keys = store.keys()
+            val active = store.activeKeyId()
+            AlertDialog(
+                onDismissRequest = { keysOpen = false },
+                containerColor = Palette.SurfaceHi,
+                titleContentColor = Palette.Ink,
+                textContentColor = Palette.Muted,
+                title = { Text("密钥库（${keys.size}）") },
+                text = {
+                    Column {
+                        Text(
+                            "每个密钥对应一套独立的保险箱；切换后需要输入该密钥的密码。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        keys.take(6).forEach { key ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        store.selectKey(key.id)
+                                        keysOpen = false
+                                        snackbarHostState.let { }
+                                    }
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Key,
+                                    contentDescription = null,
+                                    tint = if (key.id == active) Palette.Accent else Palette.Muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = key.label,
+                                    color = if (key.id == active) Palette.Accent else Palette.Ink,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 8.dp),
+                                )
+                                if (key.id == active) {
+                                    Text("当前", color = Palette.Accent, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        ConfirmKeyAdd = true
+                        keysOpen = false
+                    }) { Text("导入密钥", color = Palette.Accent) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { keysOpen = false }) { Text("关闭", color = Palette.Muted) }
+                },
+            )
+        }
+
+        if (pendingRestore.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { pendingRestore = emptyList() },
+                containerColor = Palette.SurfaceHi,
+                titleContentColor = Palette.Ink,
+                textContentColor = Palette.Muted,
+                title = { Text("从备份恢复") },
+                text = {
+                    Column {
+                        Text("选择一个下载目录里的备份（只含密文）。恢复后需要导入对应密钥并输入密码才能查看。")
+                        Spacer(Modifier.height(8.dp))
+                        pendingRestore.take(4).forEach { (name, uri) ->
+                            Text(
+                                text = name,
+                                color = Palette.Accent,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        pendingRestore = emptyList()
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    val tmp = File(context.cacheDir, "restore.zip")
+                                                    context.contentResolver.openInputStream(uri)?.use { input ->
+                                                        tmp.outputStream().use { input.copyTo(it) }
+                                                    }
+                                                    store.restoreBackupInto(tmp)
+                                                    tmp.delete()
+                                                }.isSuccess
+                                            }
+                                            if (ok) {
+                                                vaultExists = store.hasVault()
+                                                snackbarHostState.showSnackbar("已恢复，请导入密钥并解锁")
+                                                refresh()
+                                            } else {
+                                                snackbarHostState.showSnackbar("备份文件无效")
+                                            }
+                                        }
+                                    }
+                                    .padding(vertical = 6.dp),
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { pendingRestore = emptyList() }) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                },
+            )
         }
 
         if (confirmKeySwitch) {
@@ -1086,7 +1245,7 @@ private fun VaultTopBar(unlocked: Boolean, onBack: () -> Unit, onLock: () -> Uni
 }
 
 @Composable
-private fun CreateVaultContent(onCreate: (String) -> Unit) {
+private fun CreateVaultContent(onRestore: () -> Unit, onCreate: (String) -> Unit) {
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
@@ -1164,7 +1323,11 @@ private fun CreateVaultContent(onCreate: (String) -> Unit) {
                 if (canCreate) onCreate(password)
             },
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onRestore) {
+            Text("从下载目录的备份恢复", color = Palette.Accent)
+        }
+        Spacer(Modifier.height(6.dp))
         Text(
             text = "密钥与密码缺一不可 · 密钥丢失文件无法恢复",
             style = MaterialTheme.typography.bodySmall,
@@ -1179,6 +1342,8 @@ private fun LockedVaultContent(
     localKey: Boolean,
     autoLoad: Boolean,
     onToggleAutoLoad: (Boolean) -> Unit,
+    onManageKeys: () -> Unit,
+    keyCount: Int,
     onChooseKeyFile: () -> Unit,
     onPasteKey: (String) -> Unit,
     onUnlock: (password: String, onWrong: () -> Unit) -> Unit,
@@ -1254,7 +1419,10 @@ private fun LockedVaultContent(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        TextButton(onClick = onManageKeys) {
+            Text("密钥库 · $keyCount 个", color = Palette.Accent, style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()

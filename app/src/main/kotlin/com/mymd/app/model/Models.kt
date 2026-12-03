@@ -18,3 +18,10 @@ data class VaultEntry(
 )
 
 data class EditProgress(val fraction: Float, val label: String)
+
+/** A locally stored master key ("vault"). Each one has its own entries. */
+data class VaultKey(
+    val id: String,
+    val label: String,
+    val createdAt: Long,
+)

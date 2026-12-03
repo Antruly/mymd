@@ -7,7 +7,10 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.clipsOf
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.estimatedTextWidth
+import com.mymd.app.model.textFontPx
 import com.mymd.app.model.videoClips
+import com.mymd.app.model.wrapTextLines
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,6 +34,7 @@ object TimelineExportPlan {
         fontFile: String,
         silentSources: Set<String> = emptySet(),
         imageSources: Set<String> = emptySet(),
+        clipFonts: Map<String, String> = emptyMap(),
     ): List<String> {
         require(output.isNotBlank()) { "output must not be blank" }
         val video = project.videoClips()
@@ -40,7 +44,12 @@ object TimelineExportPlan {
 
         val textClips = project.clipsOf(TrackKind.TEXT)
         val stickerClips = project.clipsOf(TrackKind.STICKER)
-        if (textClips.isNotEmpty()) require(fontFile.isNotBlank()) { "fontFile is required for text clips" }
+        val drawnTextClips = textClips.filter { !it.text?.text.isNullOrBlank() }
+        if (drawnTextClips.isNotEmpty()) {
+            require(
+                drawnTextClips.all { !clipFonts[it.id].isNullOrBlank() } || fontFile.isNotBlank(),
+            ) { "fontFile is required for text clips" }
+        }
 
         val inputs = mutableListOf<String>()
 
@@ -91,14 +100,14 @@ object TimelineExportPlan {
                     graph.append(
                         drawtext(
                             textFile = file,
-                            fontFile = fontFile,
-                            sizePx = text.sizePx,
-                            colorHex = text.colorHex,
+                            fontFile = clipFonts[clip.id] ?: fontFile,
+                            text = text,
                             cx = 0.5f + clip.transform.x,
                             cy = 0.5f + clip.transform.y,
                             startMs = clip.timelineStartMs,
                             endMs = clip.timelineStartMs + end,
                             alpha = clip.transform.alpha,
+                            frameWidth = project.width,
                         ),
                     )
                     graph.append("[$next];")
@@ -217,23 +226,52 @@ object TimelineExportPlan {
     private fun drawtext(
         textFile: String,
         fontFile: String,
-        sizePx: Int,
-        colorHex: String,
+        text: com.mymd.app.model.TextOverlay,
         cx: Float,
         cy: Float,
         startMs: Long,
         endMs: Long,
         alpha: Float,
-    ): String =
-        "drawtext=fontfile='${quoteFilter(fontFile)}':" +
+        frameWidth: Int,
+    ): String {
+        val width = frameWidth.coerceAtLeast(1)
+        val scale = width / 1080f
+        val size = (text.sizePx * scale).roundToInt().coerceIn(8, 256)
+        val a = String.format(Locale.US, "%.2f", alpha.coerceIn(0f, 1f))
+        val align = when (text.align.lowercase()) {
+            "left" -> "left"
+            "right" -> "right"
+            else -> "center"
+        }
+        val border = text.strokePx.coerceIn(0, 8).let { stroke ->
+            if (stroke == 0) "" else {
+                val w = (stroke * scale).roundToInt().coerceAtLeast(1)
+                ":borderw=$w:bordercolor=${EditPlan.ffmpegColor(text.strokeColor)}@$a"
+            }
+        }
+        val shadow = text.shadowPx.coerceIn(0, 16).let { shadowPx ->
+            if (shadowPx == 0) "" else {
+                val offset = (shadowPx * scale).roundToInt().coerceAtLeast(1)
+                ":shadowx=$offset:shadowy=$offset:" +
+                    "shadowcolor=${EditPlan.ffmpegColor(text.shadowColor)}@$a"
+            }
+        }
+        val box = text.boxColor?.let { hex ->
+            val pad = (text.boxPaddingPx.coerceIn(0, 64) * scale).roundToInt()
+            ":box=1:boxcolor=${EditPlan.ffmpegColor(hex)}@$a:boxborderw=$pad"
+        }.orEmpty()
+        val spacing = text.lineSpacing.coerceIn(0.8f, 1.6f).let {
+            if (it == 1f) "" else ":line_spacing=${decimal(it)}"
+        }
+        return "drawtext=fontfile='${quoteFilter(fontFile)}':" +
             "textfile='${quoteFilter(textFile)}':" +
-            "fontsize=${sizePx.coerceIn(8, 256)}:" +
-            "fontcolor=${colorHex}@" +
-            String.format(Locale.US, "%.2f", alpha.coerceIn(0f, 1f)) + ":" +
+            "fontsize=$size:" +
+            "fontcolor=${EditPlan.ffmpegColor(text.colorHex)}@$a:" +
             "x=(w*${decimal(cx.coerceIn(0f, 1f))})-(text_w/2):" +
             "y=(h*${decimal(cy.coerceIn(0f, 1f))})-(text_h/2):" +
-            "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})':" +
-            "shadowcolor=black@0.45:shadowx=2:shadowy=2"
+            "text_align=$align$spacing$border$shadow$box:" +
+            "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})'"
+    }
 
     /** 3500 -> "3.500" */
     fun seconds(ms: Long): String = String.format(Locale.US, "%.3f", ms / 1000.0)
@@ -271,8 +309,17 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
             return TimelineExportResult(false, null, "导出失败，请重试")
         }
         val textClips = project.clipsOf(TrackKind.TEXT).filter { !it.text?.text.isNullOrBlank() }
-        val font = if (textClips.isEmpty()) "" else findFont()
-        if (textClips.isNotEmpty() && font == null) {
+        // Each clip picks the system font matching its family and weight; the
+        // same candidates the preview's Typeface mapping stands in for.
+        val clipFonts = HashMap<String, String>()
+        textClips.forEach { clip ->
+            val style = clip.text ?: return@forEach
+            val font = TextFonts.resolve(style.fontFamily, style.bold, style.italic) { path ->
+                File(path).isFile
+            }
+            if (font != null) clipFonts[clip.id] = font
+        }
+        if (textClips.any { !clipFonts.containsKey(it.id) }) {
             return TimelineExportResult(false, null, "这台设备缺少可用字体")
         }
 
@@ -283,7 +330,16 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         try {
             textClips.forEach { clip ->
                 val file = File(AppDirs.work, "tl-text-${clip.id}-$stamp.txt")
-                file.writeText(clip.text?.text.orEmpty(), Charsets.UTF_8)
+                // Wrap exactly like the preview so the exported line breaks
+                // and alignment match the picture the user approved.
+                val style = clip.text
+                val content = if (style == null) "" else {
+                    val fontSize = textFontPx(style.sizePx, project.width.toFloat())
+                    val maxWidth = project.width * style.maxWidthFrac.coerceIn(0.1f, 1f)
+                    wrapTextLines(style.text, maxWidth) { estimatedTextWidth(it, fontSize) }
+                        .joinToString("\n")
+                }
+                file.writeText(content, Charsets.UTF_8)
                 textFiles[clip.id] = file.absolutePath
                 tempFiles += file
             }
@@ -297,9 +353,10 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 project = project,
                 output = output.absolutePath,
                 textFiles = textFiles,
-                fontFile = font.orEmpty(),
+                fontFile = "",
                 silentSources = silent,
                 imageSources = images,
+                clipFonts = clipFonts,
             )
             val expected = project.durationMs()
             val result = editor.run(args, expected, onProgress)

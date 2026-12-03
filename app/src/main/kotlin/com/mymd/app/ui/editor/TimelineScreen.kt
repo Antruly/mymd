@@ -471,10 +471,35 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
 
     val previewSlot: @Composable (Modifier) -> Unit = { slotModifier ->
         if (current != null) {
+            // Direct manipulation from the picture: drags edit live and open a
+            // single undo step, inline edits commit as one text change.
+            fun commitInlineText(clip: Clip, raw: String) {
+                val base = project ?: return
+                val next = base.updateClip(clip.id) { c -> c.copy(text = c.text?.copy(text = raw)) }
+                val start = editBaseline
+                editBaseline = null
+                if (next == base) return
+                project = next
+                if (start != null && start != next) {
+                    history.record(next, previous = start)
+                    historyVersion++
+                }
+                refreshPlayback()
+            }
             TimelinePreview(
                 project = current,
                 playback = playback,
                 onPictureSize = { },
+                selectedTextClipId = selectedClipId,
+                onSelectText = { id -> selectedClipId = id },
+                onTextLiveChange = { updated ->
+                    val base = project ?: return@TimelinePreview
+                    if (editBaseline == null) editBaseline = base
+                    project = base.updateClip(updated.id) { updated }
+                },
+                onTextCommit = { clip, raw -> commitInlineText(clip, raw) },
+                onTextEditStart = { beginEdit() },
+                onTextEditEnd = { finishEdit() },
                 modifier = slotModifier,
             )
         }
@@ -1531,7 +1556,7 @@ private fun TextInspector(
     )
     // Typing settles after a short pause: close the undo step so the next edit
     // starts a fresh one. The key names the inspector instance so switching
-    // clips also closes the step.
+    // clips also closes the step. Sliders close their own step on release.
     LaunchedEffect(clip.id, text.text, text.sizePx, text.colorHex, clip.transform.alpha) {
         onEditStart()
         delay(700L)
@@ -1551,6 +1576,12 @@ private fun TextInspector(
                 ),
             )
         },
+        overlay = text,
+        onOverlayChange = { next ->
+            onClipChange(clip.copy(text = next))
+        },
+        onEditStart = onEditStart,
+        onEditEnd = onEditEnd,
     )
 }
 

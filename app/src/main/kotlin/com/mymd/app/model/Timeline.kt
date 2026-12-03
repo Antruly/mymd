@@ -94,12 +94,95 @@ data class Transform(
     val alpha: Float = 1f,
 )
 
+/**
+ * One text overlay's styling. [sizePx], [strokePx], [shadowPx] and
+ * [boxPaddingPx] are design pixels relative to a 1080-wide frame (SPEC §6.1),
+ * so preview and export scale them by `frameWidth / 1080`. [fontFamily] is one
+ * of `sans`, `serif`, `mono`; [align] one of `left`, `center`, `right`.
+ * All style fields have defaults so projects saved before styles existed load.
+ */
 data class TextOverlay(
     val text: String,
     val sizePx: Int = 42,
     val colorHex: String = "#FFFFFF",
+    val fontFamily: String = "sans",
     val bold: Boolean = true,
+    val italic: Boolean = false,
+    val strokePx: Int = 0,
+    val strokeColor: String = "#000000",
+    val shadowPx: Int = 0,
+    val shadowColor: String = "#000000",
+    val boxColor: String? = null,
+    val boxPaddingPx: Int = 12,
+    val align: String = "center",
+    val lineSpacing: Float = 1.0f,
+    val maxWidthFrac: Float = 0.9f,
 )
+
+/** Width of the reference frame the text size is expressed against. */
+const val TEXT_REFERENCE_WIDTH_PX = 1080f
+
+/** Text size in picture pixels for a frame [frameWidthPx] wide. */
+fun textFontPx(sizePx: Int, frameWidthPx: Float): Float =
+    (sizePx * frameWidthPx / TEXT_REFERENCE_WIDTH_PX).coerceAtLeast(1f)
+
+/**
+ * Rough advance width of [line] at [fontPx], in pixels. It is deliberately the
+ * same estimate in the preview and the exporter so line wrapping cannot drift;
+ * CJK and full-width characters count as one em, Latin as a fraction of one.
+ */
+fun estimatedTextWidth(line: String, fontPx: Float): Float {
+    var width = 0f
+    for (ch in line) {
+        val code = ch.code
+        width += fontPx * when {
+            code in 0x2E80..0x9FFF || code in 0xAC00..0xD7A3 ||
+                code in 0xF900..0xFAFF || code in 0xFF00..0xFFEF -> 1.0f
+            ch == ' ' -> 0.28f
+            code in 0x30..0x39 -> 0.56f
+            ch in "il.,:;!'|" -> 0.30f
+            ch in "mwMW@" -> 0.86f
+            code in 0x41..0x5A -> 0.66f
+            else -> 0.56f
+        }
+    }
+    return width
+}
+
+/**
+ * Greedy line wrapping: explicit `\n` starts a new line, then each paragraph
+ * breaks at the last space (or exactly at the limit for CJK and long words)
+ * that keeps the estimated width at or below [maxWidthPx]. The same function
+ * feeds the preview and the `textfile=` written for ffmpeg.
+ */
+fun wrapTextLines(text: String, maxWidthPx: Float, measure: (String) -> Float): List<String> {
+    val limit = maxWidthPx.coerceAtLeast(1f)
+    val lines = mutableListOf<String>()
+    text.split('\n').forEach { paragraph ->
+        if (paragraph.isEmpty()) {
+            lines += ""
+            return@forEach
+        }
+        var start = 0
+        var lastSpace = -1
+        var i = start
+        while (i < paragraph.length) {
+            val candidate = paragraph.substring(start, i + 1)
+            if (measure(candidate) > limit && i > start) {
+                val cut = if (lastSpace > start) lastSpace else i
+                lines += paragraph.substring(start, cut)
+                start = if (lastSpace > start) lastSpace + 1 else cut
+                lastSpace = -1
+                i = start
+            } else {
+                if (paragraph[i] == ' ') lastSpace = i
+                i++
+            }
+        }
+        lines += paragraph.substring(start)
+    }
+    return lines
+}
 
 /** Timeline length of one clip after speed: `(out - in) / speed`. */
 fun Clip.durationMs(): Long = ((outMs - inMs) / speed.toDouble()).toLong().coerceAtLeast(0L)
@@ -412,7 +495,18 @@ object TimelineJson {
                 put("text", text.text)
                 put("sizePx", text.sizePx)
                 put("colorHex", text.colorHex)
+                put("fontFamily", text.fontFamily)
                 put("bold", text.bold)
+                put("italic", text.italic)
+                put("strokePx", text.strokePx)
+                put("strokeColor", text.strokeColor)
+                put("shadowPx", text.shadowPx)
+                put("shadowColor", text.shadowColor)
+                text.boxColor?.let { put("boxColor", it) }
+                put("boxPaddingPx", text.boxPaddingPx)
+                put("align", text.align)
+                put("lineSpacing", text.lineSpacing.toDouble())
+                put("maxWidthFrac", text.maxWidthFrac.toDouble())
             })
         }
         clip.stickerPath?.let { put("stickerPath", it) }
@@ -454,7 +548,21 @@ object TimelineJson {
                     text = it.optString("text", ""),
                     sizePx = it.optInt("sizePx", 42),
                     colorHex = it.optString("colorHex", "#FFFFFF"),
+                    fontFamily = it.optString("fontFamily", "sans"),
                     bold = it.optBoolean("bold", true),
+                    italic = it.optBoolean("italic", false),
+                    strokePx = it.optInt("strokePx", 0).coerceIn(0, 8),
+                    strokeColor = it.optString("strokeColor", "#000000"),
+                    shadowPx = it.optInt("shadowPx", 0).coerceIn(0, 16),
+                    shadowColor = it.optString("shadowColor", "#000000"),
+                    boxColor = it.optString("boxColor")
+                        .takeIf { color -> color.isNotBlank() },
+                    boxPaddingPx = it.optInt("boxPaddingPx", 12).coerceIn(0, 64),
+                    align = it.optString("align", "center"),
+                    lineSpacing = it.optDouble("lineSpacing", 1.0).toFloat()
+                        .let { v -> if (v.isFinite()) v.coerceIn(0.8f, 1.6f) else 1f },
+                    maxWidthFrac = it.optDouble("maxWidthFrac", 0.9).toFloat()
+                        .let { v -> if (v.isFinite()) v.coerceIn(0.1f, 1f) else 0.9f },
                 )
             },
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },

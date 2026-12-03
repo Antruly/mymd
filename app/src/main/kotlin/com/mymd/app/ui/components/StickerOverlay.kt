@@ -6,7 +6,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +28,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -340,7 +346,9 @@ fun TextOverlay(
 /**
  * Text field, size slider, colour swatches and opacity slider, shared by the
  * video and photo editors. [onTextChange] receives a single-line value capped
- * at 40 characters.
+ * at 40 characters. The editor additionally passes [overlay] and
+ * [onOverlayChange] to edit the full SPEC §6.2 style block; sliders there are
+ * wrapped in [onEditStart]/[onEditEnd] so each release is one undo step.
  */
 @Composable
 fun TextControls(
@@ -348,6 +356,10 @@ fun TextControls(
     onStateChange: (TextState) -> Unit,
     modifier: Modifier = Modifier,
     extra: (@Composable () -> Unit)? = null,
+    overlay: com.mymd.app.model.TextOverlay? = null,
+    onOverlayChange: ((com.mymd.app.model.TextOverlay) -> Unit)? = null,
+    onEditStart: () -> Unit = {},
+    onEditEnd: () -> Unit = {},
 ) {
     Column(modifier) {
         OutlinedTextField(
@@ -373,51 +385,58 @@ fun TextControls(
                 unfocusedPlaceholderColor = Palette.Muted,
             ),
         )
-        Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text("字号", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
-            Text(
-                "${state.sizePx} px",
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.Ink,
+        // The cinematic editor uses the full style bar below, which carries
+        // font size and colour itself; the photo/video editors keep this pair.
+        if (overlay == null) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("字号", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+                Text(
+                    "${state.sizePx} px",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Ink,
+                )
+            }
+            GlassSlider(
+                value = state.sizePx.toFloat(),
+                onValueChange = { onStateChange(state.copy(sizePx = it.roundToInt().coerceIn(12, 120))) },
+                onValueChangeFinished = onEditEnd,
+                valueRange = 12f..120f,
+                modifier = Modifier.pointerInput(Unit) {
+                    detectTapGestures(onPress = { onEditStart() })
+                },
             )
-        }
-        GlassSlider(
-            value = state.sizePx.toFloat(),
-            onValueChange = { onStateChange(state.copy(sizePx = it.roundToInt().coerceIn(18, 72))) },
-            onValueChangeFinished = { },
-            valueRange = 18f..72f,
-        )
-        Spacer(Modifier.height(2.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TEXT_COLORS.forEach { (hex, label) ->
-                val active = state.colorHex.equals(hex, ignoreCase = true)
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(textColor(hex))
-                            .border(
-                                width = if (active) 2.dp else 1.dp,
-                                color = if (active) Palette.Accent else Palette.Line,
-                                shape = RoundedCornerShape(50),
-                            )
-                            .clickable { onStateChange(state.copy(colorHex = hex)) },
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (active) Palette.Accent else Palette.Muted,
-                    )
+            Spacer(Modifier.height(2.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TEXT_COLORS.forEach { (hex, label) ->
+                    val active = state.colorHex.equals(hex, ignoreCase = true)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(textColor(hex))
+                                .border(
+                                    width = if (active) 2.dp else 1.dp,
+                                    color = if (active) Palette.Accent else Palette.Line,
+                                    shape = RoundedCornerShape(50),
+                                )
+                                .clickable { onStateChange(state.copy(colorHex = hex)) },
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) Palette.Accent else Palette.Muted,
+                        )
+                    }
                 }
             }
         }
@@ -436,11 +455,318 @@ fun TextControls(
         GlassSlider(
             value = state.alpha,
             onValueChange = { onStateChange(state.copy(alpha = it.coerceIn(0.3f, 1f))) },
-            onValueChangeFinished = { },
+            onValueChangeFinished = onEditEnd,
             valueRange = 0.3f..1f,
+            modifier = Modifier.pointerInput(Unit) {
+                detectTapGestures(onPress = { onEditStart() })
+            },
         )
+        if (overlay != null && onOverlayChange != null) {
+            Spacer(Modifier.height(10.dp))
+            TextStyleBar(
+                overlay = overlay,
+                onChange = onOverlayChange,
+                onEditStart = onEditStart,
+                onEditEnd = onEditEnd,
+            )
+        }
         extra?.invoke()
     }
+}
+
+/** Font options offered by the style bar: model value and label. */
+private val TEXT_FONTS = listOf(
+    "sans" to "系统",
+    "serif" to "衬线",
+    "mono" to "等宽",
+)
+
+/** Colours offered for fill, stroke, shadow and box. */
+private val STYLE_SWATCHES = listOf(
+    "#FFFFFF", "#000000", "#FF4D4F", "#FFD400", "#00E5FF",
+    "#4CAF50", "#FF9800", "#9C27B0",
+)
+
+/** `#RRGGBB` or null; `#RGB` is expanded and a missing `#` is allowed. */
+internal fun normalizeHex(raw: String): String? {
+    val trimmed = raw.trim().removePrefix("#")
+    val hexDigits = "0123456789abcdefABCDEF"
+    if (trimmed.length == 3 && trimmed.all { it in hexDigits }) {
+        val rgb = trimmed.uppercase(java.util.Locale.US)
+        return "#" + rgb.map { "$it$it" }.joinToString("")
+    }
+    if (trimmed.length != 6 || !trimmed.all { it in hexDigits }) return null
+    return "#" + trimmed.uppercase(java.util.Locale.US)
+}
+
+/**
+ * The horizontally-scrollable SPEC §6.2 style bar: font, size, colour and hex,
+ * bold/italic, stroke, shadow, background box, alignment and line spacing.
+ * Continuous controls call [onEditStart] on the first change of a gesture and
+ * [onEditEnd] when the slider is released, so undo rolls back the whole drag.
+ * The toolbar row scrolls horizontally; each control keeps its own label so
+ * the bar stays usable at phone width.
+ */
+@Composable
+fun TextStyleBar(
+    overlay: com.mymd.app.model.TextOverlay,
+    onChange: (com.mymd.app.model.TextOverlay) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    val hScroll = rememberScrollState()
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(hScroll),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TEXT_FONTS.forEach { (value, label) ->
+                PillButton(
+                    label = label,
+                    active = overlay.fontFamily == value,
+                    onClick = { onChange(overlay.copy(fontFamily = value)) },
+                )
+            }
+            PillButton(
+                label = "B",
+                active = overlay.bold,
+                onClick = { onChange(overlay.copy(bold = !overlay.bold)) },
+            )
+            PillButton(
+                label = "I",
+                active = overlay.italic,
+                onClick = { onChange(overlay.copy(italic = !overlay.italic)) },
+            )
+            listOf("left" to "左", "center" to "中", "right" to "右").forEach { (value, label) ->
+                PillButton(
+                    label = label,
+                    active = overlay.align == value,
+                    onClick = { onChange(overlay.copy(align = value)) },
+                )
+            }
+            PillButton(
+                label = "背景",
+                active = overlay.boxColor != null,
+                onClick = {
+                    onChange(
+                        overlay.copy(boxColor = if (overlay.boxColor == null) "#000000" else null),
+                    )
+                },
+            )
+            PillButton(
+                label = "阴影",
+                active = overlay.shadowPx > 0,
+                onClick = { onChange(overlay.copy(shadowPx = if (overlay.shadowPx > 0) 0 else 4)) },
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+
+        TextSlider(
+            label = "字号 ${overlay.sizePx}px",
+            value = overlay.sizePx.toFloat(),
+            range = 12f..120f,
+            steps = 107,
+            onStart = onEditStart,
+            onEnd = onEditEnd,
+            onChange = { onChange(overlay.copy(sizePx = it.roundToInt().coerceIn(12, 120))) },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("描边 ${overlay.strokePx}px", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+            STYLE_SWATCHES.take(5).forEach { hex ->
+                val active = overlay.strokeColor.equals(hex, ignoreCase = true)
+                SwatchDot(
+                    hex = hex,
+                    active = active,
+                    size = 22,
+                    onClick = { onChange(overlay.copy(strokeColor = hex)) },
+                )
+            }
+        }
+        TextSlider(
+            label = "粗细",
+            value = overlay.strokePx.toFloat(),
+            range = 0f..8f,
+            steps = 7,
+            onStart = onEditStart,
+            onEnd = onEditEnd,
+            onChange = { onChange(overlay.copy(strokePx = it.roundToInt().coerceIn(0, 8))) },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("阴影 ${overlay.shadowPx}px", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+            STYLE_SWATCHES.take(5).forEach { hex ->
+                val active = overlay.shadowColor.equals(hex, ignoreCase = true)
+                SwatchDot(
+                    hex = hex,
+                    active = active,
+                    size = 22,
+                    onClick = { onChange(overlay.copy(shadowColor = hex)) },
+                )
+            }
+        }
+        TextSlider(
+            label = "偏移",
+            value = overlay.shadowPx.toFloat(),
+            range = 0f..16f,
+            steps = 15,
+            onStart = onEditStart,
+            onEnd = onEditEnd,
+            onChange = { onChange(overlay.copy(shadowPx = it.roundToInt().coerceIn(0, 16))) },
+        )
+        if (overlay.boxColor != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("背景", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+                STYLE_SWATCHES.take(5).forEach { hex ->
+                    SwatchDot(
+                        hex = hex,
+                        active = overlay.boxColor.equals(hex, ignoreCase = true),
+                        size = 22,
+                        onClick = { onChange(overlay.copy(boxColor = hex)) },
+                    )
+                }
+            }
+            TextSlider(
+                label = "内边距 ${overlay.boxPaddingPx}px",
+                value = overlay.boxPaddingPx.toFloat(),
+                range = 0f..48f,
+                steps = 47,
+                onStart = onEditStart,
+                onEnd = onEditEnd,
+                onChange = {
+                    onChange(overlay.copy(boxPaddingPx = it.roundToInt().coerceIn(0, 48)))
+                },
+            )
+        }
+        TextSlider(
+            label = String.format(java.util.Locale.US, "行距 %.2f", overlay.lineSpacing),
+            value = overlay.lineSpacing,
+            range = 0.8f..1.6f,
+            steps = 15,
+            onStart = onEditStart,
+            onEnd = onEditEnd,
+            onChange = { onChange(overlay.copy(lineSpacing = it.coerceIn(0.8f, 1.6f))) },
+        )
+        HexColorField(
+            label = "文字色",
+            value = overlay.colorHex,
+            onValue = { onChange(overlay.copy(colorHex = it)) },
+        )
+    }
+}
+
+/** Compact pill with an active state, used by the style bar toggles. */
+@Composable
+private fun PillButton(label: String, active: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+            .border(
+                width = 1.dp,
+                color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
+                shape = shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) Palette.Accent else Palette.Ink,
+        )
+    }
+}
+
+/** Round colour swatch; [active] draws the accent ring. */
+@Composable
+private fun SwatchDot(hex: String, active: Boolean, size: Int, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(size.dp)
+            .clip(RoundedCornerShape(50))
+            .background(textColor(hex))
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = RoundedCornerShape(50),
+            )
+            .clickable(onClick = onClick),
+    )
+}
+
+/**
+ * Labelled slider that opens one undo step when the finger goes down and
+ * closes it when the slider reports its gesture finished or is cancelled.
+ */
+@Composable
+private fun TextSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    onStart: () -> Unit,
+    onEnd: () -> Unit,
+    onChange: (Float) -> Unit,
+) {
+    Column {
+        if (label.isNotBlank()) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+        }
+        GlassSlider(
+            value = value,
+            onValueChange = onChange,
+            onValueChangeFinished = onEnd,
+            valueRange = range,
+            steps = steps,
+            modifier = Modifier.pointerInput(Unit) {
+                detectTapGestures(onPress = { onStart() })
+            },
+        )
+    }
+}
+
+/** `#RRGGBB` entry; invalid input is left alone so typing stays possible. */
+@Composable
+private fun HexColorField(label: String, value: String, onValue: (String) -> Unit) {
+    var draft by remember(value) { mutableStateOf(value) }
+    OutlinedTextField(
+        value = draft,
+        onValueChange = { raw ->
+            draft = raw
+            normalizeHex(raw)?.let(onValue)
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+        singleLine = true,
+        shape = RoundedCornerShape(10.dp),
+        textStyle = MaterialTheme.typography.bodySmall,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = Palette.Accent,
+            unfocusedBorderColor = Palette.Line,
+            focusedTextColor = Palette.Ink,
+            unfocusedTextColor = Palette.Ink,
+            cursorColor = Palette.Accent,
+            focusedLabelColor = Palette.Accent,
+            unfocusedLabelColor = Palette.Muted,
+        ),
+    )
 }
 
 /**

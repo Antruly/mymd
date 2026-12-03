@@ -23,7 +23,8 @@ data class StickerSpec(
 
 /**
  * Text overlay in normalised picture coordinates. The centre is 0..1 of the
- * frame; [sizePx] is the font size in video pixels, [colorHex] is `#RRGGBB`
+ * frame; [sizePx] and the style pixel sizes are relative to a 1080-wide frame
+ * (SPEC §6.1), [frameWidth] the actual output width, [colorHex] is `#RRGGBB`
  * and [textFile] is a temporary UTF-8 file holding the literal text so quotes
  * and colons in user input can never break the filter graph.
  */
@@ -37,7 +38,61 @@ data class TextSpec(
     val startMs: Long,
     val endMs: Long,
     val textFile: String,
+    val fontFamily: String = "sans",
+    val bold: Boolean = true,
+    val italic: Boolean = false,
+    val strokePx: Int = 0,
+    val strokeColor: String = "#000000",
+    val shadowPx: Int = 0,
+    val shadowColor: String = "#000000",
+    val boxColor: String? = null,
+    val boxPaddingPx: Int = 12,
+    val align: String = "center",
+    val lineSpacing: Float = 1.0f,
+    val frameWidth: Int = 1080,
 )
+
+/**
+ * Font file mapping shared by the exporter and the preview: the same three
+ * families map onto the closest system file, with a bold variant first when
+ * requested and available. Candidate paths are Android system fonts.
+ */
+object TextFonts {
+
+    fun candidates(fontFamily: String, bold: Boolean = false, italic: Boolean = false): List<String> {
+        val style = if (bold && italic) "BoldItalic" else if (bold) "Bold" else if (italic) "Italic" else "Regular"
+        val names = when (fontFamily.lowercase()) {
+            "serif" -> listOf(
+                "/system/fonts/NotoSerifCJK-$style.ttc",
+                "/system/fonts/NotoSerifCJK-Regular.ttc",
+                "/system/fonts/NotoSerif-$style.ttf",
+                "/system/fonts/NotoSerif-Regular.ttf",
+            )
+            "mono" -> listOf(
+                "/system/fonts/DroidSansMono.ttf",
+                "/system/fonts/CutiveMono.ttf",
+                "/system/fonts/NotoSansMono-$style.ttf",
+                "/system/fonts/NotoSansMono-Regular.ttf",
+            )
+            else -> listOf(
+                "/system/fonts/NotoSansCJK-$style.ttc",
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/NotoSansSC-$style.otf",
+                "/system/fonts/NotoSansSC-Regular.otf",
+                "/system/fonts/DroidSansFallback.ttf",
+            )
+        }
+        return names.distinct()
+    }
+
+    /** First candidate accepted by [exists], or null when the device has none. */
+    fun resolve(
+        fontFamily: String,
+        bold: Boolean = false,
+        italic: Boolean = false,
+        exists: (String) -> Boolean,
+    ): String? = candidates(fontFamily, bold, italic).firstOrNull(exists)
+}
 
 /** Pure ffmpeg command builder. No Android imports: unit-testable on the JVM. */
 object EditPlan {
@@ -312,19 +367,50 @@ object EditPlan {
         require(text.sizePx > 0) { "sizePx must be positive" }
         require(text.alpha.isFinite()) { "alpha must be finite" }
         require(text.cx.isFinite() && text.cy.isFinite()) { "centre must be finite" }
-        val size = text.sizePx.coerceIn(8, 256)
+        val frameWidth = text.frameWidth.coerceAtLeast(1)
+        val scale = frameWidth / 1080f
+        val size = (text.sizePx * scale).roundToInt().coerceIn(8, 256)
         val cx = text.cx.coerceIn(0f, 1f)
         val cy = text.cy.coerceIn(0f, 1f)
-        val color = requireColor(text.colorHex)
+        val color = ffmpegColor(requireColor(text.colorHex))
         val filterPath = filterQuote(text.textFile)
         val font = filterQuote(fontFile)
         val a = alphaText(text.alpha)
+        val align = when (text.align.lowercase()) {
+            "left" -> "left"
+            "right" -> "right"
+            else -> "center"
+        }
+        val border = text.strokePx.coerceIn(0, 8).let { stroke ->
+            if (stroke == 0) "" else {
+                val width = (stroke * scale).roundToInt().coerceAtLeast(1)
+                ":borderw=$width:bordercolor=${ffmpegColor(requireColor(text.strokeColor))}@$a"
+            }
+        }
+        val shadow = text.shadowPx.coerceIn(0, 16).let { shadowPx ->
+            if (shadowPx == 0) "" else {
+                val offset = (shadowPx * scale).roundToInt().coerceAtLeast(1)
+                ":shadowx=$offset:shadowy=$offset:" +
+                    "shadowcolor=${ffmpegColor(requireColor(text.shadowColor))}@$a"
+            }
+        }
+        val box = text.boxColor?.let { boxHex ->
+            val padding = (text.boxPaddingPx.coerceIn(0, 64) * scale).roundToInt()
+            ":box=1:boxcolor=${ffmpegColor(requireColor(boxHex))}@$a:boxborderw=$padding"
+        }.orEmpty()
+        val lineSpacing = text.lineSpacing.coerceIn(0.8f, 1.6f).let { spacing ->
+            if (spacing == 1f) "" else ":line_spacing=${decimal(spacing)}"
+        }
         return "drawtext=fontfile='$font':textfile='$filterPath':fontsize=$size:" +
             "fontcolor=$color@$a:" +
             "x=(w*${decimal(cx)})-(text_w/2):y=(h*${decimal(cy)})-(text_h/2):" +
-            "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})':" +
-            "shadowcolor=black@0.45:shadowx=2:shadowy=2"
+            "text_align=$align$lineSpacing$border$shadow$box:" +
+            "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})'"
     }
+
+    /** `#RRGGBB` to the `0xRRGGBB` form ffmpeg colours use. */
+    fun ffmpegColor(hex: String): String =
+        "0x" + requireColor(hex).removePrefix("#").uppercase(Locale.US)
 
     /** Text areas of a filter can only escape, not shell-quote. */
     private fun filterQuote(path: String): String =

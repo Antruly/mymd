@@ -208,14 +208,74 @@ class EditPlanTest {
         assertTrue(filter.contains("textfile='${spec.textFile}'"))
         assertTrue(filter.contains("fontfile='$fontFile'"))
         assertTrue(filter.contains("fontsize=40"))
-        assertTrue(filter.contains("fontcolor=#FFFFFF@0.80"))
+        assertTrue(filter.contains("fontcolor=0xFFFFFF@0.80"))
         assertTrue(filter.contains("x=(w*0.5)-(text_w/2)"))
         assertTrue(filter.contains("y=(h*0.5)-(text_h/2)"))
         assertTrue(filter.contains("enable='between(t\\,2.000\\,5.000)'"))
-        assertTrue(filter.contains("shadowcolor=black@0.45:shadowx=2:shadowy=2"))
+        assertTrue(filter.contains("text_align=center"))
+        // No stroke, shadow or box without explicit style values.
+        assertFalse(filter.contains("borderw="))
+        assertFalse(filter.contains("shadowx="))
+        assertFalse(filter.contains("box=1"))
         assertTrue(filter.endsWith("[v]"))
         assertTrue(args.contains("-map"))
         assertTrue(args.contains("[v]"))
+    }
+
+    @Test
+    fun textArgsCarryStrokeShadowBoxAndSpacing() {
+        val spec = textSpec().copy(
+            strokePx = 2,
+            strokeColor = "#FF4D4F",
+            shadowPx = 4,
+            shadowColor = "#000000",
+            boxColor = "#101010",
+            boxPaddingPx = 12,
+            align = "left",
+            lineSpacing = 1.2f,
+            bold = true,
+        )
+        val args = EditPlan.textArgs(input, spec, videoOut, fontFile, 6000L)
+        val filter = args[args.indexOf("-filter_complex") + 1]
+
+        assertTrue(filter.contains("borderw=2"))
+        assertTrue(filter.contains("bordercolor=0xFF4D4F@0.80"))
+        assertTrue(filter.contains("shadowx=4"))
+        assertTrue(filter.contains("shadowy=4"))
+        assertTrue(filter.contains("shadowcolor=0x000000@0.80"))
+        assertTrue(filter.contains("box=1"))
+        assertTrue(filter.contains("boxcolor=0x101010@0.80"))
+        assertTrue(filter.contains("boxborderw=12"))
+        assertTrue(filter.contains("line_spacing=1.2"))
+        assertTrue(filter.contains("text_align=left"))
+    }
+
+    @Test
+    fun textArgsFontSizeScalesWithFrameWidth() {
+        val spec = textSpec().copy(frameWidth = 720, sizePx = 60, strokePx = 3)
+        val filter = EditPlan.textArgs(input, spec, videoOut, fontFile, 6000L)
+            .let { it[it.indexOf("-filter_complex") + 1] }
+
+        // Design size 60 at 1080-wide reference becomes 40 at 720.
+        assertTrue(filter.contains("fontsize=40"))
+        assertTrue(filter.contains("borderw=2"))
+    }
+
+    @Test
+    fun fontFamiliesMapToTheirSystemFiles() {
+        val fontExists: (String) -> Boolean = { it.startsWith("/system/fonts/Noto") }
+        val sans = TextFonts.resolve("sans", bold = false, exists = fontExists)
+        val serif = TextFonts.resolve("serif", bold = false, exists = fontExists)
+        val mono = TextFonts.resolve("mono", bold = false, exists = fontExists)
+        assertEquals("/system/fonts/NotoSansCJK-Regular.ttc", sans)
+        assertEquals("/system/fonts/NotoSerifCJK-Regular.ttc", serif)
+        assertTrue(TextFonts.resolve("mono", bold = false) { it.contains("Mono") }!!.contains("Mono"))
+    }
+
+    @Test
+    fun ffmpegColorConvertsHexConsistently() {
+        assertEquals("0xFFD400", EditPlan.ffmpegColor("#FFD400"))
+        assertEquals("0x00E5FF", EditPlan.ffmpegColor("#00e5ff"))
     }
 
     @Test

@@ -271,4 +271,79 @@ class TimelineTest {
         )
         assertEquals(emptyList<String>(), p.overlaysAt(1_000).map { it.id })
     }
+
+    @Test
+    fun legacyTextJsonLoadsStyleDefaults() {
+        // A project saved before issue #5 only carries text/sizePx/colorHex/bold.
+        val json = """
+            {"version":1,"id":"p","name":"旧工程","createdAt":0,"updatedAt":0,
+             "tracks":[{"id":"t","kind":"TEXT","clips":[{
+               "id":"txt","sourcePath":"","sourceDurationMs":0,"inMs":0,"outMs":3000,
+               "timelineStartMs":0,
+               "text":{"text":"旧字幕","sizePx":48,"colorHex":"#FFD400","bold":false}
+             }]}]}
+        """.trimIndent()
+        val decoded = TimelineJson.decode(json)!!
+        val text = decoded.tracks.single().clips.single().text!!
+        assertEquals("旧字幕", text.text)
+        assertEquals(48, text.sizePx)
+        assertEquals("#FFD400", text.colorHex)
+        assertEquals(false, text.bold)
+        assertEquals("sans", text.fontFamily)
+        assertEquals(false, text.italic)
+        assertEquals(0, text.strokePx)
+        assertEquals("#000000", text.strokeColor)
+        assertEquals(0, text.shadowPx)
+        assertEquals("#000000", text.shadowColor)
+        assertEquals(null, text.boxColor)
+        assertEquals(12, text.boxPaddingPx)
+        assertEquals("center", text.align)
+        assertEquals(1.0f, text.lineSpacing, 0.0001f)
+        assertEquals(0.9f, text.maxWidthFrac, 0.0001f)
+    }
+
+    @Test
+    fun textStylesRoundTrip() {
+        val style = TextOverlay(
+            text = "样式",
+            sizePx = 64,
+            colorHex = "#00E5FF",
+            fontFamily = "serif",
+            bold = false,
+            italic = true,
+            strokePx = 3,
+            strokeColor = "#FF4D4F",
+            shadowPx = 6,
+            shadowColor = "#4CAF50",
+            boxColor = "#000000",
+            boxPaddingPx = 20,
+            align = "right",
+            lineSpacing = 1.3f,
+            maxWidthFrac = 0.6f,
+        )
+        val p = project(
+            Track("t", TrackKind.TEXT, listOf(
+                Clip(
+                    id = "txt", sourcePath = "", sourceDurationMs = 0L,
+                    inMs = 0L, outMs = 3_000L, timelineStartMs = 0L,
+                    text = style,
+                ),
+            )),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        assertEquals(style, decoded.tracks.single().clips.single().text)
+    }
+
+    @Test
+    fun wrapTextHonoursExplicitBreaksAndMaxWidth() {
+        val measure = { s: String -> s.length.toFloat() * 10f }
+        assertEquals(listOf("ab", "cdef"), wrapTextLines("ab\ncdef", 100f, measure))
+        // 15 chars would exceed 120: wrap at the last space before the limit.
+        assertEquals(
+            listOf("hello world", "again"),
+            wrapTextLines("hello world again", 120f, measure),
+        )
+        // A long word breaks at the limit instead of overflowing.
+        assertEquals(listOf("abcdefghij", "k"), wrapTextLines("abcdefghijk", 100f, measure))
+    }
 }

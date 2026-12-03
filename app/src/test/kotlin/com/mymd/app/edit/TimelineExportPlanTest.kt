@@ -140,6 +140,86 @@ class TimelineExportPlanTest {
     }
 
     @Test
+    fun textStyleReachesDrawtext() {
+        val styled = textClip("t1", 0, 3_000).let { clip ->
+            clip.copy(
+                text = clip.text!!.copy(
+                    strokePx = 2,
+                    strokeColor = "#FF4D4F",
+                    shadowPx = 4,
+                    boxColor = "#000000",
+                    boxPaddingPx = 8,
+                    lineSpacing = 1.2f,
+                    align = "center",
+                ),
+            )
+        }
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 3_000))),
+                Track("t", TrackKind.TEXT, listOf(styled)),
+            ),
+        ).copy(width = 1080, height = 1920)
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            mapOf("t1" to "/work/t.txt"),
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+        )
+        val filter = filterOf(args)
+
+        assertTrue(filter.contains("fontfile='/system/fonts/NotoSansCJK-Regular.ttc'"))
+        assertTrue(filter.contains("borderw=2"))
+        assertTrue(filter.contains("bordercolor=0xFF4D4F@1.00"))
+        assertTrue(filter.contains("shadowx=4"))
+        assertTrue(filter.contains("box=1"))
+        assertTrue(filter.contains("boxborderw=8"))
+        assertTrue(filter.contains("line_spacing=1.2"))
+        assertTrue(filter.contains("text_align=center"))
+        assertTrue(filter.contains("fontcolor=0xFFD400@1.00"))
+    }
+
+    @Test
+    fun perClipFontFamilyOverridesTheFallbackFont() {
+        val serif = textClip("t1", 0, 2_000).let { clip ->
+            clip.copy(text = clip.text!!.copy(fontFamily = "serif"))
+        }
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                Track("t", TrackKind.TEXT, listOf(serif)),
+            ),
+        )
+        val filter = filterOf(
+            TimelineExportPlan.build(
+                project,
+                "/out.mp4",
+                mapOf("t1" to "/work/t.txt"),
+                "",
+                clipFonts = mapOf("t1" to "/system/fonts/NotoSerifCJK-Regular.ttc"),
+            ),
+        )
+        assertTrue(filter.contains("fontfile='/system/fonts/NotoSerifCJK-Regular.ttc'"))
+    }
+
+    @Test
+    fun emptyTextIsNotDrawn() {
+        val empty = textClip("t1", 0, 2_000).let { clip ->
+            clip.copy(text = clip.text!!.copy(text = ""))
+        }
+        val project = project(
+            listOf(
+                Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000))),
+                Track("t", TrackKind.TEXT, listOf(empty)),
+            ),
+        )
+        val filter = filterOf(
+            TimelineExportPlan.build(project, "/out.mp4", mapOf("t1" to "/work/t.txt"), ""),
+        )
+        assertTrue(!filter.contains("drawtext"))
+    }
+
+    @Test
     fun silentAndImageSourcesGetSyntheticAudio() {
         val project = project(
             listOf(

@@ -251,7 +251,7 @@ class TimelineTest {
         val settings = TimelineJson.decode(json)!!.exportSettings
 
         assertEquals(ExportResolution.P480, settings.resolution)
-        assertEquals(30, settings.fps)
+        assertEquals(0, settings.fps)
         assertEquals(ExportCodec.HEVC, settings.codec)
         assertEquals(8, settings.bitrateMbps)
         assertEquals(192, settings.audioKbps)

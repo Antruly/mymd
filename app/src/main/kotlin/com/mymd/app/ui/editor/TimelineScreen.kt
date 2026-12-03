@@ -117,7 +117,6 @@ import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
-import com.mymd.app.edit.videoBitrateKbps
 import com.mymd.app.model.Clip
 import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
@@ -1719,7 +1718,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         // the last settings used anywhere in the app (issue #21).
         val stored = current.exportSettings
         val remembered = if (stored == ExportSettings()) {
-            loadExportPrefs(context) ?: stored
+            // Reuse the last preset, but never carry a stored frame rate: the
+            // sheet defaults to 原始 so a 30 fps project is not exported at a
+            // remembered 60 (issue #21b). 60 stays available as an explicit
+            // choice and is then saved on this project.
+            loadExportPrefs(context)?.copy(fps = 0) ?: stored
         } else {
             stored
         }
@@ -1760,7 +1763,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             text = {
                 Text(
                     if (result.ok) {
-                        "已保存到视频文件夹\n${result.file?.name.orEmpty()}"
+                        exportResultText(result)
                     } else {
                         result.error ?: "导出失败，请重试"
                     },
@@ -3625,7 +3628,7 @@ private fun loadExportPrefs(context: Context): ExportSettings? {
         resolution = runCatching {
             ExportResolution.valueOf(prefs.getString("resolution", "")!!)
         }.getOrDefault(ExportResolution.P1080),
-        fps = prefs.getInt("fps", 30),
+        fps = prefs.getInt("fps", 0),
         codec = runCatching {
             ExportCodec.valueOf(prefs.getString("codec", "")!!)
         }.getOrDefault(ExportCodec.H264),
@@ -3658,6 +3661,35 @@ private fun isHevcEncodingSupported(): Boolean = runCatching {
     }
 }.getOrDefault(false)
 
+/** Result-page copy: predicted size next to what the file actually reports. */
+private fun exportResultText(result: TimelineExportResult): String {
+    val actualMb = (result.file?.length() ?: 0L) / (1024.0 * 1024.0)
+    val estimatedMb = result.estimatedBytes / (1024.0 * 1024.0)
+    return buildString {
+        append("已保存到视频文件夹\n")
+        append(result.file?.name.orEmpty())
+        if (result.estimatedBytes > 0L) {
+            append(String.format(Locale.US, "\n预计 ≈ %.1f MB（按码率）", estimatedMb))
+            if ((result.file?.length() ?: 0L) > 0L) {
+                append(String.format(Locale.US, " · 实际 %.1f MB", actualMb))
+            }
+        }
+        if (result.actualKbps > 0) {
+            append(String.format(Locale.US, "\n实际 %.1f Mbps", result.actualKbps / 1000.0))
+            if (result.expectedKbps > 0) {
+                append(
+                    String.format(
+                        Locale.US,
+                        "（目标 %.1f Mbps）",
+                        result.expectedKbps / 1000.0,
+                    ),
+                )
+            }
+            if (result.bitrateWarning) append("，偏差较大")
+        }
+    }
+}
+
 /**
  * Export preset sheet (SPEC §13.1): resolution, frame rate, codec, video
  * bitrate and audio bitrate capsules plus an editable file name and a size
@@ -3685,15 +3717,10 @@ private fun ExportSheet(
             .forEach { add(it.volume) }
     }
     val peakWarning = AudioMix.peakWarning(mixGains)
-    // Auto bitrate needs the project to resolve; estimate with the same value
-    // the exporter will use instead of the generic fallback.
-    val estimateBytes = if (settings.bitrateMbps == 0) {
-        val kbps = settings.videoBitrateKbps(project).toLong() +
-            if (hasAudio) settings.audioKbps.toLong() else 0L
-        kbps * durationMs / 8L
-    } else {
-        settings.estimateBytes(durationMs, hasAudio)
-    }
+    // Both auto and explicit presets resolve through the exporter's own
+    // helper, so the sheet never estimates with a different bitrate than the
+    // encoder is asked for (issue #21b).
+    val estimateBytes = settings.estimateBytes(project, durationMs, hasAudio)
     val (outWidth, outHeight) = settings.targetSize(project.width, project.height)
     val estimateMb = estimateBytes / (1024.0 * 1024.0)
 
@@ -3782,7 +3809,7 @@ private fun ExportSheet(
             )
 
             Text(
-                "预估 ≈ ${String.format(Locale.US, "%.1f", estimateMb)} MB",
+                "预计 ≈ ${String.format(Locale.US, "%.1f", estimateMb)} MB（按码率）",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Palette.Accent2,
             )

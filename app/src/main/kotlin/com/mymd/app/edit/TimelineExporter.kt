@@ -1,6 +1,7 @@
 package com.mymd.app.edit
 
 import android.media.MediaMetadataRetriever
+import android.util.Log
 import com.mymd.app.data.AppDirs
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MAX_CLIP_SPEED
@@ -268,11 +269,10 @@ object TimelineExportPlan {
             ExportCodec.H264 -> "libx264"
             ExportCodec.HEVC -> "hevc"
         }
-        val videoBitrate = if (settings.bitrateMbps > 0) {
-            "${settings.bitrateMbps}M"
-        } else {
-            "${settings.videoBitrateKbps(project)}k"
-        }
+        // One resolved value feeds -b:v/-maxrate/-bufsize and the estimate, so
+        // 自动 and the presets cannot disagree (issue #21b). kbps is used for
+        // both forms so the cap is always 2x the requested average.
+        val videoKbps = settings.videoBitrateKbps(project)
         val args = mutableListOf<String>()
         args += inputs
         args += listOf("-filter_complex", filter, "-map", "[vout]")
@@ -280,11 +280,22 @@ object TimelineExportPlan {
         args += listOf(
             "-c:v", videoCodec,
             "-preset", "veryfast",
-            "-b:v", videoBitrate,
+            "-b:v", "${videoKbps}k",
+            "-maxrate", "${videoKbps}k",
+            "-bufsize", "${videoKbps * 2}k",
             "-pix_fmt", "yuv420p",
         )
-        // 0 keeps the project frame rate; the concat chain already normalised it.
-        if (settings.fps > 0) args += listOf("-r", settings.fps.toString())
+        if (settings.codec == ExportCodec.H264) {
+            // x264's default ABR undershoots badly on simple content; CBR HRD
+            // keeps the average at the requested rate (issue #21b).
+            args += listOf(
+                "-minrate", "${videoKbps}k",
+                "-x264-params", "nal-hrd=cbr:force-cfr=1",
+            )
+        }
+        // 0 keeps the project frame rate; be explicit so the output stream (not
+        // just the concat chain) is stamped with the effective rate.
+        args += listOf("-r", settings.effectiveFps(project).toString())
         if (hasAudio) {
             args += listOf("-c:a", "aac", "-b:a", "${settings.audioKbps}k")
         } else {
@@ -584,7 +595,26 @@ data class TimelineExportResult(
     /** Actual picture size written, 0 when nothing was produced. */
     val width: Int = 0,
     val height: Int = 0,
-)
+    /** Video + audio bitrate the preset asked for, kbps (0 = unknown). */
+    val expectedKbps: Int = 0,
+    /** Average bitrate measured from the finished file, kbps (0 = unknown). */
+    val actualKbps: Int = 0,
+    /** Predicted size from the same bitrate formula the sheet shows, bytes. */
+    val estimatedBytes: Long = 0L,
+) {
+    /** Relative difference between the measured and requested bitrate. */
+    val bitrateDeviation: Double
+        get() = if (expectedKbps > 0 && actualKbps > 0) {
+            (actualKbps - expectedKbps).toDouble() / expectedKbps
+        } else {
+            0.0
+        }
+
+    /** Encoder ignored the requested rate by more than [BITRATE_WARN_FRACTION]. */
+    val bitrateWarning: Boolean
+        get() = expectedKbps > 0 && actualKbps > 0 &&
+            abs(bitrateDeviation) > BITRATE_WARN_FRACTION
+}
 
 /**
  * Runs [TimelineExportPlan] for a project into `media/videos`. Blocking, so
@@ -696,7 +726,31 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
             // requested preset at the project's own size (no upscaling).
             val (actualWidth, actualHeight) = videoSize(output)
                 ?: settings.targetSize(project.width, project.height)
-            return TimelineExportResult(true, output, null, actualWidth, actualHeight)
+            // Read the file back instead of trusting the encoder: x264's ABR
+            // can land well below -b:v on easy content (issue #21b).
+            val hasAudio = projectHasAudio(project, silent, images)
+            val expectedKbps = settings.expectedBitrateKbps(project, hasAudio)
+            val actualKbps = ExportProbe.averageBitrateKbps(output)
+            val estimate = settings.estimateBytes(project, expected, hasAudio)
+            if (expectedKbps > 0 && actualKbps > 0 &&
+                abs(actualKbps - expectedKbps) > expectedKbps * BITRATE_WARN_FRACTION
+            ) {
+                Log.w(
+                    TAG,
+                    "bitrate off target: requested ${expectedKbps}k " +
+                        "actual ${actualKbps}k (${output.name})",
+                )
+            }
+            return TimelineExportResult(
+                ok = true,
+                file = output,
+                error = null,
+                width = actualWidth,
+                height = actualHeight,
+                expectedKbps = expectedKbps,
+                actualKbps = actualKbps,
+                estimatedBytes = estimate,
+            )
         } catch (t: Throwable) {
             output.delete()
             return TimelineExportResult(false, null, "导出失败，请重试")
@@ -706,6 +760,30 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
     }
 
     fun cancel() = editor.cancel()
+
+    /**
+     * Whether the plan will mux an audio stream. Mirrors the `mixInputs`
+     * construction inside [TimelineExportPlan.build]: the video's own sound
+     * needs [Project.originalAudio], an audible clip and a source that was not
+     * detected as silent; AUDIO clips count when unmuted and non-blank.
+     */
+    private fun projectHasAudio(
+        project: Project,
+        silentSources: Set<String>,
+        imageSources: Set<String>,
+    ): Boolean {
+        val track = project.videoTrack()
+        val videoOwn = project.originalAudio && track?.muted != true &&
+            project.videoClips().any {
+                !it.muted && it.volume > 0f &&
+                    it.sourcePath !in silentSources && it.sourcePath !in imageSources
+            }
+        val clips = project.tracks
+            .filter { it.kind == TrackKind.AUDIO && !it.muted }
+            .flatMap { it.clips }
+            .any { it.sourcePath.isNotBlank() && !it.muted }
+        return videoOwn || clips
+    }
 
     private fun isImage(file: File): Boolean =
         file.extension.lowercase(Locale.US) in IMAGE_EXTENSIONS
@@ -785,6 +863,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
     private fun findFont(): String? = FONT_CANDIDATES.firstOrNull { File(it).isFile }
 
     private companion object {
+        const val TAG = "TimelineExporter"
         const val MAX_DEVIATION_MS = 1000L
         val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")
         val FONT_CANDIDATES = listOf(

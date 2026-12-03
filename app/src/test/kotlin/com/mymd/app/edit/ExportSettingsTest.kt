@@ -81,23 +81,46 @@ class ExportSettingsTest {
     @Test
     fun estimateGrowsLinearlyWithDurationAndBitrate() {
         val settings = ExportSettings(bitrateMbps = 8, audioKbps = 192)
-        val tenSeconds = settings.estimateBytes(10_000L, hasAudio = true)
-        val twentySeconds = settings.estimateBytes(20_000L, hasAudio = true)
+        val tenSeconds = settings.estimateBytes(project(), 10_000L, hasAudio = true)
+        val twentySeconds = settings.estimateBytes(project(), 20_000L, hasAudio = true)
 
         assertEquals(tenSeconds * 2, twentySeconds)
-        assertTrue(settings.copy(bitrateMbps = 4).estimateBytes(10_000L, true) < tenSeconds)
         assertTrue(
-            settings.estimateBytes(10_000L, hasAudio = false) < tenSeconds,
+            settings.copy(bitrateMbps = 4).estimateBytes(project(), 10_000L, true) < tenSeconds,
+        )
+        assertTrue(
+            settings.estimateBytes(project(), 10_000L, hasAudio = false) < tenSeconds,
         )
     }
 
     @Test
+    fun explicitEstimateMatchesTheBitrateFormula() {
+        val settings = ExportSettings(bitrateMbps = 16, audioKbps = 128)
+        val estimate = settings.estimateBytes(project(), 5_000L, hasAudio = true)
+
+        // 16 Mbps video + 128 kbps audio for 5 s.
+        val expected = (16_000L + 128L) * 5_000L / 8L
+        assertTrue(abs(estimate - expected) <= expected * 0.05)
+        assertEquals(10_080_000L, estimate)
+    }
+
+    @Test
+    fun autoEstimateUsesTheResolvedVideoBitrate() {
+        val settings = ExportSettings(bitrateMbps = 0, audioKbps = 128)
+        val project = project()
+        val videoKbps = settings.videoBitrateKbps(project)
+        val expected = (videoKbps + 128L) * 5_000L / 8L
+
+        assertEquals(expected, settings.estimateBytes(project, 5_000L, hasAudio = true))
+    }
+
+    @Test
     fun autoBitrateUsesPixelsTimesFpsAndIsClamped() {
+        // 1920 x 1080 x 30 x 0.12 bits/s ≈ 7.5 Mbps for 1080p30.
         val auto = ExportSettings(bitrateMbps = 0, resolution = ExportResolution.P1080, fps = 30)
             .videoBitrateKbps(project(width = 1920, height = 1080))
 
-        // 1920 x 1080 x 30 x 0.09 bits/s = ~5.6 Mbps.
-        assertTrue(auto in 5_500..5_700)
+        assertTrue(auto in 6_000..10_000)
 
         val tiny = ExportSettings(bitrateMbps = 0, resolution = ExportResolution.P480, fps = 24)
             .videoBitrateKbps(project(width = 64, height = 64))
@@ -124,8 +147,15 @@ class ExportSettingsTest {
     @Test
     fun normalizationDropsUnsupportedPresetValues() {
         val normalized = ExportSettings(fps = 99, bitrateMbps = 7, audioKbps = 200).normalized()
-        assertEquals(30, normalized.fps)
+        assertEquals(0, normalized.fps)
         assertEquals(8, normalized.bitrateMbps)
         assertEquals(192, normalized.audioKbps)
+    }
+
+    @Test
+    fun defaultFrameRateFollowsTheProjectAndSixtyStaysExplicit() {
+        val project = project(fps = 30)
+        assertEquals(30, ExportSettings().effectiveFps(project))
+        assertEquals(60, ExportSettings(fps = 60).effectiveFps(project))
     }
 }

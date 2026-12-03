@@ -887,7 +887,7 @@ object TimelineJson {
                     json.optString("resolution", ExportResolution.P1080.name),
                 )
             }.getOrDefault(ExportResolution.P1080),
-            fps = json.optInt("fps", 30),
+            fps = json.optInt("fps", 0),
             codec = runCatching {
                 ExportCodec.valueOf(json.optString("codec", ExportCodec.H264.name))
             }.getOrDefault(ExportCodec.H264),

@@ -677,7 +677,11 @@ class TimelineExportPlanTest {
         assertTrue(args.contains("-map"))
         assertTrue(args.contains("[vout]"))
         assertTrue(args.containsAll(listOf("-c:v", "libx264")))
-        assertTrue(args.containsAll(listOf("-b:v", "8M")))
+        assertTrue(args.containsAll(listOf("-b:v", "8000k")))
+        assertTrue(args.containsAll(listOf("-maxrate", "8000k")))
+        assertTrue(args.containsAll(listOf("-bufsize", "16000k")))
+        assertTrue(args.containsAll(listOf("-minrate", "8000k")))
+        assertTrue(args.containsAll(listOf("-x264-params", "nal-hrd=cbr:force-cfr=1")))
         assertTrue(args.containsAll(listOf("-r", "30")))
         assertTrue(args.containsAll(listOf("-b:a", "192k")))
         assertTrue(args.containsAll(listOf("-movflags", "+faststart")))
@@ -697,8 +701,7 @@ class TimelineExportPlanTest {
         )
 
         assertTrue(args.containsAll(listOf("-c:v", "hevc")))
-        assertTrue(args.containsAll(listOf("-b:v", "8M")))
-    }
+        assertTrue(args.containsAll(listOf("-b:v", "8000k")))    }
 
     @Test
     fun p720PresetScalesTheOutputDownWithoutUpscaling() {
@@ -737,7 +740,7 @@ class TimelineExportPlanTest {
     }
 
     @Test
-    fun originalFpsOmitsTheOutputRateOption() {
+    fun originalFpsWritesTheProjectFrameRate() {
         val project = project(
             listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
         )
@@ -749,7 +752,7 @@ class TimelineExportPlanTest {
             settings = ExportSettings(fps = 0),
         )
 
-        assertTrue(!args.contains("-r"))
+        assertTrue(args.containsAll(listOf("-r", project.fps.toString())))
         // The concat chain still runs at the project frame rate.
         assertTrue(filterOf(args).contains("fps=30"))
     }

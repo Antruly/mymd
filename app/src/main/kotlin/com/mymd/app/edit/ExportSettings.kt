@@ -39,12 +39,13 @@ val EXPORT_AUDIO_OPTIONS = listOf(128, 192, 256)
 
 /**
  * One export configuration, persisted on the project and reused as the
- * default for new projects. `fps == 0` and `bitrateMbps == 0` mean "keep the
- * project fps" and "auto" respectively.
+ * default for new projects. `fps == 0` (the default, 原始) follows the
+ * project frame rate and `bitrateMbps == 0` means 自动; an explicit 24/30/60
+ * or bitrate is only written when the user picks it.
  */
 data class ExportSettings(
     val resolution: ExportResolution = ExportResolution.P1080,
-    val fps: Int = 30,
+    val fps: Int = 0,
     val codec: ExportCodec = ExportCodec.H264,
     val bitrateMbps: Int = 8,
     val audioKbps: Int = 192,
@@ -55,7 +56,8 @@ data class ExportSettings(
 
 /** Clamps loaded values to the options the sheet actually offers. */
 fun ExportSettings.normalized(): ExportSettings = copy(
-    fps = if (fps in EXPORT_FPS_OPTIONS) fps else 30,
+    // 0 is 原始: the default follows the project instead of a stale stored rate.
+    fps = if (fps in EXPORT_FPS_OPTIONS) fps else 0,
     bitrateMbps = if (bitrateMbps in EXPORT_BITRATE_OPTIONS) bitrateMbps else 8,
     audioKbps = if (audioKbps in EXPORT_AUDIO_OPTIONS) audioKbps else 192,
 )
@@ -86,14 +88,14 @@ private fun evenRound(value: Double): Int =
 
 /**
  * Encoder bitrate in kbps. An explicit [ExportSettings.bitrateMbps] wins;
- * `0` (自动) estimates from pixels x fps x 0.09 bits, clamped to 2–20 Mbps.
+ * `0` (自动) estimates from pixels x fps x 0.12 bits, clamped to 2–20 Mbps.
  * HEVC gets 70% of the H.264 estimate because it compresses better.
  */
 fun ExportSettings.videoBitrateKbps(project: Project): Int {
     if (bitrateMbps > 0) return bitrateMbps * 1000
     val (width, height) = targetSize(project.width, project.height)
     val rate = effectiveFps(project)
-    val bitsPerSecond = width.toLong() * height * rate * 0.09
+    val bitsPerSecond = width.toLong() * height * rate * 0.12
     // Clamp the H.264 baseline first, then take HEVC's share, so the codec
     // ratio (~70%) holds even for 4K projects that hit the 20 Mbps ceiling.
     val baseMbps = (bitsPerSecond / 1_000_000.0).coerceIn(MIN_AUTO_MBPS, MAX_AUTO_MBPS)
@@ -101,19 +103,29 @@ fun ExportSettings.videoBitrateKbps(project: Project): Int {
     return (baseMbps * codecFactor * 1000).roundToInt()
 }
 
+/** Total encoder bitrate (video + audio) the settings ask the file to hit. */
+fun ExportSettings.expectedBitrateKbps(project: Project, hasAudio: Boolean): Int =
+    videoBitrateKbps(project) + if (hasAudio) audioKbps else 0
+
 /**
- * Rough output size in bytes: (video + audio bitrate) x duration. Auto
- * bitrate without a project falls back to the default 8 Mbps; the sheet
- * passes the resolved [videoBitrateKbps] instead when it has a project.
+ * Rough output size in bytes at the *effective* bitrate: an explicit preset
+ * or the auto estimate [videoBitrateKbps] resolves for this project, plus the
+ * audio track. This is the number the sheet shows and the result page
+ * compares with the finished file.
  */
-fun ExportSettings.estimateBytes(durationMs: Long, hasAudio: Boolean): Long {
+fun ExportSettings.estimateBytes(
+    project: Project,
+    durationMs: Long,
+    hasAudio: Boolean,
+): Long {
     if (durationMs <= 0L) return 0L
-    val videoKbps = if (bitrateMbps > 0) bitrateMbps * 1000 else DEFAULT_AUTO_KBPS
-    val totalKbps = videoKbps.toLong() + if (hasAudio) audioKbps.toLong() else 0L
+    val totalKbps = expectedBitrateKbps(project, hasAudio).toLong()
     // kbps * ms / 8 == bytes.
     return totalKbps * durationMs / 8L
 }
 
+/** Deviation between an actual average kbps and [target] that warrants a warning. */
+const val BITRATE_WARN_FRACTION = 0.30
+
 private const val MIN_AUTO_MBPS = 2.0
 private const val MAX_AUTO_MBPS = 20.0
-private const val DEFAULT_AUTO_KBPS = 8_000

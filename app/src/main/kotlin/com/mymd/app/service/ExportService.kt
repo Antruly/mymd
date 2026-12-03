@@ -245,7 +245,7 @@ class ExportService : Service() {
                 ExportResolution.entries.toTypedArray(),
                 ExportResolution.P1080,
             ),
-            fps = intent.getIntExtra(EXTRA_FPS, 30),
+            fps = intent.getIntExtra(EXTRA_FPS, 0),
             codec = enumOf(
                 intent.getStringExtra(EXTRA_CODEC),
                 ExportCodec.entries.toTypedArray(),

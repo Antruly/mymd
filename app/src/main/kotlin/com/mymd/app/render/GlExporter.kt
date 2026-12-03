@@ -6,14 +6,19 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
 import android.view.Surface
 import com.mymd.app.data.AppDirs
+import com.mymd.app.edit.BITRATE_WARN_FRACTION
+import com.mymd.app.edit.ExportProbe
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.effectiveFps
+import com.mymd.app.edit.estimateBytes
+import com.mymd.app.edit.expectedBitrateKbps
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateKbps
 import com.mymd.app.model.Project
@@ -22,6 +27,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
@@ -77,6 +83,8 @@ class GlExporter {
 
         val (width, height) = settings.targetSize(project.width, project.height)
         val fps = settings.effectiveFps(project)
+        // One value drives KEY_BIT_RATE, the encoder mode and the result check.
+        val videoKbps = settings.videoBitrateKbps(project)
         val frameCount = ceil(durationMs / 1000.0 * fps).toInt().coerceAtLeast(1)
         val stamp = System.currentTimeMillis()
         val output = uniqueOutput(outputDir, settings.name, project.name, stamp)
@@ -112,7 +120,11 @@ class GlExporter {
                     MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
                 )
-                setInteger(MediaFormat.KEY_BIT_RATE, settings.videoBitrateKbps(project))
+                setInteger(MediaFormat.KEY_BIT_RATE, videoKbps)
+                // Without an explicit mode many encoders default to a quality
+                // mode and ignore KEY_BIT_RATE (issue #21b). Prefer CBR, then
+                // VBR, matching what this encoder advertises.
+                bitrateModeFor(mime)?.let { setInteger(MediaFormat.KEY_BITRATE_MODE, it) }
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
@@ -182,8 +194,32 @@ class GlExporter {
                 // index at the end. Recorded for diagnosis.
                 Log.w(TAG, "faststart relocation skipped for ${output.name}")
             }
+            // Read the average bitrate back from the container: the encoder's
+            // requested format is not a promise (issue #21b). A deviation over
+            // 30% is logged here and surfaced on the result page.
+            val actualKbps = ExportProbe.averageBitrateKbps(output)
+            val expectedKbps = settings.expectedBitrateKbps(project, hasAudio = audio != null)
+            val estimate = settings.estimateBytes(project, durationMs, hasAudio = audio != null)
+            if (expectedKbps > 0 && actualKbps > 0 &&
+                abs(actualKbps - expectedKbps) > expectedKbps * BITRATE_WARN_FRACTION
+            ) {
+                Log.w(
+                    TAG,
+                    "bitrate off target: requested ${expectedKbps}k " +
+                        "actual ${actualKbps}k (${output.name})",
+                )
+            }
             emitter.emit(1f, "导出完成")
-            return TimelineExportResult(true, output, null, width, height)
+            return TimelineExportResult(
+                ok = true,
+                file = output,
+                error = null,
+                width = width,
+                height = height,
+                expectedKbps = expectedKbps,
+                actualKbps = actualKbps,
+                estimatedBytes = estimate,
+            )
         } catch (t: Throwable) {
             val cancelledNow = cancelled || t is ExportCancelledException
             Log.w(TAG, "export failed: ${t.message}", t)
@@ -211,6 +247,32 @@ class GlExporter {
     }
 
     // ---- internals -----------------------------------------------------------
+
+    /**
+     * Bitrate mode the encoder advertises for [mime]. CBR tracks the requested
+     * average most closely; VBR is the fallback when the codec lacks CBR.
+     * Null leaves the platform default untouched.
+     */
+    private fun bitrateModeFor(mime: String): Int? {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        for (info in list.codecInfos) {
+            if (!info.isEncoder) continue
+            if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+            val capabilities = runCatching {
+                info.getCapabilitiesForType(mime).encoderCapabilities
+            }.getOrNull() ?: continue
+            return when {
+                capabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                capabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                else -> null
+            }.also { Log.i(TAG, "encoder $mime bitrate mode=${it ?: "default"}") }
+        }
+        return null
+    }
 
     private fun checkCancelled() {
         if (cancelled) throw ExportCancelledException()

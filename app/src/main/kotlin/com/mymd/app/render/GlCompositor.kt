@@ -1,11 +1,13 @@
 package com.mymd.app.render
 
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLUtils
 import android.os.Handler
@@ -34,6 +36,10 @@ import java.util.concurrent.atomic.AtomicReference
  * their numeric id across EGL context loss: the same name is re-bound and the
  * retained [Bitmap] re-uploaded after the context is rebuilt, so callers never
  * have to re-map layer texture ids.
+ *
+ * Video decoding feeds [ExternalTexture]s: a [SurfaceTexture] attached to an
+ * OES texture in this context. Those are likewise detached and re-attached
+ * across context loss, so a [TrackDecoder]'s output surface keeps working.
  */
 class GlCompositor(private val output: Surface) {
 
@@ -42,13 +48,34 @@ class GlCompositor(private val output: Surface) {
         val textureId: Int
         val matrix: FloatArray
         val alpha: Float
+        /** True for [ExternalTexture] ids, false for [upload]ed bitmap ids. */
+        val external: Boolean get() = false
+        /** SurfaceTexture transform (column-major); ignored by bitmap layers. */
+        val texMatrix: FloatArray? get() = null
     }
+
+    /** A video texture fed by a decoder; release it with [releaseExternalTexture]. */
+    class ExternalTexture internal constructor(
+        /** Handle passed to [Layer.textureId] and [releaseExternalTexture]. */
+        val handle: Int,
+        val surfaceTexture: SurfaceTexture,
+    )
 
     private class LayerSnapshot(
         override val textureId: Int,
         override val matrix: FloatArray,
         override val alpha: Float,
+        override val external: Boolean,
+        override val texMatrix: FloatArray?,
     ) : Layer
+
+    private class ExternalEntry(
+        val handle: Int,
+        val surfaceTexture: SurfaceTexture,
+    ) {
+        /** GL name in the current context, 0 while the context is gone. */
+        var glName: Int = 0
+    }
 
     private class FrameRequest(val layers: List<Layer>, val timeMs: Long)
 
@@ -71,6 +98,13 @@ class GlCompositor(private val output: Surface) {
     private var mvpLocation = -1
     private var tintLocation = -1
     private var textureLocation = -1
+    private var texMatrixLocation = -1
+
+    private var externalProgram = 0
+    private var externalMvpLocation = -1
+    private var externalTintLocation = -1
+    private var externalTextureLocation = -1
+    private var externalTexMatrixLocation = -1
 
     private var viewportWidth = 0
     private var viewportHeight = 0
@@ -78,6 +112,10 @@ class GlCompositor(private val output: Surface) {
     /** Bitmaps backing uploaded textures, kept so a lost context can be rebuilt. */
     private val uploaded = LinkedHashMap<Int, Bitmap>()
     private var nextTextureId = 1
+
+    /** Video textures by handle; their GL names are context-local. */
+    private val externalTextures = LinkedHashMap<Int, ExternalEntry>()
+    private var nextExternalHandle = 1
 
     // -------------------------------------------------------------------------
 
@@ -105,7 +143,13 @@ class GlCompositor(private val output: Surface) {
         if (stopped.get()) return
         // Copy matrices now: callers are free to mutate or reuse their arrays.
         val snapshot = layers.map {
-            LayerSnapshot(it.textureId, it.matrix.copyOf(), it.alpha)
+            LayerSnapshot(
+                textureId = it.textureId,
+                matrix = it.matrix.copyOf(),
+                alpha = it.alpha,
+                external = it.external,
+                texMatrix = it.texMatrix?.copyOf(),
+            )
         }
         pendingFrame.set(FrameRequest(snapshot, timeMs))
         if (frameQueued.compareAndSet(false, true)) {
@@ -138,6 +182,51 @@ class GlCompositor(private val output: Surface) {
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
             -1
+        }
+    }
+
+    /**
+     * Creates an OES texture bound to a fresh [SurfaceTexture] on the GL
+     * thread. Feed the returned texture to a video decoder and draw layers
+     * with `external = true`. Blocks until the texture exists.
+     *
+     * Returns null when the compositor is stopped or the context cannot be
+     * created. Every successful call must be paired with
+     * [releaseExternalTexture].
+     */
+    fun createExternalTexture(): ExternalTexture? {
+        if (stopped.get()) return null
+        if (Looper.myLooper() == thread.looper) return createExternalTextureOnGlThread()
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<ExternalTexture?>(null)
+        val posted = handler.post {
+            result.set(createExternalTextureOnGlThread())
+            latch.countDown()
+        }
+        if (!posted) return null
+        return try {
+            if (latch.await(5, TimeUnit.SECONDS)) result.get() else null
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        }
+    }
+
+    /**
+     * Detaches and frees a texture from [createExternalTexture]. Does nothing
+     * for unknown handles or after [stop] (the context teardown already
+     * detached it). Idempotent.
+     */
+    fun releaseExternalTexture(handle: Int) {
+        val posted = handler.post {
+            val entry = externalTextures.remove(handle) ?: return@post
+            releaseExternalEntry(entry)
+        }
+        if (!posted) {
+            // The render thread is gone; the SurfaceTexture can still be freed.
+            externalTextures.remove(handle)?.surfaceTexture?.let {
+                runCatching { it.release() }
+            }
         }
     }
 
@@ -208,21 +297,63 @@ class GlCompositor(private val output: Surface) {
             GLES30.GL_ONE_MINUS_SRC_ALPHA,
         )
 
-        GLES30.glUseProgram(program)
         GLES30.glBindVertexArray(vao)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glUniform1i(textureLocation, 0)
 
+        // Pull the latest decoder frame into every OES texture, even for layers
+        // this frame does not draw, so stale frames cannot queue up.
+        externalTextures.values.forEach { entry ->
+            if (entry.glName == 0) return@forEach
+            try {
+                entry.surfaceTexture.updateTexImage()
+            } catch (t: Throwable) {
+                Log.w(TAG, "updateTexImage failed: ${t.message}")
+            }
+        }
+
+        var activeProgram = -1
         frame.layers.forEach { layer ->
-            if (layer.textureId <= 0 || layer.matrix.size != 16) return@forEach
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
-            GLES30.glUniform4f(tintLocation, 1f, 1f, 1f, layer.alpha.coerceIn(0f, 1f))
-            GLES30.glUniformMatrix4fv(mvpLocation, 1, false, layer.matrix, 0)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            if (layer.external) {
+                val entry = externalTextures[layer.textureId] ?: return@forEach
+                if (entry.glName == 0 || layer.matrix.size != 16) return@forEach
+                if (activeProgram != externalProgram) {
+                    GLES30.glUseProgram(externalProgram)
+                    GLES30.glUniform1i(externalTextureLocation, 0)
+                    activeProgram = externalProgram
+                }
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, entry.glName)
+                GLES30.glUniform4f(
+                    externalTintLocation, 1f, 1f, 1f, layer.alpha.coerceIn(0f, 1f),
+                )
+                GLES30.glUniformMatrix4fv(
+                    externalMvpLocation, 1, false, layer.matrix, 0,
+                )
+                // Our quad has v=0 on its top edge (bitmap convention); the
+                // SurfaceTexture matrix expects the opposite, so compose with
+                // a vertical flip.
+                val st = layer.texMatrix ?: IDENTITY
+                GLES30.glUniformMatrix4fv(
+                    externalTexMatrixLocation, 1, false, GlMatrix.multiply(st, FLIP_V), 0,
+                )
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            } else {
+                if (layer.textureId <= 0 || layer.matrix.size != 16) return@forEach
+                if (activeProgram != program) {
+                    GLES30.glUseProgram(program)
+                    GLES30.glUniform1i(textureLocation, 0)
+                    activeProgram = program
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
+                GLES30.glUniform4f(tintLocation, 1f, 1f, 1f, layer.alpha.coerceIn(0f, 1f))
+                GLES30.glUniformMatrix4fv(mvpLocation, 1, false, layer.matrix, 0)
+                GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, IDENTITY, 0)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            }
         }
 
         GLES30.glBindVertexArray(0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
         if (logGlErrors("draw")) {
             // A lost context cannot be recovered in place; drop it and let the
             // next frame rebuild the EGL state and re-upload the textures.
@@ -344,7 +475,7 @@ class GlCompositor(private val output: Surface) {
         }
         EGL14.eglSwapInterval(display, 1)
 
-        if (!buildProgram()) {
+        if (!buildPrograms()) {
             teardownEgl()
             return false
         }
@@ -355,12 +486,15 @@ class GlCompositor(private val output: Surface) {
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         // The old context's texture objects died with it; re-upload everything.
         uploaded.forEach { (id, bitmap) -> uploadTexture(id, bitmap) }
+        externalTextures.values.forEach { attachExternal(it) }
         Log.i(TAG, "EGL ready ${viewportWidth}x$viewportHeight")
         return true
     }
 
     private fun teardownEgl() {
         if (display != EGL14.EGL_NO_DISPLAY) {
+            // SurfaceTextures must detach while the context is still current.
+            externalTextures.values.forEach { detachExternal(it) }
             EGL14.eglMakeCurrent(
                 display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
             )
@@ -376,50 +510,59 @@ class GlCompositor(private val output: Surface) {
         context = EGL14.EGL_NO_CONTEXT
         display = EGL14.EGL_NO_DISPLAY
         program = 0
+        externalProgram = 0
         vao = 0
         vbo = 0
         mvpLocation = -1
         tintLocation = -1
         textureLocation = -1
+        texMatrixLocation = -1
+        externalMvpLocation = -1
+        externalTintLocation = -1
+        externalTextureLocation = -1
+        externalTexMatrixLocation = -1
     }
 
     private fun releaseGl() {
         if (display != EGL14.EGL_NO_DISPLAY) {
             if (program != 0) GLES30.glDeleteProgram(program)
+            if (externalProgram != 0) GLES30.glDeleteProgram(externalProgram)
             if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             if (vbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
         }
+        // The compositor owns these textures; free them with the context. A
+        // caller that already released its handle finds the map empty.
+        externalTextures.values.forEach { entry ->
+            detachExternal(entry)
+            runCatching { entry.surfaceTexture.release() }
+        }
+        externalTextures.clear()
         teardownEgl()
         uploaded.clear()
     }
 
     // ---- shaders / geometry --------------------------------------------------
 
-    private fun buildProgram(): Boolean {
-        val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
-        if (vertexShader == 0) return false
-        val fragmentShader = compileShader(GLES30.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-        if (fragmentShader == 0) {
-            GLES30.glDeleteShader(vertexShader)
+    private fun buildPrograms(): Boolean {
+        val bitmapProgram = linkProgram(FRAGMENT_SHADER)
+        if (bitmapProgram == 0) return false
+        program = bitmapProgram
+        mvpLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMvp")
+        tintLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTint")
+        textureLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTex")
+        texMatrixLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTexMat")
+
+        val videoProgram = linkProgram(EXTERNAL_FRAGMENT_SHADER)
+        if (videoProgram == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            program = 0
             return false
         }
-        val created = GLES30.glCreateProgram()
-        GLES30.glAttachShader(created, vertexShader)
-        GLES30.glAttachShader(created, fragmentShader)
-        GLES30.glLinkProgram(created)
-        val status = IntArray(1)
-        GLES30.glGetProgramiv(created, GLES30.GL_LINK_STATUS, status, 0)
-        GLES30.glDeleteShader(vertexShader)
-        GLES30.glDeleteShader(fragmentShader)
-        if (status[0] == 0) {
-            Log.e(TAG, "program link failed: ${GLES30.glGetProgramInfoLog(created)}")
-            GLES30.glDeleteProgram(created)
-            return false
-        }
-        program = created
-        mvpLocation = GLES30.glGetUniformLocation(program, "uMvp")
-        tintLocation = GLES30.glGetUniformLocation(program, "uTint")
-        textureLocation = GLES30.glGetUniformLocation(program, "uTex")
+        externalProgram = videoProgram
+        externalMvpLocation = GLES30.glGetUniformLocation(videoProgram, "uMvp")
+        externalTintLocation = GLES30.glGetUniformLocation(videoProgram, "uTint")
+        externalTextureLocation = GLES30.glGetUniformLocation(videoProgram, "uTex")
+        externalTexMatrixLocation = GLES30.glGetUniformLocation(videoProgram, "uTexMat")
 
         val data = floatArrayOf(
             -1f, -1f, 0f, 1f,
@@ -454,8 +597,33 @@ class GlCompositor(private val output: Surface) {
         )
         GLES30.glBindVertexArray(0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-        logGlErrors("buildProgram")
+        logGlErrors("buildPrograms")
         return true
+    }
+
+    /** Compiles [VERTEX_SHADER] plus [fragmentSource] and links them. */
+    private fun linkProgram(fragmentSource: String): Int {
+        val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+        if (vertexShader == 0) return 0
+        val fragmentShader = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource)
+        if (fragmentShader == 0) {
+            GLES30.glDeleteShader(vertexShader)
+            return 0
+        }
+        val created = GLES30.glCreateProgram()
+        GLES30.glAttachShader(created, vertexShader)
+        GLES30.glAttachShader(created, fragmentShader)
+        GLES30.glLinkProgram(created)
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(created, GLES30.GL_LINK_STATUS, status, 0)
+        GLES30.glDeleteShader(vertexShader)
+        GLES30.glDeleteShader(fragmentShader)
+        if (status[0] == 0) {
+            Log.e(TAG, "program link failed: ${GLES30.glGetProgramInfoLog(created)}")
+            GLES30.glDeleteProgram(created)
+            return 0
+        }
+        return created
     }
 
     private fun compileShader(type: Int, source: String): Int {
@@ -509,6 +677,75 @@ class GlCompositor(private val output: Surface) {
         return ok
     }
 
+    private fun createExternalTextureOnGlThread(): ExternalTexture? {
+        if (stopped.get() || !ensureEgl()) return null
+        val handle = nextExternalHandle++
+        val entry = ExternalEntry(handle, SurfaceTexture(false))
+        externalTextures[handle] = entry
+        if (!attachExternal(entry)) {
+            externalTextures.remove(handle)
+            runCatching { entry.surfaceTexture.release() }
+            return null
+        }
+        return ExternalTexture(handle, entry.surfaceTexture)
+    }
+
+    /** Creates the GL texture name and attaches [entry]'s SurfaceTexture to it. */
+    private fun attachExternal(entry: ExternalEntry): Boolean {
+        if (display == EGL14.EGL_NO_DISPLAY) return false
+        val names = IntArray(1)
+        GLES30.glGenTextures(1, names, 0)
+        val name = names[0]
+        if (name == 0) return false
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, name)
+        GLES30.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES30.GL_TEXTURE_MIN_FILTER,
+            GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES30.GL_TEXTURE_MAG_FILTER,
+            GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES30.GL_TEXTURE_WRAP_S,
+            GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES30.GL_TEXTURE_WRAP_T,
+            GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        return try {
+            entry.surfaceTexture.attachToGLContext(name)
+            entry.glName = name
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "attachToGLContext failed: ${t.message}")
+            GLES30.glDeleteTextures(1, intArrayOf(name), 0)
+            false
+        }
+    }
+
+    /** Detaches [entry] while the current EGL context is alive, then frees it. */
+    private fun detachExternal(entry: ExternalEntry) {
+        if (entry.glName == 0) return
+        runCatching { entry.surfaceTexture.detachFromGLContext() }
+            .onFailure { Log.w(TAG, "detachFromGLContext failed: ${it.message}") }
+        if (display != EGL14.EGL_NO_DISPLAY) {
+            GLES30.glDeleteTextures(1, intArrayOf(entry.glName), 0)
+        }
+        entry.glName = 0
+    }
+
+    private fun releaseExternalEntry(entry: ExternalEntry) {
+        detachExternal(entry)
+        runCatching { entry.surfaceTexture.release() }
+    }
+
     // ---- helpers -------------------------------------------------------------
 
     private fun querySurfaceWidth(): Int = querySurface(EGL14.EGL_WIDTH)
@@ -552,16 +789,18 @@ class GlCompositor(private val output: Surface) {
         const val GL_CONTEXT_LOST = 0x0507
 
         // GLSL ES 3.00. The vertex quad spans NDC and carries UVs with v=0 at
-        // the bitmap's first row, so Android bitmaps appear upright.
+        // the bitmap's first row, so Android bitmaps appear upright. Video
+        // layers flip v in uTexMat to match SurfaceTexture's convention.
         val VERTEX_SHADER = """
             #version 300 es
             layout(location = 0) in vec2 aPosition;
             layout(location = 1) in vec2 aTexCoord;
             uniform mat4 uMvp;
+            uniform mat4 uTexMat;
             out vec2 vTexCoord;
             void main() {
                 gl_Position = uMvp * vec4(aPosition, 0.0, 1.0);
-                vTexCoord = aTexCoord;
+                vTexCoord = (uTexMat * vec4(aTexCoord, 0.0, 1.0)).xy;
             }
         """.trimIndent()
 
@@ -576,5 +815,28 @@ class GlCompositor(private val output: Surface) {
                 fragColor = texture(uTex, vTexCoord) * uTint;
             }
         """.trimIndent()
+
+        val EXTERNAL_FRAGMENT_SHADER = """
+            #version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision mediump float;
+            uniform samplerExternalOES uTex;
+            uniform vec4 uTint;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+            void main() {
+                fragColor = texture(uTex, vTexCoord) * uTint;
+            }
+        """.trimIndent()
+
+        /** Flip v so the quad's top-upright UVs match SurfaceTexture's origin. */
+        val FLIP_V = floatArrayOf(
+            1f, 0f, 0f, 0f,
+            0f, -1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 1f, 0f, 1f,
+        )
+
+        val IDENTITY: FloatArray = GlMatrix.identity()
     }
 }

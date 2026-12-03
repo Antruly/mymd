@@ -66,9 +66,9 @@ class VaultCryptoTest {
         assertEquals(0x01, header.version)
         assertEquals(VaultCrypto.DEFAULT_CHUNK_SIZE, header.chunkSize)
         assertEquals(plain.size.toLong(), header.plainSize)
-        assertEquals(100L + header.metaLen, header.dataOffset)
+        assertEquals(88L + header.metaLen, header.dataOffset)
         assertEquals(3, header.chunkCount)
-        assertEquals(100L + header.metaLen + plain.size + 3L * 16L, blob.length())
+        assertEquals(88L + header.metaLen + plain.size + 3L * 16L, blob.length())
 
         VaultReader(blob, kekFor()).use { reader ->
             assertEquals(meta, reader.meta)
@@ -136,12 +136,12 @@ class VaultCryptoTest {
         for (i in 0 until 4) metaLen = metaLen or ((bytes[16 + i].toInt() and 0xFF) shl (8 * i))
         assertEquals(header.metaLen, metaLen)
 
-        // nonceBase at 20; meta nonce at 88 is nonceBase + 0xFFFFFFFE (big-endian).
+        // nonceBase at 20; meta nonce at 76 is nonceBase + 0xFFFFFFFE (big-endian).
         assertArrayEquals(header.nonceBase, bytes.copyOfRange(20, 28))
-        assertArrayEquals(header.nonceBase, bytes.copyOfRange(88, 96))
-        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFE.toByte()), bytes.copyOfRange(96, 100))
-        assertEquals(100L + metaLen, header.dataOffset)
-        assertEquals(100 + metaLen + plain.size + 16, bytes.size)
+        assertArrayEquals(header.nonceBase, bytes.copyOfRange(76, 84))
+        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFE.toByte()), bytes.copyOfRange(84, 88))
+        assertEquals(88L + metaLen, header.dataOffset)
+        assertEquals(88 + metaLen + plain.size + 16, bytes.size)
     }
 
     @Test

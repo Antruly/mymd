@@ -35,10 +35,10 @@ class CorruptVaultException(message: String = "vault blob is corrupt") : Excepti
  *  8  plainSize u64
  * 16  metaLen u32
  * 20  nonceBase (8 bytes)
- * 28  wrappedKey (32-byte fileKey + 16-byte GCM tag)
- * 88  metaNonce (nonceBase + 0xFFFFFFFE)
- * 100 metaCipher (metaLen bytes, includes 16-byte tag)
- * 100+metaLen data chunks
+ * 28  wrappedKey (32-byte fileKey + 16-byte GCM tag = 48)
+ * 76  metaNonce (12 bytes, nonceBase + 0xFFFFFFFE, stored for sanity checks)
+ * 88  metaCipher (metaLen bytes, includes 16-byte tag)
+ * 88+metaLen data chunks
  */
 data class BlobHeader(
     val version: Int,
@@ -64,8 +64,8 @@ object VaultCrypto {
 
     private const val MAGIC_SIZE = 4
     private const val VERSION = 0x01
-    private const val FIXED_PREFIX = 100
-    private const val WRAPPED_KEY_FIELD = 60
+    private const val FIXED_PREFIX = 88
+    private const val WRAPPED_KEY_FIELD = 48
     private const val FILE_KEY_SIZE = 32
     private const val TAG_SIZE = 16
     private const val NONCE_SIZE = 12
@@ -156,7 +156,6 @@ object VaultCrypto {
         }
         val wrappedKey = gcmEncrypt(kek, nonce(nonceBase, KEY_NONCE_INDEX), AAD_KEY, fileKey)
         check(wrappedKey.size == FILE_KEY_SIZE + TAG_SIZE)
-        // The field is 60 bytes per SPEC; the GCM output is 48, the rest stays zero.
 
         val header = ByteArray(FIXED_PREFIX)
         MAGIC.copyInto(header, 0)
@@ -167,7 +166,7 @@ object VaultCrypto {
         putU32(header, 16, metaCipher.size)
         nonceBase.copyInto(header, 20)
         wrappedKey.copyInto(header, 28)
-        nonce(nonceBase, META_NONCE_INDEX).copyInto(header, 88)
+        nonce(nonceBase, META_NONCE_INDEX).copyInto(header, 76)
 
         var out: OutputStream? = null
         try {
@@ -229,9 +228,9 @@ object VaultCrypto {
         if (metaLen < TAG_SIZE || metaLen > MAX_META_LEN) throw CorruptVaultException()
 
         val nonceBase = head.copyOfRange(20, 28)
-        val wrappedKey = head.copyOfRange(28, 88)
+        val wrappedKey = head.copyOfRange(28, 76)
         if (wrappedKey.size != WRAPPED_KEY_FIELD) throw CorruptVaultException()
-        val storedMetaNonce = head.copyOfRange(88, 100)
+        val storedMetaNonce = head.copyOfRange(76, 88)
         if (!nonceMatches(storedMetaNonce, nonce(nonceBase, META_NONCE_INDEX))) throw CorruptVaultException()
 
         val dataOffset = FIXED_PREFIX.toLong() + metaLen

@@ -79,14 +79,14 @@ data class VaultEntry(
 | 8 | 8 | plainSize u64 |
 | 16 | 4 | metaLen u32 |
 | 20 | 8 | nonceBase（8 字节随机，所有 nonce 的前 8 字节）|
-| 28 | 60 | wrappedKey = GCM(nonceBase‖0xFFFFFFFF, key=kek, plain=fileKey32) 的 密文32+tag16 |
-| 88 | 12 | metaNonce = nonceBase‖0x00000000…? 见下 |
-| 100 | metaLen | metaCipher（含 16 字节 GCM tag）|
-| 100+metaLen | ... | 数据块：chunk_i = GCM(nonceBase‖(i+1) as u32 BE), plain=min(chunkSize, remaining)，每块 密文+tag16 |
+| 28 | 48 | wrappedKey = GCM(nonceBase‖0xFFFFFFFF, key=kek, plain=fileKey32)：密文 32 + tag 16 |
+| 76 | 12 | metaNonce（= nonceBase‖0xFFFFFFFE，冗余存放便于校验）|
+| 88 | metaLen | metaCipher（含 16 字节 GCM tag）|
+| 88+metaLen | ... | 数据块：chunk_i = GCM(nonceBase‖(i+1) as u32 BE), plain=min(chunkSize, remaining)，每块 密文+tag16 |
 
 - 所有 nonce = 8 字节 nonceBase + 4 字节 BE 序号：`0xFFFFFFFF` = wrappedKey，`0xFFFFFFFE` = meta，数据块从 `0` 开始。
 - 数据块 AAD = `"MYMD" + version + chunkIndex(u32 BE)`（防止重排/截断）。
-- chunkSize 默认 1 MiB（1048576），u16 字段以 KiB 存储，故上限 65535 KiB。
+- chunkSize 默认 1 MiB（1048576），u16 字段以 KiB 存储，故上限 65535 KiB。固定头 **88 字节**。
 - meta 明文 = JSON UTF-8：`{"name":"原始文件名","mime":"video/mp4","addedAt":1733000000}`。meta 必须加密。
 - 明文 sha256：可选，不做。整块 GCM 已保证完整性。
 

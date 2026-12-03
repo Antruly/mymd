@@ -221,23 +221,6 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     color = Palette.Ink,
                 )
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = { state.go(Screen.Vault) }) {
-                    BadgedBox(
-                        badge = {
-                            if (vaultCount > 0) {
-                                Badge(containerColor = Palette.Accent, contentColor = Palette.OnAccent) {
-                                    Text("$vaultCount")
-                                }
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Lock,
-                            contentDescription = "保险箱",
-                            tint = Palette.Ink,
-                        )
-                    }
-                }
                 IconButton(onClick = { state.go(Screen.Settings) }) {
                     Icon(
                         imageVector = Icons.Filled.Settings,
@@ -293,15 +276,6 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                         title = "音频",
                         subtitle = summary(counts[MediaKind.AUDIO]),
                         onClick = { state.go(Screen.Folder(MediaKind.AUDIO)) },
-                    )
-                }
-                item {
-                    FolderRow(
-                        icon = Icons.Filled.Lock,
-                        tint = Palette.Vault,
-                        title = "保险箱",
-                        subtitle = "$vaultCount 个 · 已加密",
-                        onClick = { state.go(Screen.Vault) },
                     )
                 }
                 item {

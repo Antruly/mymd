@@ -16,11 +16,13 @@ import com.mymd.app.edit.BITRATE_WARN_FRACTION
 import com.mymd.app.edit.ExportProbe
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.TimelineExportResult
+import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.effectiveFps
 import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.expectedBitrateKbps
+import com.mymd.app.edit.missedBitrate
 import com.mymd.app.edit.targetSize
-import com.mymd.app.edit.videoBitrateKbps
+import com.mymd.app.edit.videoBitrateBps
 import com.mymd.app.model.Project
 import com.mymd.app.model.effectiveDurationMs
 import java.io.File
@@ -45,7 +47,14 @@ import kotlin.math.ceil
  * be called from any thread and deletes the partial output through the
  * export loop's `finally`.
  */
-class GlExporter {
+class GlExporter(
+    /**
+     * Compatibility pipeline used when MediaCodec cannot hit an explicit
+     * preset (VBR-only encoders). Kept injectable so the fallback decision can
+     * be tested without an encoder.
+     */
+    private val compatibilityExporter: TimelineExporter = TimelineExporter(),
+) {
 
     /** Progress sink; [fraction] is 0..1 and [label] is Chinese UI copy. */
     fun interface ProgressCallback {
@@ -71,20 +80,43 @@ class GlExporter {
         if (running) return TimelineExportResult(false, null, "导出正在进行")
         running = true
         cancelled = false
+        // The preview must close its decoders before this pass opens its own:
+        // two preview + two export decoders exceed the device's four-instance
+        // cap (issue #12c). Claim first so the preview sees it on its next
+        // frame, then wait for it to finish releasing.
+        if (!RenderArbiter.beginExport()) {
+            running = false
+            return TimelineExportResult(false, null, "导出正在进行")
+        }
         val durationMs = project.effectiveDurationMs()
         if (durationMs <= 0L) {
+            RenderArbiter.endExport()
             running = false
             return TimelineExportResult(false, null, "先添加至少一个视频片段")
         }
         if (!outputDir.isDirectory && !outputDir.mkdirs()) {
+            RenderArbiter.endExport()
             running = false
             return TimelineExportResult(false, null, "导出失败，请重试")
+        }
+        // A process killed mid-export (OOM, codec crash) cannot run the
+        // `finally` that deletes the partial file, so a zero-byte .mp4 can
+        // survive an older session. No export can be producing one right now
+        // (the `running` guard is per process and this is the entry point), so
+        // they are all stale (issue #12c).
+        runCatching {
+            RenderArbiter.stalePartialExports(outputDir).forEach { stale -> stale.delete() }
+        }
+        if (!RenderArbiter.awaitPreviewRelease(PREVIEW_RELEASE_WAIT_MS)) {
+            Log.w(TAG, "preview still holds ${RenderArbiter.previewOpenSlots()} decoders")
         }
 
         val (width, height) = settings.targetSize(project.width, project.height)
         val fps = settings.effectiveFps(project)
         // One value drives KEY_BIT_RATE, the encoder mode and the result check.
-        val videoKbps = settings.videoBitrateKbps(project)
+        // MediaFormat takes bits per second; the preset is in kbps (issue #12c).
+        val videoBps = settings.videoBitrateBps(project)
+        val videoKbps = videoBps / 1000
         val frameCount = ceil(durationMs / 1000.0 * fps).toInt().coerceAtLeast(1)
         val stamp = System.currentTimeMillis()
         val output = uniqueOutput(outputDir, settings.name, project.name, stamp)
@@ -102,6 +134,11 @@ class GlExporter {
         val emitter = ProgressEmitter(onProgress)
         try {
             emitter.emit(0f, "正在混合音频")
+            Log.i(
+                TAG,
+                "export start ${output.name} ${width}x$height@$fps " +
+                    "bps=$videoBps (${videoKbps}kbps) codec=${settings.codec.mime}",
+            )
             val audio = AudioExport.encode(
                 project = project,
                 durationMs = durationMs,
@@ -115,21 +152,26 @@ class GlExporter {
             checkCancelled()
 
             val mime = settings.codec.mime
+            // Create the encoder first so the bitrate mode is probed from the
+            // codec that will actually encode. Querying the list by MIME can
+            // return a different encoder than createEncoderByType picks; its
+            // unsupported mode is then silently dropped or fails configure.
+            val created = MediaCodec.createEncoderByType(mime)
+            encoder = created
+            val mode = bitrateModeFor(created.name, mime)
             val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(
                     MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
                 )
-                setInteger(MediaFormat.KEY_BIT_RATE, videoKbps)
+                setInteger(MediaFormat.KEY_BIT_RATE, videoBps)
                 // Without an explicit mode many encoders default to a quality
                 // mode and ignore KEY_BIT_RATE (issue #21b). Prefer CBR, then
                 // VBR, matching what this encoder advertises.
-                bitrateModeFor(mime)?.let { setInteger(MediaFormat.KEY_BITRATE_MODE, it) }
+                mode?.let { setInteger(MediaFormat.KEY_BITRATE_MODE, it) }
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            val created = MediaCodec.createEncoderByType(mime)
-            encoder = created
             created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = created.createInputSurface()
             inputSurface = surface
@@ -209,6 +251,50 @@ class GlExporter {
                         "actual ${actualKbps}k (${output.name})",
                 )
             }
+            // A MediaCodec encoder that only offers VBR can undershoot an
+            // explicit preset badly on static content, even though
+            // KEY_BIT_RATE was correct. Run the compatibility pipeline instead
+            // of handing the user a file at half the requested rate (#12c).
+            // Only single-track projects can fall back: TimelineExportPlan
+            // builds one concat chain and cannot composite a PIP track.
+            val canFallBack = RenderTimeline.visibleTracks(project).size <= 1
+            if (canFallBack && settings.missedBitrate(expectedKbps, actualKbps)) {
+                Log.w(
+                    TAG,
+                    "falling back to ffmpeg: ${actualKbps}k of ${expectedKbps}k requested",
+                )
+                // Give the codecs and GL context back before the compatibility
+                // pass starts; the finally block then sees them already gone.
+                pipeline?.release()
+                pipeline = null
+                compositor?.stop()
+                compositor = null
+                runCatching { inputSurface?.release() }
+                inputSurface = null
+                runCatching { encoder?.stop() }
+                runCatching { encoder?.release() }
+                encoder = null
+                runCatching { muxer?.release() }
+                muxer = null
+                emitter.emit(0.99f, "正在按目标码率重新编码")
+                val fallback = compatibilityExporter.export(
+                    project = project,
+                    settings = settings,
+                    onProgress = { fraction ->
+                        emitter.emit(0.99f + fraction * 0.01f, "正在按目标码率重新编码")
+                    },
+                    outputDir = outputDir,
+                )
+                if (fallback.ok) {
+                    // The GL attempt is a throwaway; only the fallback file
+                    // should be left behind (and reported).
+                    output.delete()
+                    success = true
+                    emitter.emit(1f, "导出完成")
+                    return fallback
+                }
+                Log.w(TAG, "ffmpeg fallback failed: ${fallback.error}")
+            }
             emitter.emit(1f, "导出完成")
             return TimelineExportResult(
                 ok = true,
@@ -228,15 +314,34 @@ class GlExporter {
             }
             return TimelineExportResult(false, null, failureMessage(t))
         } finally {
-            pipeline?.release()
-            compositor?.stop()
+            // `success` is only set after MediaMuxer.stop(); anything else
+            // (throw, cancel, OutOfMemoryError) deletes the partial file so a
+            // 0-byte export can never be mistaken for a result. Every step is
+            // guarded individually: one wedged codec must not stop the rest of
+            // the teardown or leak the decoder budget (issue #12c).
+            runCatching { pipeline?.release() }
+                .onFailure { Log.w(TAG, "pipeline release failed", it) }
+            runCatching { compositor?.stop() }
+                .onFailure { Log.w(TAG, "compositor stop failed", it) }
             runCatching { inputSurface?.release() }
+                .onFailure { Log.w(TAG, "input surface release failed", it) }
             runCatching { encoder?.stop() }
+                .onFailure { Log.w(TAG, "encoder stop failed", it) }
             runCatching { encoder?.release() }
-            runCatching { if (muxerStarted) muxer?.stop() }
+                .onFailure { Log.w(TAG, "encoder release failed", it) }
+            runCatching {
+                if (muxerStarted) {
+                    muxer?.stop()
+                    muxerStarted = false
+                }
+            }.onFailure { Log.w(TAG, "muxer stop failed", it) }
             runCatching { muxer?.release() }
+                .onFailure { Log.w(TAG, "muxer release failed", it) }
             tempDir.deleteRecursively()
-            if (!success) output.delete()
+            if (!success) {
+                output.delete()
+            }
+            RenderArbiter.endExport()
             running = false
         }
     }
@@ -249,29 +354,35 @@ class GlExporter {
     // ---- internals -----------------------------------------------------------
 
     /**
-     * Bitrate mode the encoder advertises for [mime]. CBR tracks the requested
-     * average most closely; VBR is the fallback when the codec lacks CBR.
-     * Null leaves the platform default untouched.
+     * Bitrate mode the encoder named [codecName] advertises for [mime]. CBR
+     * tracks the requested average most closely; VBR is the fallback when the
+     * codec lacks CBR. Null leaves the platform default untouched.
+     *
+     * Using the created encoder's name (not the first list entry that supports
+     * the MIME) matters: on the emulator the software encoder supports VBR
+     * only, and a list probe could report CBR from a codec that was never
+     * opened, so the average quietly drifted to whatever VBR chose (#12c).
      */
-    private fun bitrateModeFor(mime: String): Int? {
+    private fun bitrateModeFor(codecName: String, mime: String): Int? {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        for (info in list.codecInfos) {
-            if (!info.isEncoder) continue
-            if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
-            val capabilities = runCatching {
-                info.getCapabilitiesForType(mime).encoderCapabilities
-            }.getOrNull() ?: continue
-            return when {
-                capabilities.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                capabilities.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-                else -> null
-            }.also { Log.i(TAG, "encoder $mime bitrate mode=${it ?: "default"}") }
+        val info = list.codecInfos.firstOrNull {
+            it.isEncoder && it.name == codecName &&
+                it.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) }
+        } ?: return null
+        val capabilities = runCatching {
+            info.getCapabilitiesForType(mime).encoderCapabilities
+        }.getOrNull() ?: return null
+        val mode = when {
+            capabilities.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+            ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            capabilities.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+            ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            else -> null
         }
-        return null
+        Log.i(TAG, "encoder $codecName bitrate mode=${mode ?: "default"}")
+        return mode
     }
 
     private fun checkCancelled() {
@@ -401,5 +512,8 @@ class GlExporter {
 
     private companion object {
         const val TAG = "GlExporter"
+
+        /** How long an export waits for the preview's decoders to close. */
+        const val PREVIEW_RELEASE_WAIT_MS = 1_500L
     }
 }

@@ -782,6 +782,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         // Autosave already watches the project, so the preset persists with it.
         project = current.copy(exportSettings = actual)
         playback.pause()
+        // The GL export needs the whole decoder budget; stop the hidden
+        // ExoPlayer decoders before the exporter claims it (issue #12c).
+        playback.player.stop()
+        pipPlayback.pause()
         if (actual.encoder == ExportEncoder.GL) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(

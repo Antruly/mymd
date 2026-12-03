@@ -168,6 +168,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         releasePipeline()
         compositor?.stop()
         compositor = null
+        RenderArbiter.setPreviewOpenSlots(0)
         lastRenderedPositionMs = Long.MIN_VALUE
     }
 
@@ -176,6 +177,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         releasePipeline()
         compositor?.stop()
         compositor = null
+        RenderArbiter.setPreviewOpenSlots(0)
         super.onDetachedFromWindow()
     }
 
@@ -203,7 +205,19 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         if (!animating) return
         val compositor = compositor
         val project = project
-        if (compositor != null && project != null && !fallbackTriggered) {
+        // While a GL export owns the decoder budget the preview must not hold
+        // any codecs of its own (issue #12c): release them and keep drawing
+        // the last picture until the export finishes.
+        val exportOwnsDecoders = !RenderArbiter.previewMayOpenDecoders()
+        if (exportOwnsDecoders && (slots.isNotEmpty() || clipSlots.isNotEmpty())) {
+            Log.i(TAG, "export owns decoders: releasing ${slots.size + clipSlots.size}")
+            releasePipeline()
+            // Force the first frame after the handover back to the preview to
+            // rebuild its decoders at the current playhead.
+            lastRenderedPositionMs = Long.MIN_VALUE
+        }
+        RenderArbiter.setPreviewOpenSlots(slots.size + clipSlots.size)
+        if (compositor != null && project != null && !fallbackTriggered && !exportOwnsDecoders) {
             // A seek needs several draws to pump the codec from its sync point
             // even while paused; a freshly opened per-clip transition decoder
             // needs the same treatment (issue #16).
@@ -369,6 +383,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         compositor: GlCompositor,
         clips: List<Pair<Clip, Long>>,
     ) {
+        if (!RenderArbiter.previewMayOpenDecoders()) return
         clips.forEach { (clip, startMs) ->
             val key = keyOfClip(clip)
             val existing = clipSlots[key]
@@ -420,6 +435,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     }
 
     private fun syncSlots(compositor: GlCompositor, project: Project) {
+        if (!RenderArbiter.previewMayOpenDecoders()) return
         val desired = RenderTimeline.decoderTracks(project)
         val desiredIds = desired.mapTo(HashSet()) { it.id }
         slots.keys.toList().filter { it !in desiredIds }.forEach { releaseSlot(it) }
@@ -500,6 +516,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         }
         clipSlots.clear()
         blackTextureId = 0
+        RenderArbiter.setPreviewOpenSlots(0)
     }
 
     /**

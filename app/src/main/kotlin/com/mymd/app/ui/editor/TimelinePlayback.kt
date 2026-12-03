@@ -20,6 +20,7 @@ import com.mymd.app.model.durationMs
 import com.mymd.app.model.trackOf
 import com.mymd.app.model.videoClips
 import com.mymd.app.model.videoTrack
+import com.mymd.app.render.RenderArbiter
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -367,6 +368,16 @@ class TimelinePlayback(val player: ExoPlayer) {
     /** Makes the player show the clip under the playhead at the right offset. */
     fun sync(project: Project, forceSeek: Boolean = false) {
         currentProject = project
+        // A GL export owns the device's decoder budget (issue #12c): keep the
+        // hidden player idle so it does not hold a codec the exporter needs.
+        if (!RenderArbiter.previewMayOpenDecoders()) {
+            idlePlayer()
+            activeClipId = null
+            activeImagePath = null
+            inGap = false
+            coverPlayer = false
+            return
+        }
         val map = mapOf(project)
         // A hidden base video track must not show pixels in the preview; PIP
         // tracks above it are drawn by PipPlayback (issue #11).
@@ -497,6 +508,9 @@ class TimelinePlayback(val player: ExoPlayer) {
         playing = false
         player.removeListener(listener)
         player.release()
+        // The editor may close mid-export; the exporter would otherwise wait
+        // out its handover timeout for a preview that no longer exists.
+        RenderArbiter.setPreviewOpenSlots(0)
     }
 
     private fun idlePlayer() {

@@ -15,6 +15,7 @@ import com.mymd.app.model.PipPlacement
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.pipClipAt
+import com.mymd.app.render.RenderArbiter
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -60,6 +61,14 @@ class PipPlayback(context: Context) {
      * clip it stops and reports null state so the overlay layer hides.
      */
     fun sync(project: Project, playheadMs: Long, playing: Boolean) {
+        // During a GL export the preview must not hold decoders of its own
+        // (issue #12c). The pip player is only used by the ExoPlayer backend;
+        // the GL backend composites the PIP track itself, so idling it here is
+        // safe and frees its decoder for the export.
+        if (!RenderArbiter.previewMayOpenDecoders()) {
+            idle()
+            return
+        }
         val placement = project.pipClipAt(playheadMs)
         if (placement == null) {
             idle()

@@ -1,6 +1,7 @@
 package com.mymd.app.edit
 
 import com.mymd.app.model.Project
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Output short side; `null` means "keep the project size" (SPEC §13.1). */
@@ -103,6 +104,15 @@ fun ExportSettings.videoBitrateKbps(project: Project): Int {
     return (baseMbps * codecFactor * 1000).roundToInt()
 }
 
+/**
+ * The same rate in bits per second, which is the unit
+ * `MediaFormat.KEY_BIT_RATE` expects (issue #12c). Feeding it kbps makes an
+ * 8 Mbps request look like 8 kbps, and encoders clamp that up to their own
+ * floor, so the file lands wherever the codec likes.
+ */
+fun ExportSettings.videoBitrateBps(project: Project): Int =
+    videoBitrateKbps(project) * 1000
+
 /** Total encoder bitrate (video + audio) the settings ask the file to hit. */
 fun ExportSettings.expectedBitrateKbps(project: Project, hasAudio: Boolean): Int =
     videoBitrateKbps(project) + if (hasAudio) audioKbps else 0
@@ -126,6 +136,27 @@ fun ExportSettings.estimateBytes(
 
 /** Deviation between an actual average kbps and [target] that warrants a warning. */
 const val BITRATE_WARN_FRACTION = 0.30
+
+/**
+ * Deviation at which an explicit preset counts as honoured (issue #12c).
+ * Below this the file is delivered as-is; above it the export is re-encoded
+ * through the compatibility pipeline, which can pad a CBR stream.
+ */
+const val EXPORT_BITRATE_TOLERANCE_FRACTION = 0.15
+
+/**
+ * True when an explicit bitrate preset was missed by more than
+ * [EXPORT_BITRATE_TOLERANCE_FRACTION]. `bitrateMbps == 0` (自动) is an estimate,
+ * not a promise, so it never triggers a fallback.
+ *
+ * Needed because a MediaCodec encoder can silently be VBR-only: the emulator's
+ * software H.264 encoder advertises VBR and undershoots static pictures no
+ * matter what `KEY_BIT_RATE` says, so the measured file — not the codec format
+ * — decides whether the preset was met.
+ */
+fun ExportSettings.missedBitrate(expectedKbps: Int, actualKbps: Int): Boolean =
+    bitrateMbps > 0 && expectedKbps > 0 && actualKbps > 0 &&
+        abs(actualKbps - expectedKbps) > expectedKbps * EXPORT_BITRATE_TOLERANCE_FRACTION
 
 private const val MIN_AUTO_MBPS = 2.0
 private const val MAX_AUTO_MBPS = 20.0

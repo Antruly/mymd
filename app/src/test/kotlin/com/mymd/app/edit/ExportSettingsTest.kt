@@ -2,6 +2,7 @@ package com.mymd.app.edit
 
 import com.mymd.app.model.Project
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -131,6 +132,61 @@ class ExportSettingsTest {
     fun explicitBitrateWinsOverAuto() {
         val settings = ExportSettings(bitrateMbps = 16, codec = ExportCodec.HEVC)
         assertEquals(16_000, settings.videoBitrateKbps(project()))
+    }
+
+    /**
+     * `MediaFormat.KEY_BIT_RATE` is in bits per second. Handing it kbps made a
+     * requested 8 Mbps look like 8 kbps, and the encoder clamped that up to its
+     * own floor: the 验证720p export came out at 1.5 Mbps (issue #12c).
+     */
+    @Test
+    fun encoderBitrateIsInBitsPerSecondNotKbps() {
+        val explicit = ExportSettings(bitrateMbps = 8, codec = ExportCodec.H264)
+        assertEquals(8_000_000, explicit.videoBitrateBps(project()))
+
+        val kbps = explicit.videoBitrateKbps(project())
+        assertEquals(kbps * 1000, explicit.videoBitrateBps(project()))
+    }
+
+    @Test
+    fun autoBitrateIsAlsoConvertedToBitsPerSecond() {
+        val auto = ExportSettings(bitrateMbps = 0, resolution = ExportResolution.P720, fps = 30)
+        val project = project(width = 1080, height = 1920)
+
+        assertEquals(auto.videoBitrateKbps(project) * 1000, auto.videoBitrateBps(project))
+    }
+
+    @Test
+    fun explicitPresetWithinToleranceIsNotRerun() {
+        val settings = ExportSettings(bitrateMbps = 8)
+
+        // 8 Mbps target, 7.6 Mbps measured: 5 % low, inside ±15 %.
+        assertFalse(settings.missedBitrate(expectedKbps = 8_128, actualKbps = 7_600))
+        assertFalse(settings.missedBitrate(expectedKbps = 8_128, actualKbps = 8_128))
+    }
+
+    @Test
+    fun explicitPresetFarBelowTargetAsksForTheCompatibilityPipeline() {
+        val settings = ExportSettings(bitrateMbps = 8)
+
+        // The 720p GL run measured 2.65 Mbps against an 8.1 Mbps ask.
+        assertTrue(settings.missedBitrate(expectedKbps = 8_128, actualKbps = 2_651))
+        assertTrue(settings.missedBitrate(expectedKbps = 8_000, actualKbps = 12_000))
+    }
+
+    @Test
+    fun autoBitrateNeverTriggersTheFallback() {
+        val settings = ExportSettings(bitrateMbps = 0)
+
+        assertFalse(settings.missedBitrate(expectedKbps = 4_200, actualKbps = 1_500))
+    }
+
+    @Test
+    fun unknownMeasurementsNeverTriggerTheFallback() {
+        val settings = ExportSettings(bitrateMbps = 8)
+
+        assertFalse(settings.missedBitrate(expectedKbps = 0, actualKbps = 1_500))
+        assertFalse(settings.missedBitrate(expectedKbps = 8_000, actualKbps = 0))
     }
 
     @Test

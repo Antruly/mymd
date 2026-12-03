@@ -13,6 +13,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MAX_CLIP_SPEED
+import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.Project
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.trackOf
@@ -378,7 +380,7 @@ class TimelinePlayback(val player: ExoPlayer) {
             preloadAcrossGap(map, visible)
             if (appliedSpeed != 1f) {
                 appliedSpeed = 1f
-                player.playbackParameters = PlaybackParameters(1f)
+                player.playbackParameters = PlaybackParameters(1f, 1f)
             }
             return
         }
@@ -390,7 +392,7 @@ class TimelinePlayback(val player: ExoPlayer) {
             activeImagePath = clip.sourcePath
             if (appliedSpeed != 1f) {
                 appliedSpeed = 1f
-                player.playbackParameters = PlaybackParameters(1f)
+                player.playbackParameters = PlaybackParameters(1f, 1f)
             }
             return
         }
@@ -422,12 +424,16 @@ class TimelinePlayback(val player: ExoPlayer) {
             }
             if (forceSeek) seekPlayerTo(sourceOffset)
         }
-        // Pitch is preserved by ExoPlayer's Sonic time stretcher; no atempo
-        // here — M3 owns export audio handling (issue #4).
-        val speed = clip.speed.coerceIn(0.25f, 4f)
+        // Review played this clip's audio through the same clock as its
+        // picture: the clock advances at timeline rate, so the player must play
+        // the source at `speed` for the two to stay aligned. `pitch = 1f`
+        // keeps the voice natural; on API < 23 the pitch knob is ignored and
+        // the audio is simply sped up (acceptable fallback). ExoPlayer's Sonic
+        // stretcher handles the timbre on the devices that honour it.
+        val speed = clip.speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
         if (appliedSpeed != speed) {
             appliedSpeed = speed
-            player.playbackParameters = PlaybackParameters(speed)
+            player.playbackParameters = PlaybackParameters(speed, /* pitch = */ 1f)
         }
         val clipTrack = project.trackOf(clip.id)
         // `原声` off, a muted track or a muted clip all silence the base video;

@@ -9,6 +9,8 @@ import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MAX_CLIP_SPEED
+import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.PipPlacement
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
@@ -49,6 +51,7 @@ class PipPlayback(context: Context) {
 
     private var lastSyncMs = -1L
     private var lastPlaying = false
+    private var appliedSpeed = 1f
     private var map: TimelineMap? = null
     private var mapTrackId: String? = null
 
@@ -96,6 +99,14 @@ class PipPlayback(context: Context) {
             player.seekTo(offset)
         }
         player.playWhenReady = playing
+        // The PIP picture follows the same timeline clock as the base picture,
+        // so its decoder must run at the clip's speed too. The player is muted
+        // (PIP layers carry no audio), so pitch does not matter here.
+        val speed = clip.speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+        if (appliedSpeed != speed) {
+            appliedSpeed = speed
+            player.playbackParameters = androidx.media3.common.PlaybackParameters(speed, 1f)
+        }
         lastSyncMs = playheadMs
         lastPlaying = playing
     }

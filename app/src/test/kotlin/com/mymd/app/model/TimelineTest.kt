@@ -488,4 +488,81 @@ class TimelineTest {
         // A long word breaks at the limit instead of overflowing.
         assertEquals(listOf("abcdefghij", "k"), wrapTextLines("abcdefghijk", 100f, measure))
     }
+
+    // --- speed (EDITOR-SPEC §5.3, issue #15) ------------------------------
+
+    @Test
+    fun withSpeedClampsToTheSupportedRange() {
+        val clip = videoClip("a", 0)
+        assertEquals(0.25f, clip.withSpeed(0.1f).speed, 0.0001f)
+        assertEquals(4f, clip.withSpeed(10f).speed, 0.0001f)
+        assertEquals(1.5f, clip.withSpeed(1.5f).speed, 0.0001f)
+        // Non-finite input keeps the current rate instead of producing NaNs.
+        assertEquals(1f, clip.withSpeed(Float.NaN).speed, 0.0001f)
+    }
+
+    @Test
+    fun withSpeedRetimesKeyframesOntoTheSameTimelinePositions() {
+        val clip = videoClip("a", 0, outMs = 4_000).copy(
+            keyframes = listOf(Keyframe(atMs = 200, property = "alpha", value = 1f)),
+        )
+        // The key sits 200 ms in at 1x; at 2x it must sit at local 400 so it
+        // still shows 200 ms into the clip on the timeline (issue #15).
+        assertEquals(400L, clip.withSpeed(2f).keyframes.single().atMs)
+        assertEquals(2_000L, clip.withSpeed(2f).durationMs())
+    }
+
+    @Test
+    fun respeedKeepsTheStartAndLeavesFollowingClipsAlone() {
+        val track = Track(
+            "v",
+            TrackKind.VIDEO,
+            listOf(videoClip("a", 0), videoClip("b", 5_000)),
+        )
+        val next = project(track).copy(snapEnabled = false).respeedClip("a", 2f)
+        val clips = next.tracks.single().clips
+        assertEquals(0L, clips[0].timelineStartMs)
+        assertEquals(2_500L, clips[0].endMs())
+        // 磁吸 off: the follower does not move with the shortened right edge.
+        assertEquals(5_000L, clips[1].timelineStartMs)
+    }
+
+    @Test
+    fun respeedWithSnapMovesFollowingClipsByTheSameDelta() {
+        val track = Track(
+            "v",
+            TrackKind.VIDEO,
+            listOf(videoClip("a", 0), videoClip("b", 5_000)),
+        )
+        val slower = project(track).copy(snapEnabled = true).respeedClip("a", 0.5f)
+        val clips = slower.tracks.single().clips
+        assertEquals(10_000L, clips[0].endMs())
+        assertEquals(10_000L, clips[1].timelineStartMs)
+        val faster = project(track).copy(snapEnabled = true).respeedClip("a", 2f)
+        assertEquals(2_500L, faster.tracks.single().clips[1].timelineStartMs)
+    }
+
+    @Test
+    fun splitAtSpeedUsesSourceTimeForTheCut() {
+        // 2x clip: 1 s of timeline is 2 s of source; input starts at 0.
+        val clip = videoClip("a", start = 2_000, inMs = 0, outMs = 8_000, speed = 2f)
+        val p = project(Track("v", TrackKind.VIDEO, listOf(clip)))
+        val (next, rightId) = p.splitClipAt("a", atMs = 3_000, newId = "b")
+        assertEquals("b", rightId)
+        val clips = next.tracks.single().clips
+        // 1 s into the timeline is 2 s into the source.
+        assertEquals(2_000L, clips[0].outMs)
+        assertEquals(1_000L, clips[0].durationMs())
+        assertEquals(2_000L, clips[1].inMs)
+        assertEquals(3_000L, clips[1].durationMs())
+    }
+
+    @Test
+    fun speedRoundTripsThroughJsonWithinTheRange() {
+        val p = project(
+            Track("v", TrackKind.VIDEO, listOf(videoClip("a", 0).copy(speed = 3f))),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))
+        assertEquals(3f, decoded!!.tracks.single().clips.single().speed, 0.0001f)
+    }
 }

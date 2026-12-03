@@ -94,7 +94,7 @@ object AudioMix {
             graph.append("[${input.label}]")
             if (!input.timed) {
                 val speed = input.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
-                if (speed != 1f) graph.append("atempo=${decimal(speed.coerceIn(0.5f, 2f))},")
+                if (speed != 1f) graph.append("${TimelineExportPlan.atempoChain(speed)},")
                 graph.append("asetpts=PTS-STARTPTS,")
             }
             graph.append("volume=${decimal(gain)}")

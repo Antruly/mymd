@@ -16,6 +16,10 @@ const val MAX_ZOOM_PX_PER_SEC = 640f
 /** Shortest clip a trim or split may leave behind (spec §3, §5.2). */
 const val MIN_CLIP_MS = 100L
 
+/** Slowest and fastest playback a clip accepts (EDITOR-SPEC §5.3). */
+const val MIN_CLIP_SPEED = 0.25f
+const val MAX_CLIP_SPEED = 4f
+
 /** Longest audio fade the inspector accepts (spec §10: 0–5 s). */
 const val MAX_FADE_MS = 5_000
 
@@ -215,6 +219,58 @@ fun wrapTextLines(text: String, maxWidthPx: Float, measure: (String) -> Float): 
 /** Timeline length of one clip after speed: `(out - in) / speed`. */
 fun Clip.durationMs(): Long = ((outMs - inMs) / speed.toDouble()).toLong().coerceAtLeast(0L)
 
+/**
+ * Source span this clip plays at 1×, i.e. the length it would have without the
+ * speed change. The inspector shows it alongside the resulting duration.
+ */
+fun Clip.sourceSpanMs(): Long = (outMs - inMs).coerceAtLeast(0L)
+
+/**
+ * Returns a copy with [speed] clamped to [MIN_CLIP_SPEED]..[MAX_CLIP_SPEED]
+ * and keyframe times retimed so their on-timeline positions follow the new
+ * rate (EDITOR-SPEC §5.3). All writes to `Clip.speed` should go through here.
+ */
+fun Clip.withSpeed(value: Float): Clip {
+    val clamped = if (value.isFinite()) {
+        value.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+    } else {
+        speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+    }
+    if (clamped == speed) return this
+    return copy(
+        speed = clamped,
+        keyframes = KeyframeEval.retimeKeyframes(this, oldSpeed = speed, newSpeed = clamped),
+    )
+}
+
+/**
+ * Changes [clipId]'s speed, moving its right edge while keeping the start.
+ * Later clips stay put — the right edge simply ends earlier or later. With
+ * `磁吸` on (spec §5.3) the following clips slide by the same delta, keeping
+ * the track gapless; with it off they are left where they were.
+ */
+fun Project.respeedClip(clipId: String, speed: Float): Project {
+    val track = trackOf(clipId) ?: return this
+    val clip = track.clips.firstOrNull { it.id == clipId } ?: return this
+    val updated = clip.withSpeed(speed)
+    if (updated == clip) return this
+    val delta = updated.durationMs() - clip.durationMs()
+    val oldEnd = clip.endMs()
+    val clips = track.clips.map { other ->
+        when {
+            other.id == clipId -> updated
+            snapEnabled && delta != 0L && other.timelineStartMs >= oldEnd ->
+                other.copy(
+                    timelineStartMs = (other.timelineStartMs + delta).coerceAtLeast(0L),
+                )
+            else -> other
+        }
+    }
+    return copy(
+        tracks = tracks.map { if (it.id == track.id) it.copy(clips = clips) else it },
+    )
+}
+
 /** End of the clip on the timeline. */
 fun Clip.endMs(): Long = timelineStartMs + durationMs()
 
@@ -330,17 +386,19 @@ fun Project.splitClipDetailed(
     if (splitOut - clip.inMs < MIN_CLIP_MS || clip.outMs - splitOut < MIN_CLIP_MS) {
         return Triple(this, null, 0)
     }
-    val splitOffset = atMs - clip.timelineStartMs
-    // Keys are clip-relative. A key outside the clip's own span is stale (the
-    // clip was trimmed earlier) and gets dropped; the rest are split by the
-    // cut, and the right half shifts them back by the in-point delta.
-    val clipDuration = clip.durationMs()
-    val usable = clip.keyframes.filter { it.atMs in 0..clipDuration }
+    // Keys are clip-relative source time, not timeline time: a 2× clip's key
+    // at local 1000 ms sits 500 ms into the clip on the timeline. Split at the
+    // source offset so the cut lands on the same frames the preview showed.
+    val cutLocalMs = offsetMs
+    // A key outside the clip's own span is stale (the clip was trimmed
+    // earlier) and gets dropped; the rest are split by the cut, and the right
+    // half shifts them back by the in-point delta.
+    val usable = clip.keyframes.filter { it.atMs in 0..(clip.outMs - clip.inMs) }
     val dropped = clip.keyframes.size - usable.size
-    val leftKeys = usable.filter { it.atMs < splitOffset }
+    val leftKeys = usable.filter { it.atMs < cutLocalMs }
     val rightKeys = usable
-        .filter { it.atMs >= splitOffset }
-        .map { it.copy(atMs = it.atMs - splitOffset) }
+        .filter { it.atMs >= cutLocalMs }
+        .map { it.copy(atMs = it.atMs - cutLocalMs) }
     val left = clip.copy(outMs = splitOut, keyframes = leftKeys)
     val right = clip.copy(
         id = newId,
@@ -711,7 +769,8 @@ object TimelineJson {
             inMs = json.optLong("inMs", 0L),
             outMs = json.optLong("outMs", 0L),
             timelineStartMs = json.optLong("timelineStartMs", 0L),
-            speed = json.optDouble("speed", 1.0).toFloat().coerceAtLeast(0.1f),
+            speed = json.optDouble("speed", 1.0).toFloat()
+                .let { if (it.isFinite()) it.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED) else 1f },
             volume = json.optDouble("volume", 1.0).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(0f, 2f) else 1f },
             muted = json.optBoolean("muted", false),

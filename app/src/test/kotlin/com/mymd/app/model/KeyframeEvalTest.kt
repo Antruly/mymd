@@ -253,22 +253,25 @@ class KeyframeEvalTest {
     }
 
     @Test
-    fun retimeFromOneToTwoTimesHalvesKeyframeTimes() {
-        val c = clip(keyframes = listOf(
-            key(1_000, "x", 2f),
+    fun retimeFromOneToTwoTimesScalesKeyTimesToHoldTimelinePositions() {
+        // Local times are source offsets: timeline = local / speed. Doubling
+        // the speed therefore doubles local times, keeping each key on the
+        // same timeline millisecond (EDITOR-SPEC §5.3, issue #15).
+        val c = clip(outMs = 2_000, keyframes = listOf(
+            key(500, "x", 2f),
             key(0, "x", 0f),
-            key(500, "x", 1f),
+            key(250, "x", 1f),
         ))
         val retimed = KeyframeEval.retimeKeyframes(c, oldSpeed = 1f, newSpeed = 2f)
-        assertEquals(listOf(0L, 250L, 500L), retimed.map { it.atMs })
+        assertEquals(listOf(0L, 500L, 1_000L), retimed.map { it.atMs })
         assertEquals(listOf(0f, 1f, 2f), retimed.map { it.value })
     }
 
     @Test
-    fun retimeFromTwoToOneDoublesKeyframeTimes() {
+    fun retimeFromTwoToOneHalvesKeyframeTimes() {
         val c = clip(speed = 2f, keyframes = listOf(key(0, "x", 0f), key(500, "x", 1f)))
         val retimed = KeyframeEval.retimeKeyframes(c, oldSpeed = 2f, newSpeed = 1f)
-        assertEquals(listOf(0L, 1_000L), retimed.map { it.atMs })
+        assertEquals(listOf(0L, 250L), retimed.map { it.atMs })
     }
 
     @Test

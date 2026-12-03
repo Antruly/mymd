@@ -6,6 +6,7 @@ import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -111,9 +112,76 @@ class TimelineExportPlanTest {
         )
         val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
 
-        assertTrue(filter.contains("setpts=PTS/2"))
-        assertTrue(filter.contains("atempo=2"))
+        assertTrue(filter.contains("setpts=0.5*PTS"))
+        assertTrue(filter.contains("atempo=2.0"))
+        assertFalse(filter.contains("atempo=2.0,atempo=2.0"))
         assertTrue(filter.contains("trim=start=0.000:end=4.000"))
+    }
+
+    @Test
+    fun halfSpeedUsesASingleAtempoStage() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000, speed = 0.5f)))),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        // 0.5× is the floor of one atempo stage; chaining two would reach
+        // 0.25× and desync the audio from the video.
+        assertTrue(filter.contains("atempo=0.5"))
+        assertFalse(filter.contains("atempo=0.5,atempo=0.5"))
+        assertTrue(filter.contains("setpts=2*PTS"))
+    }
+
+    @Test
+    fun fourTimesSpeedChainsTwoAtempoStages() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000, speed = 4f)))),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        assertTrue(filter.contains("atempo=2.0,atempo=2.0"))
+        assertTrue(filter.contains("setpts=0.25*PTS"))
+    }
+
+    @Test
+    fun quarterSpeedChainsTwoAtempoStages() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000, speed = 0.25f)))),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        assertTrue(filter.contains("atempo=0.5,atempo=0.5"))
+        assertTrue(filter.contains("setpts=4*PTS"))
+    }
+
+    @Test
+    fun oneAndAHalfSpeedUsesASingleStage() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000, speed = 1.5f)))),
+        )
+        val filter = filterOf(TimelineExportPlan.build(project, "/out.mp4", emptyMap(), ""))
+
+        assertTrue(filter.contains("atempo=1.5"))
+        assertEquals(1, Regex("atempo=").findAll(filter).count())
+    }
+
+    @Test
+    fun clipWithoutAudioSkipsAtempo() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 4_000, speed = 2f)))),
+        )
+        val filter = filterOf(
+            TimelineExportPlan.build(
+                project,
+                "/out.mp4",
+                emptyMap(),
+                "",
+                silentSources = setOf("/videos/a.mp4"),
+            ),
+        )
+
+        assertTrue(filter.contains("setpts=0.5*PTS"))
+        assertFalse(filter.contains("atempo"))
     }
 
     @Test

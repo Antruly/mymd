@@ -3,7 +3,9 @@ package com.mymd.app.edit
 import android.media.MediaMetadataRetriever
 import com.mymd.app.data.AppDirs
 import com.mymd.app.model.Clip
+import com.mymd.app.model.MAX_CLIP_SPEED
 import com.mymd.app.model.MAX_FADE_MS
+import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.Project
 import com.mymd.app.model.STICKER_SIZE_FRACTION
 import com.mymd.app.model.TrackKind
@@ -284,8 +286,7 @@ object TimelineExportPlan {
         video.forEachIndexed { clipIndex, clip ->
             gap(cursor, clip.timelineStartMs)
             val duration = clip.durationMs()
-            val speed = clip.speed.coerceIn(0.25f, 4f)
-            val speedText = decimal(speed)
+            val speed = clip.speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
             val image = clip.sourcePath in imageSources
             val pre = if (image) {
                 "trim=0:${seconds(clip.outMs - clip.inMs)},setpts=PTS-STARTPTS"
@@ -293,7 +294,12 @@ object TimelineExportPlan {
                 "trim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)},setpts=PTS-STARTPTS"
             }
             val videoChain = "[$clipIndex:v]$pre" +
-                (if (speed != 1f) ",setpts=PTS/$speedText" else "") +
+                if (speed != 1f) {
+                    // PTS was reset above, so this is `(PTS-STARTPTS) * 1/speed`.
+                    ",setpts=${decimal(1f / speed)}*PTS"
+                } else {
+                    ""
+                } +
                 ",$tailTrim"
             val silent = image || clip.sourcePath in silentSources ||
                 !project.originalAudio || project.videoTrack()?.muted == true ||
@@ -309,10 +315,12 @@ object TimelineExportPlan {
                 } else {
                     ""
                 }
-                // The fade-out clock starts at the end of the played range,
-                // which is the timeline duration after atempo.
+                // The fade-out clock runs on the source span: afade sees the
+                // stream before atempo, so a 2x clip's 4 s source is still 4 s
+                // there even though it plays 2 s on the timeline.
+                val sourceSpan = (clip.outMs - clip.inMs).coerceAtLeast(0L)
                 val fadeOutFilter = if (fadeOut > 0) {
-                    val st = (duration - fadeOut).coerceAtLeast(0L)
+                    val st = (sourceSpan - fadeOut).coerceAtLeast(0L)
                     ",afade=t=out:st=${seconds(st)}:d=${seconds(fadeOut.toLong())}"
                 } else {
                     ""
@@ -320,7 +328,7 @@ object TimelineExportPlan {
                 "[$clipIndex:a]atrim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)}," +
                     "asetpts=PTS-STARTPTS" +
                     (if (clip.volume != 1f) ",volume=${decimal(clip.volume)}" else "") +
-                    (if (speed != 1f) ",atempo=${atempo(speed)}" else "") +
+                    (if (speed != 1f) ",${atempoChain(speed)}" else "") +
                     fadeInFilter + fadeOutFilter +
                     ",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
             }
@@ -393,8 +401,29 @@ object TimelineExportPlan {
     private fun decimal(value: Float): String =
         java.math.BigDecimal(value.toString()).stripTrailingZeros().toPlainString()
 
-    private fun atempo(speed: Float): String =
-        decimal(speed.coerceIn(0.5f, 2f))
+    /**
+     * `atempo` legs preserving pitch for [speed]. One stage covers 0.5–2×;
+     * 0.25× and 4× need two (`atempo=0.5,atempo=0.5`, `atempo=2.0,atempo=2.0`).
+     * Input is clamped to the model's 0.25–4 range first.
+     */
+    internal fun atempoChain(speed: Float): String {
+        var remaining = speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+        val stages = mutableListOf<Float>()
+        while (remaining < 0.5f) {
+            stages += 0.5f
+            remaining /= 0.5f
+        }
+        while (remaining > 2f) {
+            stages += 2f
+            remaining /= 2f
+        }
+        // The loops leave a value inside [0.5, 2]; append it unless whole
+        // stages already reached the target exactly (e.g. 4 → 2, 2).
+        if (stages.isEmpty() || remaining != 1f) stages += remaining
+        return stages.joinToString(",") {
+            "atempo=" + String.format(Locale.US, "%.1f", it)
+        }
+    }
 
     /** Escapes a path for use inside an ffmpeg filter argument. */
     private fun quoteFilter(path: String): String =

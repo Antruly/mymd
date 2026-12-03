@@ -155,14 +155,16 @@ object KeyframeEval {
         trimKeyframesDetailed(clip, newInMs, newOutMs).keyframes
 
     /**
-     * Rescales keyframe times when the clip speed changes: `atMs` is scaled by
-     * `oldSpeed / newSpeed` (1x → 2x halves the times). The result is ordered
-     * by time, stable for equal times.
+     * Rescales keyframe times when the clip speed changes, so each key keeps
+     * its position on the timeline (EDITOR-SPEC §5.3). A key sits at timeline
+     * `atMs / speed`, so `atMs` is scaled by `newSpeed / oldSpeed` (1x → 2x
+     * doubles the times). The result is ordered by time, stable for equal
+     * times.
      */
     fun retimeKeyframes(clip: Clip, oldSpeed: Float, newSpeed: Float): List<Keyframe> {
         val oldRate = oldSpeed.takeIf { it.isFinite() && it > 0f } ?: 1f
         val newRate = newSpeed.takeIf { it.isFinite() && it > 0f } ?: 1f
-        val ratio = oldRate / newRate
+        val ratio = newRate / oldRate
         return clip.keyframes
             .map { it.copy(atMs = (it.atMs * ratio).roundToLong()) }
             .sortedBy { it.atMs }

@@ -110,8 +110,10 @@ import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateKbps
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MIN_CLIP_MS
+import com.mymd.app.model.MAX_CLIP_SPEED
 import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
+import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
 import com.mymd.app.model.PIP_MAX_SCALE
 import com.mymd.app.model.PIP_MIN_SCALE
@@ -137,6 +139,8 @@ import com.mymd.app.model.isStickerClip
 import com.mymd.app.model.moveTrack
 import com.mymd.app.model.moveVideoTrack
 import com.mymd.app.model.reflowTracks
+import com.mymd.app.model.respeedClip
+import com.mymd.app.model.sourceSpanMs
 import com.mymd.app.model.splitClipDetailed
 import com.mymd.app.model.trackOf
 import com.mymd.app.model.updateClip
@@ -1016,6 +1020,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                     onClipChange = { updated ->
                                         commitEdit { p -> p.updateClip(updated.id) { updated } }
                                     },
+                                    onSpeedChange = { speed ->
+                                        commitEdit { p -> p.respeedClip(selected.id, speed) }
+                                    },
                                     onEditStart = { beginEdit() },
                                     onEditEnd = { finishEdit() },
                                     onPickSticker = { stickerSheetFor = selected.id },
@@ -1766,6 +1773,7 @@ private fun ClipInspector(
     videoLayerCount: Int,
     onMoveVideoLayer: (Int) -> Unit,
     onClipChange: (Clip) -> Unit,
+    onSpeedChange: (Float) -> Unit,
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
     onPickSticker: () -> Unit,
@@ -1831,7 +1839,11 @@ private fun ClipInspector(
                         )
                         Spacer(Modifier.height(6.dp))
                     }
-                    VideoInspector(clip, repository, onClipChange)
+                    VideoInspector(
+                        clip = clip,
+                        repository = repository,
+                        onSpeedChange = onSpeedChange,
+                    )
                     // The bottom-most video track is the base picture the main
                     // player shows; any track above it is a PIP overlay.
                     if (videoLayerIndex in 0 until videoLayerCount - 1) {
@@ -1959,7 +1971,11 @@ private fun StickerInspector(
 }
 
 @Composable
-private fun VideoInspector(clip: Clip, repository: MediaRepository, onClipChange: (Clip) -> Unit) {
+private fun VideoInspector(
+    clip: Clip,
+    repository: MediaRepository,
+    onSpeedChange: (Float) -> Unit,
+) {
     var sizeLabel by remember(clip.sourcePath) { mutableStateOf("") }
     LaunchedEffect(clip.sourcePath) {
         val path = clip.sourcePath
@@ -1977,25 +1993,8 @@ private fun VideoInspector(clip: Clip, repository: MediaRepository, onClipChange
             overflow = TextOverflow.Ellipsis,
         )
         Spacer(Modifier.height(8.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text("变速", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
-            listOf(0.5f, 1f, 2f).forEach { speed ->
-                TimeChip(
-                    label = if (speed == 1f) "1×" else "${speed}×".replace(".0", ""),
-                    active = kotlin.math.abs(clip.speed - speed) < 0.01f,
-                    onClick = {
-                        onClipChange(
-                            clip.copy(
-                                speed = speed,
-                                timelineStartMs = clip.timelineStartMs,
-                            ),
-                        )
-                    },
-                )
-            }
             Spacer(Modifier.weight(1f))
             Text(
                 text = "${formatDuration(clip.inMs)} – ${formatDuration(clip.outMs)}",
@@ -2003,8 +2002,68 @@ private fun VideoInspector(clip: Clip, repository: MediaRepository, onClipChange
                 color = Palette.Muted,
             )
         }
+        Spacer(Modifier.height(4.dp))
+        // Six presets do not fit a phone width, so the row scrolls sideways.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SPEED_PRESETS.forEach { preset ->
+                TimeChip(
+                    label = formatSpeedChip(preset),
+                    active = kotlin.math.abs(clip.speed - preset) < 0.01f,
+                    onClick = { onSpeedChange(preset) },
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        GlassSlider(
+            value = clip.speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED),
+            onValueChange = { next ->
+                // Snap to the 0.05 step from the spec on every drag frame;
+                // (4 − 0.25) / 0.05 = 75 intervals so the ends stay exact.
+                val stepped = kotlin.math.round(next / 0.05f) * 0.05f
+                onSpeedChange(stepped.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED))
+            },
+            onValueChangeFinished = {},
+            valueRange = MIN_CLIP_SPEED..MAX_CLIP_SPEED,
+            steps = SPEED_SLIDER_STEPS,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = formatSpeedSummary(clip),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            color = Palette.Accent2,
+        )
     }
 }
+
+/** Presets offered by the 变速 row (EDITOR-SPEC §5.3). */
+private val SPEED_PRESETS = listOf(0.25f, 0.5f, 1f, 1.5f, 2f, 4f)
+
+/** (4 − 0.25) / 0.05 = 75 intervals, i.e. 74 interior steps. */
+private const val SPEED_SLIDER_STEPS = 74
+
+/** `1×`, `1.5×`, `0.25×` — no trailing `.0`. */
+private fun formatSpeedChip(speed: Float): String =
+    "${java.math.BigDecimal(speed.toString()).stripTrailingZeros().toPlainString()}×"
+
+/**
+ * `2.0× · 4.0s → 2.0s`: the rate, the source span at 1×, and the resulting
+ * timeline length, so the effect of the change is obvious (EDITOR-SPEC §5.3).
+ */
+private fun formatSpeedSummary(clip: Clip): String = String.format(
+    Locale.US,
+    "%.1f× · %.1fs → %.1fs",
+    clip.speed,
+    clip.sourceSpanMs() / 1000f,
+    clip.durationMs() / 1000f,
+)
 
 /** 置顶/置底/上移/下移 for a video clip's track (issue #11, SPEC §4.4). */
 @Composable

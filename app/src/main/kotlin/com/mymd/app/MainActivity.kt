@@ -25,6 +25,8 @@ import com.mymd.app.ui.PlayerScreen
 import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.ScreenStub
+import com.mymd.app.ui.TrimScreen
+import com.mymd.app.ui.MosaicScreen
 import com.mymd.app.ui.theme.MyMDTheme
 import com.mymd.app.ui.theme.Palette
 import androidx.compose.foundation.background
@@ -68,8 +70,8 @@ class MainActivity : ComponentActivity() {
                             is Screen.PhotoViewer -> PhotoViewer(screen.items, screen.startIndex)
                             is Screen.Player -> PlayerScreen(screen.item)
                             is Screen.VaultPlayer -> VaultPlayerScreen(screen.entry, vaultStore)
-                            is Screen.Trim -> ScreenStub("剪辑")
-                            is Screen.Mosaic -> ScreenStub("马赛克")
+                            is Screen.Trim -> TrimScreen(screen.item, repository)
+                            is Screen.Mosaic -> MosaicScreen(screen.item, repository)
                             Screen.Vault -> ScreenStub("保险箱")
                             Screen.Settings -> ScreenStub("设置")
                         }

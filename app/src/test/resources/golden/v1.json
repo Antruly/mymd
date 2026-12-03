@@ -1,0 +1,14 @@
+{
+  "master_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "password": "mymd1234",
+  "plain_size": 10000,
+  "plain_sha256": "fd5bacc87777cccb482e36adf750a5ada25fcd22b6516c053868a1f8399c435e",
+  "meta": {
+    "name": "golden.mp4",
+    "mime": "video/mp4",
+    "addedAt": 1700000000
+  },
+  "chunk_size": 4096,
+  "index_json_sha256": "2b34c7abe465b455a3249012dfdb6b8bcc1a8834936ed5d4a0e27317c32fc097",
+  "blob_size": 10213
+}

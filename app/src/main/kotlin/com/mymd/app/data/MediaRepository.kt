@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.mymd.app.model.MediaItem
+import com.mymd.app.model.MediaKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -19,23 +20,52 @@ class MediaRepository(private val context: Context) {
 
     private val videoExtensions = setOf("mp4", "mkv", "mov", "webm", "m4v", "avi", "3gp", "ts")
     private val photoExtensions = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
+    private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
 
     suspend fun listVideos(): List<MediaItem> = withContext(Dispatchers.IO) {
-        list(AppDirs.videos, isVideo = true)
+        list(AppDirs.videos, videoExtensions, MediaKind.VIDEO)
     }
 
     suspend fun listPhotos(): List<MediaItem> = withContext(Dispatchers.IO) {
-        list(AppDirs.photos, isVideo = false)
+        list(AppDirs.photos, photoExtensions, MediaKind.PHOTO)
+    }
+
+    suspend fun listAudio(): List<MediaItem> = withContext(Dispatchers.IO) {
+        list(AppDirs.audio, audioExtensions, MediaKind.AUDIO)
+    }
+
+    /** Every plaintext item, for the folder-overview counters. */
+    suspend fun counts(): Map<MediaKind, Pair<Int, Long>> = withContext(Dispatchers.IO) {
+        mapOf(
+            MediaKind.VIDEO to tally(AppDirs.videos, videoExtensions),
+            MediaKind.PHOTO to tally(AppDirs.photos, photoExtensions),
+            MediaKind.AUDIO to tally(AppDirs.audio, audioExtensions),
+        )
     }
 
     suspend fun import(
         uris: List<Uri>,
         video: Boolean,
         onProgress: (Int, Int) -> Unit,
+    ): List<MediaItem> = import(uris, if (video) MediaKind.VIDEO else MediaKind.PHOTO, onProgress)
+
+    suspend fun import(
+        uris: List<Uri>,
+        kind: MediaKind,
+        onProgress: (Int, Int) -> Unit,
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         AppDirs.ensure()
-        val targetDir = if (video) AppDirs.videos else AppDirs.photos
-        val extensions = if (video) videoExtensions else photoExtensions
+        val targetDir = when (kind) {
+            MediaKind.VIDEO -> AppDirs.videos
+            MediaKind.PHOTO -> AppDirs.photos
+            MediaKind.AUDIO -> AppDirs.audio
+        }
+        val extensions = when (kind) {
+            MediaKind.VIDEO -> videoExtensions
+            MediaKind.PHOTO -> photoExtensions
+            MediaKind.AUDIO -> audioExtensions
+        }
+        val video = kind == MediaKind.VIDEO
         val imported = ArrayList<MediaItem>(uris.size)
         onProgress(0, uris.size)
         uris.forEachIndexed { index, uri ->
@@ -80,23 +110,36 @@ class MediaRepository(private val context: Context) {
 
     // ---- internals -------------------------------------------------------
 
-    private fun list(dir: File, isVideo: Boolean): List<MediaItem> {
-        val allowed = if (isVideo) videoExtensions else photoExtensions
+    private fun list(dir: File, extensions: Set<String>, kind: MediaKind): List<MediaItem> {
         val files = dir.listFiles() ?: return emptyList()
         return files.asSequence()
-            .filter { it.isFile && it.extension.lowercase(Locale.ROOT) in allowed }
+            .filter { it.isFile && it.extension.lowercase(Locale.ROOT) in extensions }
             .map { file ->
                 MediaItem(
                     file = file,
                     name = file.name,
                     sizeBytes = file.length(),
-                    durationMs = if (isVideo) durationMs(file) else 0L,
-                    isVideo = isVideo,
+                    durationMs = if (kind == MediaKind.VIDEO || kind == MediaKind.AUDIO) durationMs(file) else 0L,
+                    isVideo = kind == MediaKind.VIDEO,
                     addedAt = file.lastModified(),
+                    kind = kind,
                 )
             }
             .sortedByDescending { it.addedAt }
             .toList()
+    }
+
+    private fun tally(dir: File, extensions: Set<String>): Pair<Int, Long> {
+        val files = dir.listFiles() ?: return 0 to 0L
+        var count = 0
+        var bytes = 0L
+        for (f in files) {
+            if (f.isFile && f.extension.lowercase(Locale.ROOT) in extensions) {
+                count++
+                bytes += f.length()
+            }
+        }
+        return count to bytes
     }
 
     private fun importOne(
@@ -128,6 +171,7 @@ class MediaRepository(private val context: Context) {
             durationMs = if (video) durationMs(target) else 0L,
             isVideo = video,
             addedAt = target.lastModified(),
+            kind = if (video) MediaKind.VIDEO else MediaKind.PHOTO,
         )
     }
 

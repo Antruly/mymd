@@ -30,11 +30,14 @@ adb exec-out screencap -p > /tmp/shot.png
 app/src/main/kotlin/com/mymd/app/
   MainActivity.kt            single activity, NavHost + theme
   ui/theme/Theme.kt          colors + shapes from SPEC §6
-  ui/HomeScreen.kt           media grid (videos/photos), import FAB
-  ui/PlayerScreen.kt         ExoPlayer, controls, loop modes, entries to editor
+  ui/HomeScreen.kt           file-manager overview: videos/photos/audio rows
+  ui/FolderScreen.kt         list/grid of one media kind, per-item menu
+  ui/PhotoViewer.kt          full-screen photo pager
+  ui/PlayerScreen.kt         ExoPlayer (video + audio), loop modes, extract menu
   ui/TrimScreen.kt           trim range UI + export
   ui/MosaicScreen.kt         draggable mosaic rect + export
-  ui/VaultScreen.kt          unlock, encrypted grid, encrypt-import, export key
+  ui/VaultScreen.kt          hidden-entry vault: unlock (key+password), encrypted grid
+  crypto/LocalKeyVault.kt    AndroidKeystore wrap/unwrap of the master key
   ui/SettingsScreen.kt       paths, key state, key export/import
   data/MediaRepository.kt    scan media dirs, copy from SAF URIs, delete
   data/VaultStore.kt         index.json, blob files, encrypt / list / delete

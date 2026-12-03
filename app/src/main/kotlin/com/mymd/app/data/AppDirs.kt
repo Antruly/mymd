@@ -28,11 +28,12 @@ object AppDirs {
 
     val videos: File get() = File(root(), "media/videos")
     val photos: File get() = File(root(), "media/photos")
+    val audio: File get() = File(root(), "media/audio")
     val vault: File get() = File(root(), "vault")
     val work: File get() = File(root(), "work")
 
     fun ensure() {
-        for (dir in listOf(videos, photos, vault, work)) {
+        for (dir in listOf(videos, photos, audio, vault, work)) {
             if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
                 throw IOException("could not create directory: $dir")
             }

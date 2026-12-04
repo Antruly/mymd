@@ -30,6 +30,7 @@ import com.mymd.app.ui.FolderScreen
 import com.mymd.app.ui.HomeScreen
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.LocalMediaImageLoader
+import com.mymd.app.ui.MediaTrashScreen
 import com.mymd.app.ui.MosaicScreen
 import com.mymd.app.ui.PhotoEditorScreen
 import com.mymd.app.ui.PhotoViewer
@@ -112,10 +113,12 @@ class MainActivity : ComponentActivity() {
                                 )
                             Screen.Vault -> VaultScreen(vaultStore, repository)
                             Screen.Settings -> SettingsScreen(
+                                repository = repository,
                                 store = vaultStore,
                                 themeMode = themeMode,
                                 onThemeChange = { themeMode = it },
                             )
+                            Screen.MediaTrash -> MediaTrashScreen(repository)
                             Screen.About -> AboutScreen()
                             Screen.DebugRender -> com.mymd.app.ui.DebugRenderScreen()
                         }

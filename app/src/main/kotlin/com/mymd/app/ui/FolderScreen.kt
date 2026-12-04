@@ -34,7 +34,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Photo
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -42,10 +41,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,6 +74,7 @@ import com.mymd.app.ui.util.formatDate
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 private fun kindLabel(kind: MediaKind): String = when (kind) {
@@ -345,6 +346,7 @@ fun FolderScreen(repository: MediaRepository, kind: MediaKind) {
     var loaded by remember { mutableStateOf(false) }
     var grid by remember(kind) { mutableStateOf(kind != MediaKind.AUDIO) }
     var pendingDelete by remember { mutableStateOf<MediaItem?>(null) }
+    var pendingPermanent by remember { mutableStateOf<MediaItem?>(null) }
 
     suspend fun refresh() {
         items = when (kind) {
@@ -537,33 +539,65 @@ fun FolderScreen(repository: MediaRepository, kind: MediaKind) {
         }
     }
 
+    /** Moves to `media/.trash/` with a five-second undo (issue #33). */
+    fun trash(target: MediaItem) {
+        scope.launch {
+            val id = repository.trash(target)
+            refresh()
+            if (id == null) {
+                snackbarHostState.showSnackbar("删除失败")
+                return@launch
+            }
+            val action = withTimeoutOrNull(5_000L) {
+                snackbarHostState.showSnackbar(
+                    message = "已删除 · 可在 7 天内撤销",
+                    actionLabel = "撤销",
+                    withDismissAction = false,
+                    duration = SnackbarDuration.Indefinite,
+                )
+            }
+            if (action == SnackbarResult.ActionPerformed) {
+                repository.restoreTrash(listOf(id))
+                refresh()
+                snackbarHostState.showSnackbar("已恢复")
+            }
+        }
+    }
+
+    /** Bypasses the bin: the explicit "imported originals must go" path. */
+    fun purge(target: MediaItem) {
+        scope.launch {
+            val ok = runCatching { repository.delete(target) }.isSuccess
+            refresh()
+            snackbarHostState.showSnackbar(if (ok) "已彻底删除" else "删除失败")
+        }
+    }
+
     pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            containerColor = Palette.Surface,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("删除文件") },
-            text = { Text("确定删除「${target.name}」？此操作无法撤销。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    scope.launch {
-                        try {
-                            repository.delete(target)
-                            refresh()
-                        } catch (t: Throwable) {
-                            snackbarHostState.showSnackbar("删除失败")
-                        }
-                    }
-                }) {
-                    Text("删除", color = Palette.Danger)
-                }
+        DeleteMediaDialog(
+            fileName = target.name,
+            sizeBytes = target.sizeBytes,
+            onDismiss = { pendingDelete = null },
+            onTrash = {
+                pendingDelete = null
+                trash(target)
             },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text("取消", color = Palette.Muted)
-                }
+            onPermanent = {
+                pendingDelete = null
+                pendingPermanent = target
+            },
+        )
+    }
+
+    pendingPermanent?.let { target ->
+        PermanentDeleteDialog(
+            fileName = target.name,
+            count = 1,
+            totalBytes = target.sizeBytes,
+            onDismiss = { pendingPermanent = null },
+            onConfirm = {
+                pendingPermanent = null
+                purge(target)
             },
         )
     }

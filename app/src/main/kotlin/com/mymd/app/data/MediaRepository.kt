@@ -40,6 +40,10 @@ data class StickerImportResult(
  */
 class MediaRepository(private val context: Context) {
 
+    /** Plaintext recycle bin shared by every delete path (issue #33). */
+    val trashStore: MediaTrash by lazy { MediaTrash(AppDirs.mediaRoot) }
+
+
     private val videoExtensions = setOf("mp4", "mkv", "mov", "webm", "m4v", "avi", "3gp", "ts")
     private val photoExtensions = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
     private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
@@ -110,6 +114,40 @@ class MediaRepository(private val context: Context) {
             throw IOException("could not delete ${item.file.name}")
         }
         Unit
+    }
+
+    // ---- recycle bin (issue #33) ----------------------------------------
+
+    /** Moves [item] to `media/.trash/`; the returned id feeds [restoreTrash]. */
+    suspend fun trash(item: MediaItem): String? = withContext(Dispatchers.IO) {
+        trashStore.moveToTrash(item.file)
+    }
+
+    /** Moves a batch into the bin; returns the entry ids that were moved. */
+    suspend fun trashAll(items: List<MediaItem>): List<String> = withContext(Dispatchers.IO) {
+        items.mapNotNull { trashStore.moveToTrash(it.file) }
+    }
+
+    /** Deleted media waiting in the recycle bin, newest first. */
+    suspend fun listTrash(): List<MediaTrashEntry> = withContext(Dispatchers.IO) {
+        trashStore.list()
+    }
+
+    suspend fun trashCounts(): Map<MediaKind, Int> = withContext(Dispatchers.IO) {
+        trashStore.counts()
+    }
+
+    /** Restores [ids] (one undo action may cover a batch); returns how many. */
+    suspend fun restoreTrash(ids: List<String>): Int = withContext(Dispatchers.IO) {
+        trashStore.restoreAll(ids).size
+    }
+
+    suspend fun purgeTrash(id: String): Boolean = withContext(Dispatchers.IO) {
+        trashStore.purge(id)
+    }
+
+    suspend fun purgeExpiredTrash(): Int = withContext(Dispatchers.IO) {
+        trashStore.purgeExpired()
     }
 
     /**

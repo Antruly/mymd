@@ -4,7 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -33,6 +35,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -73,9 +77,9 @@ import com.mymd.app.model.videoTransitionAt
 import com.mymd.app.render.GlPreviewView
 import com.mymd.app.render.TransitionBlend
 import com.mymd.app.ui.components.TextFrame
+import com.mymd.app.ui.components.drawOverlaySelection
 import com.mymd.app.ui.components.drawStickerClip
 import com.mymd.app.ui.components.drawTextOverlay
-import com.mymd.app.ui.components.rotatePoint
 import com.mymd.app.ui.components.textFrameOf
 import com.mymd.app.ui.theme.Palette
 import kotlinx.coroutines.Dispatchers
@@ -100,29 +104,13 @@ private data class OverlayDrag(
     val mode: OverlayDragMode,
     val start: Offset,
     val centerPx: Offset,
+    val startBox: Rect,
     val initialSizePx: Int,
     val initialScale: Float,
     val initialRotation: Float,
-    val initialTransformX: Float,
-    val initialTransformY: Float,
     val initialDistance: Float,
     val initialAngle: Float,
-    val frameWidth: Float,
-    val frameHeight: Float,
 )
-
-/** Axis-aligned overlay bounds (before rotation) in picture pixels. */
-private data class OverlayRect(
-    val left: Float,
-    val top: Float,
-    val right: Float,
-    val bottom: Float,
-    val rotation: Float,
-) {
-    val center: Offset get() = Offset((left + right) / 2f, (top + bottom) / 2f)
-    val width: Float get() = right - left
-    val height: Float get() = bottom - top
-}
 
 /** Letterboxed picture area plus overlays, the gap timecode and the clock. */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -284,13 +272,34 @@ fun TimelinePreview(
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var drag by remember { mutableStateOf<OverlayDrag?>(null) }
+    // Highlighted handle after a tap; the next drag uses it without moving on
+    // the tap itself (issue #35).
+    var selectedHandle by remember { mutableStateOf<OverlayHandle?>(null) }
+    LaunchedEffect(selectedTextClipId) { selectedHandle = null }
     // PIP guide lines while a drag is snapped to a frame edge or centre.
     var pipGuide by remember { mutableStateOf<PipSnap?>(null) }
 
-    val handleRadiusPx = with(density) { 22.dp.toPx() }
-    val rotateOffsetPx = with(density) { 28.dp.toPx() }
+    val densityPx = density.density
+    val handleVisualRadiusPx = HANDLE_VISUAL_DP * densityPx / 2f
+    val bodySlopPx = BODY_DRAG_SLOP_DP * densityPx
+    // Room around the picture for the 8 dp outset handles and their 48 dp
+    // hit targets, drawn on a canvas that is not clipped to the picture.
+    val handleMarginDp = (HANDLE_HIT_DP / 2f + HANDLE_OUTSET_DP + 4f).dp
+    val handleMarginPx = with(density) { handleMarginDp.toPx() }
     // Overlay drags snap to the picture's centre lines and edges (issue #6).
     val overlaySnapPx = with(density) { 8.dp.toPx() }
+
+    /**
+     * The letterboxed picture inside the expanded handle canvas. The canvas
+     * reaches [handleMarginPx] past each picture edge so an 8 dp outset handle
+     * stays fully visible and its 48 dp target is reachable (issue #35).
+     */
+    fun picture(): PictureRect = PictureRect(
+        left = handleMarginPx,
+        top = handleMarginPx,
+        width = canvasSize.width.toFloat(),
+        height = canvasSize.height.toFloat(),
+    )
 
     fun textClip(id: String?): Clip? =
         id?.let { clipId -> latestClips.firstOrNull { it.id == clipId && it.text != null } }
@@ -315,40 +324,47 @@ fun TimelinePreview(
         )
     }
 
-    /** Bounds of a text block or a sticker square, in picture pixels. */
-    fun rectOf(clip: Clip): OverlayRect? {
+    /**
+     * The overlay's unrotated bounds in normalised picture coordinates. Text
+     * uses the shared [textFrameOf] layout; a sticker uses the export's
+     * `stickerSidePx` rule. Both are then divided by the picture size, so the
+     * handles, the hit test and the exporter speak the same units.
+     */
+    fun boxOf(clip: Clip): Rect? {
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return null
+        val width = canvasSize.width.toFloat()
+        val height = canvasSize.height.toFloat()
         if (clip.text != null) {
             val frame = frameOf(clip, placeholder = TEXT_PLACEHOLDER)
             if (frame.isEmpty) return null
-            return OverlayRect(
-                left = frame.left,
-                top = frame.top,
-                right = frame.right,
-                bottom = frame.bottom,
-                rotation = clip.transform.rotation,
+            return Rect(
+                left = (frame.left / width).coerceIn(-1f, 2f),
+                top = (frame.top / height).coerceIn(-1f, 2f),
+                right = (frame.right / width).coerceIn(-1f, 2f),
+                bottom = (frame.bottom / height).coerceIn(-1f, 2f),
             )
         }
-        val side = stickerSidePx(canvasSize.width.toFloat(), clip.transform.scale)
+        val side = stickerSidePx(width, clip.transform.scale)
         if (side <= 0f) return null
         val center = clipCenter(clip)
-        return OverlayRect(
-            left = center.x - side / 2f,
-            top = center.y - side / 2f,
-            right = center.x + side / 2f,
-            bottom = center.y + side / 2f,
-            rotation = clip.transform.rotation,
+        return Rect(
+            left = (center.x - side / 2f) / width,
+            top = (center.y - side / 2f) / height,
+            right = (center.x + side / 2f) / width,
+            bottom = (center.y + side / 2f) / height,
         )
+    }
+
+    fun overlayHit(position: Offset, clip: Clip): OverlayHit {
+        val box = boxOf(clip) ?: return OverlayHit.None
+        return hitTest(position, picture(), box, clip.transform.rotation, densityPx)
     }
 
     fun hitOverlay(position: Offset): Clip? {
         if (canvasSize.width == 0 || canvasSize.height == 0) return null
         // The last drawn overlay is the topmost one, so test in reverse.
         return latestClips.asReversed().firstOrNull { clip ->
-            val rect = rectOf(clip) ?: return@firstOrNull false
-            val local = rotatePoint(position, rect.center, -rect.rotation)
-            local.x in rect.left - 4f..rect.right + 4f &&
-                local.y in rect.top - 4f..rect.bottom + 4f
+            overlayHit(position, clip) != OverlayHit.None
         }
     }
 
@@ -394,9 +410,6 @@ fun TimelinePreview(
             modifier = Modifier
                 .align(Alignment.Center)
                 .size(frameWidth, frameHeight)
-                // PIP and overlays stay inside the picture; nothing spills
-                // into the letterbox bars.
-                .clipToBounds()
                 .onSizeChanged(onPictureSize),
         ) {
             if (useGl) {
@@ -553,170 +566,8 @@ fun TimelinePreview(
             ComposeCanvas(
                 Modifier
                     .fillMaxSize()
-                    .onSizeChanged { canvasSize = it }
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = { position ->
-                                if (editingClipId != null) {
-                                    val rect = textClip(editingClipId)?.let { rectOf(it) }
-                                    val inside = rect != null &&
-                                        position.x in rect.left..rect.right &&
-                                        position.y in rect.top..rect.bottom
-                                    if (!inside) commitEditing()
-                                    return@detectTapGestures
-                                }
-                                latestOnSelect(hitOverlay(position)?.id)
-                            },
-                            onDoubleTap = { position ->
-                                val hit = hitOverlay(position)
-                                if (hit != null && hit.text != null) startEditing(hit)
-                            },
-                        )
-                    }
-                    .pointerInput(Unit) {
-                        detectDragGestures(
-                            onDragStart = { position ->
-                                if (editingClipId != null) return@detectDragGestures
-                                val size = canvasSize
-                                if (size.width == 0 || size.height == 0) return@detectDragGestures
-                                var target = latestSelected?.let { overlayClip(it) }
-                                if (target == null) target = hitOverlay(position)
-                                if (target == null) return@detectDragGestures
-                                val rect = rectOf(target) ?: return@detectDragGestures
-                                val center = clipCenter(target)
-                                val pivot = rect.center
-                                val corners = listOf(
-                                    Offset(rect.left, rect.top),
-                                    Offset(rect.right, rect.top),
-                                    Offset(rect.left, rect.bottom),
-                                    Offset(rect.right, rect.bottom),
-                                ).map { rotatePoint(it, pivot, target.transform.rotation) }
-                                val rotateHandle = rotatePoint(
-                                    Offset(rect.center.x, rect.top - rotateOffsetPx),
-                                    pivot,
-                                    target.transform.rotation,
-                                )
-                                val mode = when {
-                                    hypot(
-                                        (position.x - rotateHandle.x).toDouble(),
-                                        (position.y - rotateHandle.y).toDouble(),
-                                    ) <= handleRadiusPx -> OverlayDragMode.ROTATE
-                                    corners.any {
-                                        hypot(
-                                            (position.x - it.x).toDouble(),
-                                            (position.y - it.y).toDouble(),
-                                        ) <= handleRadiusPx
-                                    } -> OverlayDragMode.SCALE
-                                    else -> OverlayDragMode.MOVE
-                                }
-                                drag = OverlayDrag(
-                                    clipId = target.id,
-                                    mode = mode,
-                                    start = position,
-                                    centerPx = center,
-                                    initialSizePx = target.text?.sizePx ?: 42,
-                                    initialScale = target.transform.scale,
-                                    initialRotation = target.transform.rotation,
-                                    initialTransformX = target.transform.x,
-                                    initialTransformY = target.transform.y,
-                                    initialDistance = hypot(
-                                        (position.x - center.x).toDouble(),
-                                        (position.y - center.y).toDouble(),
-                                    ).toFloat().coerceAtLeast(1f),
-                                    initialAngle = atan2(
-                                        (position.y - center.y).toDouble(),
-                                        (position.x - center.x).toDouble(),
-                                    ).toFloat(),
-                                    frameWidth = size.width.toFloat(),
-                                    frameHeight = size.height.toFloat(),
-                                )
-                                latestOnSelect(target.id)
-                                latestEditStart()
-                            },
-                            onDragEnd = {
-                                if (drag != null) {
-                                    drag = null
-                                    latestEditEnd()
-                                }
-                            },
-                            onDragCancel = {
-                                if (drag != null) {
-                                    drag = null
-                                    latestEditEnd()
-                                }
-                            },
-                        ) { change, _ ->
-                            val state = drag ?: return@detectDragGestures
-                            change.consume()
-                            val clip = overlayClip(state.clipId) ?: return@detectDragGestures
-                            val pos = change.position
-                            val next = when (state.mode) {
-                                OverlayDragMode.MOVE -> {
-                                    var cx = (state.centerPx.x + (pos.x - state.start.x))
-                                        .coerceIn(0f, state.frameWidth)
-                                    var cy = (state.centerPx.y + (pos.y - state.start.y))
-                                        .coerceIn(0f, state.frameHeight)
-                                    val rect = rectOf(clip)
-                                    if (rect != null) {
-                                        fun snap(
-                                            value: Float,
-                                            half: Float,
-                                            extent: Float,
-                                        ): Float {
-                                            val target = listOf(extent / 2f, half, extent - half)
-                                                .minByOrNull { abs(value - it) }
-                                            return if (target != null && abs(value - target) <= overlaySnapPx) {
-                                                target
-                                            } else {
-                                                value
-                                            }
-                                        }
-                                        cx = snap(cx, rect.width / 2f, state.frameWidth)
-                                        cy = snap(cy, rect.height / 2f, state.frameHeight)
-                                    }
-                                    clip.copy(
-                                        transform = clip.transform.copy(
-                                            x = cx / state.frameWidth - 0.5f,
-                                            y = cy / state.frameHeight - 0.5f,
-                                        ),
-                                    )
-                                }
-                                OverlayDragMode.SCALE -> {
-                                    val distance = hypot(
-                                        (pos.x - state.centerPx.x).toDouble(),
-                                        (pos.y - state.centerPx.y).toDouble(),
-                                    ).toFloat()
-                                    val ratio = distance / state.initialDistance
-                                    if (clip.text != null) {
-                                        val sizePx = (state.initialSizePx * ratio)
-                                            .roundToInt().coerceIn(12, 120)
-                                        clip.copy(text = clip.text.copy(sizePx = sizePx))
-                                    } else {
-                                        clip.copy(
-                                            transform = clip.transform.copy(
-                                                scale = (state.initialScale * ratio)
-                                                    .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE),
-                                            ),
-                                        )
-                                    }
-                                }
-                                OverlayDragMode.ROTATE -> {
-                                    val angle = atan2(
-                                        (pos.y - state.centerPx.y).toDouble(),
-                                        (pos.x - state.centerPx.x).toDouble(),
-                                    ).toFloat()
-                                    val degrees = state.initialRotation +
-                                        Math.toDegrees((angle - state.initialAngle).toDouble()).toFloat()
-                                    clip.copy(
-                                        transform = clip.transform.copy(
-                                            rotation = ((degrees + 180f) % 360f + 360f) % 360f - 180f,
-                                        ),
-                                    )
-                                }
-                            }
-                            latestLive(next)
-                        }
-                    },
+                    .clipToBounds()
+                    .onSizeChanged { canvasSize = it },
             ) {
                 if (size.width <= 0f || size.height <= 0f) return@ComposeCanvas
                 overlayClips.forEach { clip ->
@@ -768,108 +619,6 @@ fun TimelinePreview(
                     }
                 }
 
-                // Dashed selection frame, four corner handles and a rotate
-                // handle, all following the overlay's own rotation.
-                val selected = overlayClip(selectedTextClipId)?.takeIf { it.id != editingClipId }
-                val rect = selected?.let { rectOf(it) }
-                if (selected != null && rect != null) {
-                    val accent = Palette.Accent
-                    val dash = androidx.compose.ui.graphics.PathEffect
-                        .dashPathEffect(floatArrayOf(10f, 6f))
-                    rotate(selected.transform.rotation, rect.center) {
-                        drawLine(
-                            color = accent,
-                            start = Offset(rect.left, rect.top),
-                            end = Offset(rect.right, rect.top),
-                            strokeWidth = 2f,
-                            pathEffect = dash,
-                        )
-                        drawLine(
-                            color = accent,
-                            start = Offset(rect.right, rect.top),
-                            end = Offset(rect.right, rect.bottom),
-                            strokeWidth = 2f,
-                            pathEffect = dash,
-                        )
-                        drawLine(
-                            color = accent,
-                            start = Offset(rect.right, rect.bottom),
-                            end = Offset(rect.left, rect.bottom),
-                            strokeWidth = 2f,
-                            pathEffect = dash,
-                        )
-                        drawLine(
-                            color = accent,
-                            start = Offset(rect.left, rect.bottom),
-                            end = Offset(rect.left, rect.top),
-                            strokeWidth = 2f,
-                            pathEffect = dash,
-                        )
-                        val handleRadius = with(density) { 5.dp.toPx() }
-                        listOf(
-                            Offset(rect.left, rect.top),
-                            Offset(rect.right, rect.top),
-                            Offset(rect.left, rect.bottom),
-                            Offset(rect.right, rect.bottom),
-                        ).forEach { point ->
-                            drawCircle(Color.White, handleRadius, point)
-                            drawCircle(accent, handleRadius * 0.55f, point)
-                        }
-                        val topCenter = Offset(rect.center.x, rect.top)
-                        val rotateHandle = Offset(rect.center.x, rect.top - rotateOffsetPx)
-                        drawLine(accent, topCenter, rotateHandle, strokeWidth = 2f)
-                        drawCircle(Color.White, handleRadius, rotateHandle)
-                        drawCircle(accent, handleRadius * 0.55f, rotateHandle)
-                    }
-                }
-
-                // PIP selection frame and drag guides (issue #11). The box
-                // uses the same layout as PipGestureLayer.
-                val pipLayout = pipClip?.let {
-                    PipLayout.of(
-                        it.transform,
-                        IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                    )
-                }
-                if (pipSelected && pipLayout != null) {
-                    val accent = Palette.Accent2
-                    val dash = androidx.compose.ui.graphics.PathEffect
-                        .dashPathEffect(floatArrayOf(10f, 6f))
-                    val center = pipLayout.centerPx
-                    rotate(pipLayout.rotation, center) {
-                        val left = pipLayout.leftPx
-                        val top = pipLayout.topPx
-                        val right = left + pipLayout.widthPx
-                        val bottom = top + pipLayout.heightPx
-                        drawRect(
-                            color = accent,
-                            topLeft = Offset(left, top),
-                            size = androidx.compose.ui.geometry.Size(
-                                pipLayout.widthPx,
-                                pipLayout.heightPx,
-                            ),
-                            style = androidx.compose.ui.graphics.drawscope.Stroke(
-                                width = 2f,
-                                pathEffect = dash,
-                            ),
-                        )
-                        val handleRadius = with(density) { 5.dp.toPx() }
-                        listOf(
-                            Offset(left, top),
-                            Offset(right, top),
-                            Offset(left, bottom),
-                            Offset(right, bottom),
-                        ).forEach { point ->
-                            drawCircle(Color.White, handleRadius, point)
-                            drawCircle(accent, handleRadius * 0.55f, point)
-                        }
-                        val topCenter = Offset(center.x, top)
-                        val rotateHandle = Offset(center.x, top - rotateOffsetPx)
-                        drawLine(accent, topCenter, rotateHandle, strokeWidth = 2f)
-                        drawCircle(Color.White, handleRadius, rotateHandle)
-                        drawCircle(accent, handleRadius * 0.55f, rotateHandle)
-                    }
-                }
                 pipGuide?.guideX?.let { fraction ->
                     val x = fraction * size.width
                     drawLine(
@@ -886,6 +635,269 @@ fun TimelinePreview(
                         start = Offset(0f, y),
                         end = Offset(size.width, y),
                         strokeWidth = 1.5f,
+                    )
+                }
+            }
+
+            // Handles and gestures live on a canvas larger than the picture,
+            // so a corner handle at the picture edge stays visible and its
+            // 48 dp target can be touched (issue #35). The dashed frame is
+            // drawn here too; content stays on the picture canvas above.
+            ComposeCanvas(
+                Modifier
+                    .offset(0.dp - handleMarginDp, 0.dp - handleMarginDp)
+                    .requiredSize(
+                        frameWidth + handleMarginDp * 2,
+                        frameHeight + handleMarginDp * 2,
+                    )
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { position ->
+                                if (editingClipId != null) {
+                                    val box = textClip(editingClipId)?.let { boxOf(it) }
+                                    val inside = box != null &&
+                                        boxContains(position, picture(), box, 0f)
+                                    if (!inside) commitEditing()
+                                    return@detectTapGestures
+                                }
+                                latestOnSelect(hitOverlay(position)?.id)
+                            },
+                            onDoubleTap = { position ->
+                                val hit = hitOverlay(position)
+                                if (hit != null && hit.text != null) startEditing(hit)
+                            },
+                        )
+                    }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (editingClipId != null) return@awaitEachGesture
+                            val picture = picture()
+                            if (picture.width <= 0f || picture.height <= 0f) {
+                                return@awaitEachGesture
+                            }
+                            val selected = latestSelected?.let { overlayClip(it) }
+                            var startClip: Clip? = null
+                            var hit: OverlayHit = OverlayHit.None
+                            if (selected != null) {
+                                hit = overlayHit(down.position, selected)
+                                if (hit != OverlayHit.None) startClip = selected
+                            }
+                            if (startClip == null) {
+                                startClip = latestClips.asReversed().firstOrNull {
+                                    overlayHit(down.position, it) != OverlayHit.None
+                                }
+                                if (startClip != null) {
+                                    hit = overlayHit(down.position, startClip!!)
+                                }
+                            }
+                            val clip = startClip ?: return@awaitEachGesture
+                            val box = boxOf(clip) ?: return@awaitEachGesture
+                            val centerPx = toScreen(box.center.x, box.center.y, picture)
+                            val startDistance = hypot(
+                                (down.position.x - centerPx.x).toDouble(),
+                                (down.position.y - centerPx.y).toDouble(),
+                            ).toFloat().coerceAtLeast(1f)
+                            val startAngle = atan2(
+                                (down.position.y - centerPx.y).toDouble(),
+                                (down.position.x - centerPx.x).toDouble(),
+                            ).toFloat()
+                            val handle = (hit as? OverlayHit.Handle)?.handle
+                            val mode = when (handle) {
+                                OverlayHandle.ROTATION -> OverlayDragMode.ROTATE
+                                null -> OverlayDragMode.MOVE
+                                else -> OverlayDragMode.SCALE
+                            }
+                            // A tap that lands on a handle selects it without
+                            // moving the overlay; only travel starts an edit.
+                            if (handle != null) selectedHandle = handle
+                            latestOnSelect(clip.id)
+                            var active = false
+                            var pinchSeen = false
+                            var pinchBase = clip
+                            var pinchSpan = 1f
+                            var pinchAngle = 0f
+                            var pinchCentroid = Offset.Zero
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+                                if (pressed.size >= 2) {
+                                    val points = pressed.map { it.position }
+                                    val centroid = points.reduce { a, b -> a + b } /
+                                        points.size.toFloat()
+                                    val span = hypot(
+                                        (points[0].x - points[1].x).toDouble(),
+                                        (points[0].y - points[1].y).toDouble(),
+                                    ).toFloat().coerceAtLeast(1f)
+                                    val angle = atan2(
+                                        (points[1].y - points[0].y).toDouble(),
+                                        (points[1].x - points[0].x).toDouble(),
+                                    ).toFloat()
+                                    if (!pinchSeen) {
+                                        pinchSeen = true
+                                        pinchBase = overlayClip(clip.id) ?: clip
+                                        pinchSpan = span
+                                        pinchAngle = angle
+                                        pinchCentroid = centroid
+                                        if (!active) {
+                                            active = true
+                                            latestEditStart()
+                                        }
+                                    }
+                                    val zoom = (span / pinchSpan)
+                                        .takeIf { it.isFinite() } ?: 1f
+                                    val rotationDelta = Math.toDegrees(
+                                        (angle - pinchAngle).toDouble(),
+                                    ).toFloat()
+                                    val baseCenter = Offset(
+                                        (0.5f + pinchBase.transform.x) * picture.width,
+                                        (0.5f + pinchBase.transform.y) * picture.height,
+                                    )
+                                    val newCenter = baseCenter + (centroid - pinchCentroid)
+                                    val baseText = pinchBase.text
+                                    val next = pinchBase.copy(
+                                        text = baseText?.copy(
+                                            sizePx = (baseText.sizePx * zoom)
+                                                .roundToInt().coerceIn(12, 120),
+                                        ),
+                                        transform = pinchBase.transform.copy(
+                                            scale = if (baseText == null) {
+                                                (pinchBase.transform.scale * zoom)
+                                                    .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE)
+                                            } else {
+                                                pinchBase.transform.scale
+                                            },
+                                            rotation = normalizeDegrees(
+                                                pinchBase.transform.rotation + rotationDelta,
+                                            ),
+                                            x = (newCenter.x / picture.width - 0.5f)
+                                                .coerceIn(-0.5f, 0.5f),
+                                            y = (newCenter.y / picture.height - 0.5f)
+                                                .coerceIn(-0.5f, 0.5f),
+                                        ),
+                                    )
+                                    latestLive(next)
+                                    event.changes.forEach { if (it.pressed) it.consume() }
+                                    continue
+                                }
+                                // Dropping from two fingers to one would jump
+                                // the scale/rotation; end the gesture instead.
+                                if (pinchSeen) break
+                                val point = pressed.first().position
+                                val travelled = hypot(
+                                    (point.x - down.position.x).toDouble(),
+                                    (point.y - down.position.y).toDouble(),
+                                ).toFloat()
+                                if (!active) {
+                                    if (handle != null && travelled <= 1f) continue
+                                    if (handle == null && travelled <= bodySlopPx) continue
+                                    active = true
+                                    latestEditStart()
+                                }
+                                val next = when (mode) {
+                                    OverlayDragMode.MOVE -> {
+                                        var cx = (centerPx.x + (point.x - down.position.x))
+                                            .coerceIn(0f, picture.width)
+                                        var cy = (centerPx.y + (point.y - down.position.y))
+                                            .coerceIn(0f, picture.height)
+                                        fun snap(
+                                            value: Float,
+                                            half: Float,
+                                            extent: Float,
+                                        ): Float {
+                                            val target = listOf(extent / 2f, half, extent - half)
+                                                .minByOrNull { abs(value - it) }
+                                            return if (target != null &&
+                                                abs(value - target) <= overlaySnapPx
+                                            ) {
+                                                target
+                                            } else {
+                                                value
+                                            }
+                                        }
+                                        cx = snap(cx, box.width * picture.width / 2f, picture.width)
+                                        cy = snap(cy, box.height * picture.height / 2f, picture.height)
+                                        clip.copy(
+                                            transform = clip.transform.copy(
+                                                x = cx / picture.width - 0.5f,
+                                                y = cy / picture.height - 0.5f,
+                                            ),
+                                        )
+                                    }
+                                    OverlayDragMode.SCALE -> {
+                                        val distance = hypot(
+                                            (point.x - centerPx.x).toDouble(),
+                                            (point.y - centerPx.y).toDouble(),
+                                        ).toFloat()
+                                        val ratio = distance / startDistance
+                                        if (clip.text != null) {
+                                            clip.copy(
+                                                text = clip.text.copy(
+                                                    sizePx = (clip.text.sizePx * ratio)
+                                                        .roundToInt().coerceIn(12, 120),
+                                                ),
+                                            )
+                                        } else {
+                                            clip.copy(
+                                                transform = clip.transform.copy(
+                                                    scale = (clip.transform.scale * ratio)
+                                                        .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    OverlayDragMode.ROTATE -> {
+                                        val angle = atan2(
+                                            (point.y - centerPx.y).toDouble(),
+                                            (point.x - centerPx.x).toDouble(),
+                                        ).toFloat()
+                                        val degrees = clip.transform.rotation +
+                                            Math.toDegrees((angle - startAngle).toDouble()).toFloat()
+                                        clip.copy(
+                                            transform = clip.transform.copy(
+                                                rotation = normalizeDegrees(degrees),
+                                            ),
+                                        )
+                                    }
+                                }
+                                latestLive(next)
+                                event.changes.forEach { if (it.pressed) it.consume() }
+                            }
+                            if (active) latestEditEnd()
+                        }
+                    }            ) {
+                if (size.width <= 0f || size.height <= 0f) return@ComposeCanvas
+                val selected = overlayClip(selectedTextClipId)?.takeIf { it.id != editingClipId }
+                val selectedBox = selected?.let { boxOf(it) }
+                if (selected != null && selectedBox != null) {
+                    drawOverlaySelection(
+                        picture = picture(),
+                        box = selectedBox,
+                        rotationDeg = selected.transform.rotation,
+                        accent = Palette.Accent,
+                        densityPx = densityPx,
+                        selectedHandle = selectedHandle,
+                    )
+                }
+                val pipLayout = pipClip?.let {
+                    PipLayout.of(it.transform, canvasSize)
+                }
+                if (pipSelected && pipLayout != null) {
+                    val pictureWidth = canvasSize.width.toFloat()
+                    val pictureHeight = canvasSize.height.toFloat()
+                    val pipBox = Rect(
+                        pipLayout.leftPx / pictureWidth,
+                        pipLayout.topPx / pictureHeight,
+                        (pipLayout.leftPx + pipLayout.widthPx) / pictureWidth,
+                        (pipLayout.topPx + pipLayout.heightPx) / pictureHeight,
+                    )
+                    drawOverlaySelection(
+                        picture = picture(),
+                        box = pipBox,
+                        rotationDeg = pipLayout.rotation,
+                        accent = Palette.Accent2,
+                        densityPx = densityPx,
                     )
                 }
             }

@@ -3,12 +3,23 @@ package com.mymd.app.edit
 import java.util.Locale
 import kotlin.math.roundToInt
 
-/** Normalised crop region, 0..1 of the frame. */
-data class MosaicRect(val left: Float, val top: Float, val width: Float, val height: Float)
+/**
+ * Normalised crop region, 0..1 of the frame. [rotation] is the box's screen
+ * rotation in degrees; only renderers that can rotate (the photo editor) use
+ * it, and the ffmpeg mosaic chain always sees 0 (issue #35).
+ */
+data class MosaicRect(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+    val rotation: Float = 0f,
+)
 
 /**
  * Sticker draw rect in output pixels (top-left + size) and the optional display
- * window. [alpha] is 0..1; ffmpeg rounds it to two decimals.
+ * window. [alpha] is 0..1; ffmpeg rounds it to two decimals. [rotation] is in
+ * degrees and rotates the PNG about its centre before it is overlaid (#35).
  */
 data class StickerSpec(
     val path: String,
@@ -19,6 +30,7 @@ data class StickerSpec(
     val startMs: Long,
     val endMs: Long,
     val alpha: Float,
+    val rotation: Float = 0f,
 )
 
 /** One `drawtext` step of an animated text window: the sub-window it is
@@ -326,8 +338,17 @@ object EditPlan {
         val (x, y, w, h) = stickerPixels(sticker)
         val (start, end) = window(sticker.startMs, sticker.endMs, durationMs)
         val alpha = alphaText(sticker.alpha)
-        val filter = "[1:v]scale=$w:$h,format=rgba,colorchannelmixer=aa=$alpha[st];" +
-            "[0:v][st]overlay=$x:$y:enable=between(t\\,${seconds(start)}\\,${seconds(end)})[v]"
+        val rotation = stickerRotation(sticker)
+        val stickerChain = "scale=$w:$h,format=rgba,$rotation" +
+            "colorchannelmixer=aa=$alpha[st]"
+        val position = if (rotation.isEmpty()) {
+            "$x:$y"
+        } else {
+            // A rotated PNG grows around its centre; keep the same centre.
+            "($x+(w-overlay_w)/2):($y+(h-overlay_h)/2)"
+        }
+        val filter = "[1:v]$stickerChain;" +
+            "[0:v][st]overlay=$position:enable=between(t\\,${seconds(start)}\\,${seconds(end)})[v]"
         return listOf(
             "-y",
             "-i", input,
@@ -365,11 +386,18 @@ object EditPlan {
         val (sx, sy, sw, sh) = stickerPixels(sticker)
         val (start, end) = window(sticker.startMs, sticker.endMs, durationMs)
         val alpha = alphaText(sticker.alpha)
+        val rotation = stickerRotation(sticker)
+        val position = if (rotation.isEmpty()) {
+            "$sx:$sy"
+        } else {
+            "($sx+(w-overlay_w)/2):($sy+(h-overlay_h)/2)"
+        }
         val filter = "[0:v]split=2[base][c];" +
             "[c]crop=$mw:$mh:$mx:$my,pixelize=w=$block:h=$block[m];" +
             "[base][m]overlay=$mx:$my[v0];" +
-            "[1:v]scale=$sw:$sh,format=rgba,colorchannelmixer=aa=$alpha[st];" +
-            "[v0][st]overlay=$sx:$sy:enable=between(t\\,${seconds(start)}\\,${seconds(end)})[v]"
+            "[1:v]scale=$sw:$sh,format=rgba,$rotation" +
+            "colorchannelmixer=aa=$alpha[st];" +
+            "[v0][st]overlay=$position:enable=between(t\\,${seconds(start)}\\,${seconds(end)})[v]"
         return listOf(
             "-y",
             "-i", input,
@@ -679,6 +707,14 @@ object EditPlan {
     }
 
     /** Sticker pixel rect: top-left clamped to >= 0, size at least 1x1. */
+    /** `rotate=...` filter fragment, or "" for an unrotated sticker. */
+    private fun stickerRotation(sticker: StickerSpec): String {
+        if (!sticker.rotation.isFinite() || sticker.rotation == 0f) return ""
+        val degrees = decimal(((sticker.rotation + 180f) % 360f + 360f) % 360f - 180f)
+        val radius = "$degrees*PI/180"
+        return "rotate=a=$radius:ow=rotw($radius):oh=roth($radius):fillcolor=none,"
+    }
+
     private fun stickerPixels(sticker: StickerSpec): Pix {
         require(sticker.alpha.isFinite()) { "alpha must be finite" }
         return Pix(

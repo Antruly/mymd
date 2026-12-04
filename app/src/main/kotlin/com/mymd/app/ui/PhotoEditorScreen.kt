@@ -12,7 +12,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -45,14 +47,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect as GeoRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -60,12 +65,14 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.edit.MosaicRect
 import com.mymd.app.model.MediaItem
+import com.mymd.app.model.stickerSidePx
 import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.AuroraBackground
 import com.mymd.app.ui.components.ExportDialog
@@ -81,7 +88,20 @@ import com.mymd.app.ui.components.TextControls
 import com.mymd.app.ui.components.TextOverlay
 import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.components.decodeSticker
+import com.mymd.app.ui.components.drawOverlaySelection
 import com.mymd.app.ui.components.renderEmojiBitmap
+import com.mymd.app.ui.editor.BODY_DRAG_SLOP_DP
+import com.mymd.app.ui.editor.MIN_MOSAIC_BOX_DP
+import com.mymd.app.ui.editor.OverlayHandle
+import com.mymd.app.ui.editor.OverlayHit
+import com.mymd.app.ui.editor.PictureRect
+import com.mymd.app.ui.editor.boxCorners
+import com.mymd.app.ui.editor.hitTest
+import com.mymd.app.ui.editor.normalizeDegrees
+import com.mymd.app.ui.editor.pictureRect
+import com.mymd.app.ui.editor.resizeBox
+import com.mymd.app.ui.editor.rotateAround
+import com.mymd.app.ui.editor.toScreen
 import com.mymd.app.ui.theme.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -92,13 +112,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 private enum class PhotoTab { MOSAIC, STICKER, TEXT }
 
-/** Text sizes are authored against this picture height and scaled on export. */
-private const val TEXT_REFERENCE_HEIGHT = 1080f
+/** Text sizes are authored against this picture width and scaled on export. */
+private const val TEXT_REFERENCE_WIDTH = 1080f
 
 /** Drag mode for the mosaic rectangle overlay. */
 private enum class PhotoDragMode { MOVE, RESIZE }
@@ -112,7 +134,14 @@ private class PixelScratch {
     private var bitmap: Bitmap? = null
     private val canvas = AndroidCanvas()
 
-    fun render(source: Bitmap, srcRect: Rect, dstRect: Rect, divisions: Int, target: AndroidCanvas) {
+    fun render(
+        source: Bitmap,
+        srcRect: Rect,
+        dstRect: Rect,
+        divisions: Int,
+        target: AndroidCanvas,
+        clipPath: android.graphics.Path? = null,
+    ) {
         val outW = (dstRect.width() / divisions).coerceAtLeast(1)
         val outH = (dstRect.height() / divisions).coerceAtLeast(1)
         var buf = bitmap
@@ -126,7 +155,7 @@ private class PixelScratch {
         canvas.drawBitmap(source, srcRect, Rect(0, 0, outW, outH), smooth)
         val blocky = Paint().apply { isFilterBitmap = false }
         val save = target.save()
-        target.clipRect(dstRect)
+        if (clipPath != null) target.clipPath(clipPath) else target.clipRect(dstRect)
         target.drawBitmap(buf, Rect(0, 0, outW, outH), dstRect, blocky)
         target.restoreToCount(save)
     }
@@ -309,7 +338,7 @@ fun PhotoEditorScreen(
                                         state = textState,
                                         onStateChange = { textState = it },
                                         modifier = Modifier.fillMaxSize(),
-                                        referenceHeightPx = TEXT_REFERENCE_HEIGHT,
+                                        referenceWidthPx = TEXT_REFERENCE_WIDTH,
                                     )
                                 }
                             }
@@ -380,7 +409,7 @@ fun PhotoEditorScreen(
     }
 }
 
-/** Mosaic rectangle: drag to move, drag the bottom-right corner to resize. */
+/** Mosaic rectangle: drag to move, any corner to resize, the top handle to rotate. */
 @Composable
 private fun PhotoMosaicOverlay(
     rect: MosaicRect,
@@ -388,105 +417,293 @@ private fun PhotoMosaicOverlay(
     source: Bitmap,
     divisions: Int,
     scratch: PixelScratch,
+    rotationEnabled: Boolean = true,
 ) {
+    val currentRect by rememberUpdatedState(rect)
+    val currentOnRectChange by rememberUpdatedState(onRectChange)
+    val density = LocalDensity.current
+    val densityPx = density.density
+    var selectedHandle by remember { mutableStateOf<OverlayHandle?>(null) }
     Canvas(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
-                var mode = PhotoDragMode.MOVE
-                val handlePx = 28.dp.toPx()
-                detectDragGestures(
-                    onDragStart = { position ->
-                        val w = size.width.toFloat()
-                        val h = size.height.toFloat()
-                        val right = (rect.left + rect.width) * w
-                        val bottom = (rect.top + rect.height) * h
-                        val nearRight = abs(position.x - right) <= handlePx
-                        val nearBottom = abs(position.y - bottom) <= handlePx
-                        mode = if (nearRight && nearBottom) PhotoDragMode.RESIZE else PhotoDragMode.MOVE
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        val w = size.width.toFloat()
-                        val h = size.height.toFloat()
-                        if (w <= 0f || h <= 0f) return@detectDragGestures
-                        val dx = dragAmount.x / w
-                        val dy = dragAmount.y / h
-                        onRectChange(
-                            if (mode == PhotoDragMode.RESIZE) {
-                                rect.copy(
-                                    width = (rect.width + dx).coerceIn(0.05f, 1f - rect.left),
-                                    height = (rect.height + dy).coerceIn(0.05f, 1f - rect.top),
+            .pointerInput(rotationEnabled) {
+                val minEdgePx = MIN_MOSAIC_BOX_DP.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val w = size.width.toFloat()
+                    val h = size.height.toFloat()
+                    if (w <= 0f || h <= 0f) return@awaitEachGesture
+                    val picture = PictureRect(0f, 0f, w, h)
+                    val start = currentRect
+                    val startBox = GeoRect(
+                        start.left,
+                        start.top,
+                        start.left + start.width,
+                        start.top + start.height,
+                    )
+                    val hit = hitTest(
+                        down.position,
+                        picture,
+                        startBox,
+                        start.rotation,
+                        densityPx,
+                    )
+                    val handle = (hit as? OverlayHit.Handle)?.handle
+                    if (handle == OverlayHandle.ROTATION && !rotationEnabled) {
+                        return@awaitEachGesture
+                    }
+                    val mode = when (hit) {
+                        is OverlayHit.Handle -> {
+                            if (hit.handle == OverlayHandle.ROTATION) {
+                                PhotoMosaicDrag.ROTATE
+                            } else {
+                                PhotoMosaicDrag.RESIZE
+                            }
+                        }
+                        OverlayHit.Body -> PhotoMosaicDrag.MOVE
+                        OverlayHit.None -> return@awaitEachGesture
+                    }
+                    if (handle != null) selectedHandle = handle
+                    val centerPx = toScreen(startBox.center.x, startBox.center.y, picture)
+                    val startAngle = atan2(
+                        (down.position.y - centerPx.y).toDouble(),
+                        (down.position.x - centerPx.x).toDouble(),
+                    ).toFloat()
+                    val minWidthFrac = minEdgePx / w
+                    val minHeightFrac = minEdgePx / h
+                    var active = false
+                    var pinchSeen = false
+                    var pinchBase = start
+                    var pinchSpan = 1f
+                    var pinchAngle = 0f
+                    var pinchCentroid = Offset.Zero
+                    val resizeCorner = handle
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        if (pressed.size >= 2) {
+                            val points = pressed.map { it.position }
+                            val centroid = points.reduce { a, b -> a + b } /
+                                points.size.toFloat()
+                            val span = hypot(
+                                (points[0].x - points[1].x).toDouble(),
+                                (points[0].y - points[1].y).toDouble(),
+                            ).toFloat().coerceAtLeast(1f)
+                            val angle = atan2(
+                                (points[1].y - points[0].y).toDouble(),
+                                (points[1].x - points[0].x).toDouble(),
+                            ).toFloat()
+                            if (!pinchSeen) {
+                                pinchSeen = true
+                                pinchBase = currentRect
+                                pinchSpan = span
+                                pinchAngle = angle
+                                pinchCentroid = centroid
+                            }
+                            val zoom = (span / pinchSpan).takeIf { it.isFinite() } ?: 1f
+                            val baseCenter = Offset(
+                                (pinchBase.left + pinchBase.width / 2f) * w,
+                                (pinchBase.top + pinchBase.height / 2f) * h,
+                            )
+                            val center = baseCenter + (centroid - pinchCentroid)
+                            val width = (pinchBase.width * zoom)
+                                .coerceIn(minWidthFrac, 1f)
+                            val height = (pinchBase.height * zoom)
+                                .coerceIn(minHeightFrac, 1f)
+                            val left = (center.x / w - width / 2f)
+                                .coerceIn(0f, 1f - width)
+                            val top = (center.y / h - height / 2f)
+                                .coerceIn(0f, 1f - height)
+                            val rotation = if (rotationEnabled) {
+                                normalizeDegrees(
+                                    pinchBase.rotation + Math.toDegrees(
+                                        (angle - pinchAngle).toDouble(),
+                                    ).toFloat(),
                                 )
                             } else {
-                                rect.copy(
-                                    left = (rect.left + dx).coerceIn(0f, 1f - rect.width),
-                                    top = (rect.top + dy).coerceIn(0f, 1f - rect.height),
+                                0f
+                            }
+                            currentOnRectChange(
+                                pinchBase.copy(
+                                    left = left,
+                                    top = top,
+                                    width = width,
+                                    height = height,
+                                    rotation = rotation,
+                                ),
+                            )
+                            event.changes.forEach { if (it.pressed) it.consume() }
+                            continue
+                        }
+                        if (pinchSeen) break
+                        val point = pressed.first().position
+                        val travelled = hypot(
+                            (point.x - down.position.x).toDouble(),
+                            (point.y - down.position.y).toDouble(),
+                        ).toFloat()
+                        if (!active) {
+                            if (handle != null && travelled <= 1f) continue
+                            if (handle == null && travelled <= BODY_DRAG_SLOP_DP * densityPx) {
+                                continue
+                            }
+                            active = true
+                        }
+                        val next = when (mode) {
+                            PhotoMosaicDrag.MOVE -> {
+                                val dx = (point.x - down.position.x) / w
+                                val dy = (point.y - down.position.y) / h
+                                start.copy(
+                                    left = (start.left + dx).coerceIn(0f, 1f - start.width),
+                                    top = (start.top + dy).coerceIn(0f, 1f - start.height),
                                 )
-                            },
-                        )
-                    },
-                )
+                            }
+                            PhotoMosaicDrag.RESIZE -> {
+                                val corner = resizeCorner ?: OverlayHandle.BOTTOM_RIGHT
+                                val result = resizeBox(
+                                    rect = picture,
+                                    box = startBox,
+                                    rotationDeg = start.rotation,
+                                    corner = corner,
+                                    pointer = point,
+                                    minWidthPx = minEdgePx,
+                                    minHeightPx = minEdgePx,
+                                )
+                                val width = result.width.coerceIn(minWidthFrac, 1f)
+                                val height = result.height.coerceIn(minHeightFrac, 1f)
+                                start.copy(
+                                    left = result.left.coerceIn(0f, 1f - width),
+                                    top = result.top.coerceIn(0f, 1f - height),
+                                    width = width,
+                                    height = height,
+                                )
+                            }
+                            PhotoMosaicDrag.ROTATE -> {
+                                if (!rotationEnabled) {
+                                    start
+                                } else {
+                                    val angle = atan2(
+                                        (point.y - centerPx.y).toDouble(),
+                                        (point.x - centerPx.x).toDouble(),
+                                    ).toFloat()
+                                    start.copy(
+                                        rotation = normalizeDegrees(
+                                            start.rotation + Math.toDegrees(
+                                                (angle - startAngle).toDouble(),
+                                            ).toFloat(),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                        currentOnRectChange(next)
+                        event.changes.forEach { if (it.pressed) it.consume() }
+                    }
+                }
             },
     ) {
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
-        val left = rect.left.coerceIn(0f, 1f) * w
-        val top = rect.top.coerceIn(0f, 1f) * h
-        val right = ((rect.left + rect.width).coerceIn(0f, 1f)) * w
-        val bottom = ((rect.top + rect.height).coerceIn(0f, 1f)) * h
-        val regionW = (right - left).coerceAtLeast(1f)
-        val regionH = (bottom - top).coerceAtLeast(1f)
+        val box = GeoRect(
+            rect.left.coerceIn(0f, 1f),
+            rect.top.coerceIn(0f, 1f),
+            (rect.left + rect.width).coerceIn(0f, 1f),
+            (rect.top + rect.height).coerceIn(0f, 1f),
+        )
+        if (box.width <= 0f || box.height <= 0f) return@Canvas
+        val picture = PictureRect(0f, 0f, w, h)
+        val corners = mosaicCorners(rect, w, h)
 
-        // Live pixelation, using the same cell count as the export.
+        // Live pixelation clipped to the rotated box. The source is sampled
+        // over the box's axis-aligned bounds so the pixel grid stays aligned
+        // with the picture, then masked by the rotated region.
         if (source.width > 1 && source.height > 1) {
+            val bounds = boundsPx(corners)
             val srcRect = Rect(
-                (rect.left.coerceIn(0f, 1f) * source.width).roundToInt().coerceIn(0, source.width - 1),
-                (rect.top.coerceIn(0f, 1f) * source.height).roundToInt().coerceIn(0, source.height - 1),
-                ((rect.left + rect.width).coerceIn(0f, 1f) * source.width).roundToInt()
-                    .coerceIn(1, source.width),
-                ((rect.top + rect.height).coerceIn(0f, 1f) * source.height).roundToInt()
-                    .coerceIn(1, source.height),
+                (bounds.left / w * source.width).roundToInt().coerceIn(0, source.width - 1),
+                (bounds.top / h * source.height).roundToInt().coerceIn(0, source.height - 1),
+                (bounds.right / w * source.width).roundToInt().coerceIn(1, source.width),
+                (bounds.bottom / h * source.height).roundToInt().coerceIn(1, source.height),
             )
             if (srcRect.width() > 1 && srcRect.height() > 1) {
+                val dstRect = Rect(
+                    bounds.left.roundToInt(),
+                    bounds.top.roundToInt(),
+                    bounds.right.roundToInt(),
+                    bounds.bottom.roundToInt(),
+                )
                 scratch.render(
                     source = source,
                     srcRect = srcRect,
-                    dstRect = Rect(
-                        left.roundToInt(),
-                        top.roundToInt(),
-                        right.roundToInt(),
-                        bottom.roundToInt(),
-                    ),
+                    dstRect = dstRect,
                     divisions = divisions,
                     target = drawContext.canvas.nativeCanvas,
+                    clipPath = rotatedPath(corners),
                 )
             }
         }
 
-        // Dim outside the selection.
+        // Dim everything except the selection.
         val dim = Color.Black.copy(alpha = 0.42f)
-        drawRect(dim, Offset.Zero, Size(w, top))
-        drawRect(dim, Offset(0f, bottom), Size(w, h - bottom))
-        drawRect(dim, Offset(0f, top), Size(left, regionH))
-        drawRect(dim, Offset(right, top), Size((w - right).coerceAtLeast(0f), regionH))
+        val hole = Path().apply {
+            fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+            addRect(GeoRect(0f, 0f, w, h))
+            moveTo(corners[0].x, corners[0].y)
+            lineTo(corners[1].x, corners[1].y)
+            lineTo(corners[2].x, corners[2].y)
+            lineTo(corners[3].x, corners[3].y)
+            close()
+        }
+        drawPath(hole, dim)
 
-        drawRect(
-            color = Palette.Accent,
-            topLeft = Offset(left, top),
-            size = Size(regionW, regionH),
-            style = Stroke(width = 2.dp.toPx()),
-        )
-        val handle = 16.dp.toPx()
-        drawRect(
-            color = Palette.Accent,
-            topLeft = Offset((right - handle).coerceAtLeast(left), (bottom - handle).coerceAtLeast(top)),
-            size = Size(handle, handle),
-            style = Stroke(width = 2.dp.toPx()),
+        drawOverlaySelection(
+            picture = picture,
+            box = box,
+            rotationDeg = rect.rotation,
+            accent = Palette.Accent,
+            densityPx = densityPx,
+            selectedHandle = selectedHandle,
+            showRotation = rotationEnabled,
         )
     }
 }
+
+private enum class PhotoMosaicDrag { MOVE, RESIZE, ROTATE }
+
+/** Corners of [rect] in a [width] x [height] canvas, after rotation. */
+private fun mosaicCorners(rect: MosaicRect, width: Float, height: Float): List<Offset> {
+    val left = rect.left.coerceIn(0f, 1f) * width
+    val top = rect.top.coerceIn(0f, 1f) * height
+    val right = (rect.left + rect.width).coerceIn(0f, 1f) * width
+    val bottom = (rect.top + rect.height).coerceIn(0f, 1f) * height
+    val center = Offset((left + right) / 2f, (top + bottom) / 2f)
+    return listOf(
+        Offset(left, top),
+        Offset(right, top),
+        Offset(right, bottom),
+        Offset(left, bottom),
+    ).map { rotateAround(it, center, rect.rotation) }
+}
+
+/** Axis-aligned bounds of [corners]. */
+private fun boundsPx(corners: List<Offset>): GeoRect = GeoRect(
+    corners.minOf { it.x },
+    corners.minOf { it.y },
+    corners.maxOf { it.x },
+    corners.maxOf { it.y },
+)
+
+/** Android clip path through [corners]. */
+private fun rotatedPath(corners: List<Offset>): android.graphics.Path =
+    android.graphics.Path().apply {
+        moveTo(corners[0].x, corners[0].y)
+        lineTo(corners[1].x, corners[1].y)
+        lineTo(corners[2].x, corners[2].y)
+        lineTo(corners[3].x, corners[3].y)
+        close()
+    }
 
 /** Places an aspect-fit picture frame inside its parent. */
 @Composable
@@ -495,19 +712,17 @@ private fun PhotoFrame(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+    BoxWithConstraints(modifier) {
         val aspect = if (bitmap.height > 0) bitmap.width.toFloat() / bitmap.height else 1f
-        val containerAspect = maxWidth.value / maxHeight.value
-        val frameWidth: Dp
-        val frameHeight: Dp
-        if (aspect >= containerAspect) {
-            frameWidth = maxWidth
-            frameHeight = maxWidth / aspect
-        } else {
-            frameHeight = maxHeight
-            frameWidth = maxHeight * aspect
-        }
-        Box(Modifier.size(frameWidth, frameHeight)) {
+        val picture = pictureRect(
+            Size(maxWidth.value, maxHeight.value),
+            aspect,
+        )
+        Box(
+            modifier = Modifier
+                .offset(picture.left.dp, picture.top.dp)
+                .size(picture.width.dp, picture.height.dp),
+        ) {
             content()
         }
     }
@@ -745,29 +960,35 @@ private fun exportPhoto(
     val canvas = AndroidCanvas(out)
 
     if (useMosaic) {
+        val corners = mosaicCorners(rect, out.width.toFloat(), out.height.toFloat())
+        val bounds = boundsPx(corners)
         val srcRect = Rect(
-            (rect.left.coerceIn(0f, 1f) * out.width).roundToInt().coerceIn(0, out.width - 1),
-            (rect.top.coerceIn(0f, 1f) * out.height).roundToInt().coerceIn(0, out.height - 1),
-            ((rect.left + rect.width).coerceIn(0f, 1f) * out.width).roundToInt()
-                .coerceIn(1, out.width),
-            ((rect.top + rect.height).coerceIn(0f, 1f) * out.height).roundToInt()
-                .coerceIn(1, out.height),
+            bounds.left.roundToInt().coerceIn(0, out.width - 1),
+            bounds.top.roundToInt().coerceIn(0, out.height - 1),
+            bounds.right.roundToInt().coerceIn(1, out.width),
+            bounds.bottom.roundToInt().coerceIn(1, out.height),
+        )
+        val dstRect = Rect(
+            bounds.left.roundToInt(),
+            bounds.top.roundToInt(),
+            bounds.right.roundToInt(),
+            bounds.bottom.roundToInt(),
         )
         if (srcRect.width() > 1 && srcRect.height() > 1) {
             scratch.render(
                 source = out,
                 srcRect = srcRect,
-                dstRect = srcRect,
+                dstRect = dstRect,
                 divisions = divisions,
                 target = canvas,
+                clipPath = rotatedPath(corners),
             )
         }
     }
     onProgress(0.6f)
 
     if (stickerBitmap != null) {
-        val side = (min(out.width, out.height) * 0.28f * sticker.scale.coerceIn(0.15f, 3f))
-            .roundToInt().coerceAtLeast(1)
+        val side = stickerSidePx(out.width.toFloat(), sticker.scale).roundToInt().coerceAtLeast(1)
         val cx = sticker.centerX.coerceIn(0f, 1f) * out.width
         val cy = sticker.centerY.coerceIn(0f, 1f) * out.height
         val dst = Rect(
@@ -779,7 +1000,10 @@ private fun exportPhoto(
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
             alpha = (sticker.alpha.coerceIn(0.3f, 1f) * 255f).roundToInt().coerceIn(0, 255)
         }
+        val save = canvas.save()
+        if (sticker.rotation != 0f) canvas.rotate(sticker.rotation, cx, cy)
         canvas.drawBitmap(stickerBitmap, null, dst, paint)
+        canvas.restoreToCount(save)
     }
     onProgress(0.8f)
 
@@ -803,7 +1027,9 @@ private fun exportPhoto(
 
 /** Draws the text overlay on the full-resolution bitmap (SPEC §5.7). */
 private fun drawText(canvas: AndroidCanvas, text: TextState, width: Int, height: Int) {
-    val scale = height / TEXT_REFERENCE_HEIGHT
+    // The exporter scales by picture width, exactly like the preview and the
+    // video `drawtext` path (issue #35).
+    val scale = width / TEXT_REFERENCE_WIDTH
     val size = (text.sizePx * scale).coerceAtLeast(1f)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         typeface = android.graphics.Typeface.DEFAULT_BOLD

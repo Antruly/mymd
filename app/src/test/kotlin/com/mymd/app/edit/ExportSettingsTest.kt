@@ -175,10 +175,13 @@ class ExportSettingsTest {
     }
 
     @Test
-    fun autoBitrateNeverTriggersTheFallback() {
+    fun autoBitrateIsHeldToTheSameToleranceAsAPreset() {
         val settings = ExportSettings(bitrateMbps = 0)
 
-        assertFalse(settings.missedBitrate(expectedKbps = 4_200, actualKbps = 1_500))
+        // The sheet promises the resolved auto rate, so a file at half of it
+        // is just as wrong as one missing an explicit 8 Mbps.
+        assertTrue(settings.missedBitrate(expectedKbps = 4_200, actualKbps = 1_500))
+        assertFalse(settings.missedBitrate(expectedKbps = 4_200, actualKbps = 4_000))
     }
 
     @Test

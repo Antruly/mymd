@@ -13,12 +13,14 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import com.mymd.app.MainActivity
+import com.mymd.app.data.AppDirs
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.edit.ExportCodec
 import com.mymd.app.edit.ExportEncoder
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.TimelineExportResult
+import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.normalized
 import com.mymd.app.render.ExportCancelledException
 import com.mymd.app.render.GlExporter
@@ -45,6 +47,13 @@ class ExportService : Service() {
     @Volatile
     private var exporter: GlExporter? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // The acceptance matrix starts this service from adb with no activity
+        // in front, so the media/videos/导出 dirs must exist on their own.
+        AppDirs.init(applicationContext)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -64,7 +73,11 @@ class ExportService : Service() {
                     val settings = settingsFrom(intent)
                     ExportJobs.begin()
                     startForegroundCompat(buildNotification(0f, "正在准备", running = true))
-                    launchExport(projectId, settings)
+                    if (settings.encoder == ExportEncoder.FFMPEG) {
+                        launchCompatibilityExport(projectId, settings)
+                    } else {
+                        launchExport(projectId, settings)
+                    }
                 }
             }
         }
@@ -106,7 +119,54 @@ class ExportService : Service() {
         }
     }
 
+    private fun launchCompatibilityExport(projectId: String, settings: ExportSettings) {
+        scope.launch {
+            val result = runCompatibilityExport(projectId, settings)
+            if (result.ok && result.file != null) {
+                notifyMediaStore(result.file)
+            }
+            finish(result)
+        }
+    }
+
+    /**
+     * The `兼容（ffmpeg）` pipeline for preset exports. The editor runs it in
+     * process (it needs live project state for the sheet), but the acceptance
+     * matrix drives exports through this service and must be able to pick it
+     * too. Uses the same result mapping as [launchExport].
+     */
+    private suspend fun runCompatibilityExport(
+        projectId: String,
+        settings: ExportSettings,
+    ): TimelineExportResult {
+        val store = ProjectStore(File(applicationContext.filesDir, "projects"))
+        val project = store.load(projectId)
+            ?: return TimelineExportResult(false, null, "工程不存在")
+        ExportJobs.progress(0f, "正在导出")
+        Log.i(TAG, "export pipeline=ffmpeg (requested)")
+        return try {
+            TimelineExporter().export(
+                project = project,
+                settings = settings,
+                onProgress = { fraction ->
+                    ExportJobs.progress(fraction, "正在导出")
+                },
+                outputDir = AppDirs.exports,
+            )
+        } catch (cancelled: ExportCancelledException) {
+            TimelineExportResult(false, null, "已取消")
+        } catch (t: Throwable) {
+            Log.e(TAG, "compatibility export crashed: ${t.message}", t)
+            TimelineExportResult(false, null, "导出失败，请重试")
+        }
+    }
+
     private fun finish(result: TimelineExportResult) {
+        Log.i(
+            TAG,
+            "export finished ok=${result.ok} file=${result.file?.name.orEmpty()} " +
+                "error=${result.error.orEmpty()}",
+        )
         ExportJobs.finish(result)
         val cancelled = result.error == "已取消"
         if (cancelled) {
@@ -254,7 +314,11 @@ class ExportService : Service() {
             bitrateMbps = intent.getIntExtra(EXTRA_BITRATE, 8),
             audioKbps = intent.getIntExtra(EXTRA_AUDIO, 192),
             name = intent.getStringExtra(EXTRA_NAME).orEmpty(),
-            encoder = ExportEncoder.GL,
+            encoder = enumOf(
+                intent.getStringExtra(EXTRA_ENCODER),
+                ExportEncoder.entries.toTypedArray(),
+                ExportEncoder.GL,
+            ),
         ).normalized()
     }
 
@@ -271,6 +335,7 @@ class ExportService : Service() {
         private const val EXTRA_BITRATE = "bitrateMbps"
         private const val EXTRA_AUDIO = "audioKbps"
         private const val EXTRA_NAME = "name"
+        private const val EXTRA_ENCODER = "encoder"
 
         /** Starts a GL export for [projectId]; no-op when one is already running. */
         fun start(context: Context, projectId: String, settings: ExportSettings) {
@@ -284,6 +349,7 @@ class ExportService : Service() {
                 putExtra(EXTRA_BITRATE, settings.bitrateMbps)
                 putExtra(EXTRA_AUDIO, settings.audioKbps)
                 putExtra(EXTRA_NAME, settings.name)
+                putExtra(EXTRA_ENCODER, settings.encoder.name)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

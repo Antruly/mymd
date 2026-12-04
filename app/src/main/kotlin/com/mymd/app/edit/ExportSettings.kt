@@ -138,16 +138,18 @@ fun ExportSettings.estimateBytes(
 const val BITRATE_WARN_FRACTION = 0.30
 
 /**
- * Deviation at which an explicit preset counts as honoured (issue #12c).
- * Below this the file is delivered as-is; above it the export is re-encoded
- * through the compatibility pipeline, which can pad a CBR stream.
+ * Deviation at which the encoder counts as having honoured the preset (issue
+ * #12c). Below this the file is delivered as-is; above it the export is
+ * re-encoded through the compatibility pipeline, which can pad a CBR stream.
  */
 const val EXPORT_BITRATE_TOLERANCE_FRACTION = 0.15
 
 /**
- * True when an explicit bitrate preset was missed by more than
- * [EXPORT_BITRATE_TOLERANCE_FRACTION]. `bitrateMbps == 0` (自动) is an estimate,
- * not a promise, so it never triggers a fallback.
+ * True when the requested rate was missed by more than
+ * [EXPORT_BITRATE_TOLERANCE_FRACTION]. Both explicit presets and 自动
+ * (`bitrateMbps == 0`) are checked: the auto value is the rate the sheet
+ * promises and the result page reports, so a file far below it is just as
+ * wrong as one that misses an explicit 8 Mbps.
  *
  * Needed because a MediaCodec encoder can silently be VBR-only: the emulator's
  * software H.264 encoder advertises VBR and undershoots static pictures no
@@ -155,7 +157,7 @@ const val EXPORT_BITRATE_TOLERANCE_FRACTION = 0.15
  * — decides whether the preset was met.
  */
 fun ExportSettings.missedBitrate(expectedKbps: Int, actualKbps: Int): Boolean =
-    bitrateMbps > 0 && expectedKbps > 0 && actualKbps > 0 &&
+    expectedKbps > 0 && actualKbps > 0 &&
         abs(actualKbps - expectedKbps) > expectedKbps * EXPORT_BITRATE_TOLERANCE_FRACTION
 
 private const val MIN_AUTO_MBPS = 2.0

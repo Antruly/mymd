@@ -23,6 +23,7 @@ import com.mymd.app.edit.expectedBitrateKbps
 import com.mymd.app.edit.missedBitrate
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateBps
+import com.mymd.app.edit.withoutMissingSources
 import com.mymd.app.model.Project
 import com.mymd.app.model.effectiveDurationMs
 import java.io.File
@@ -78,6 +79,10 @@ class GlExporter(
         outputDir: File = AppDirs.exports,
     ): TimelineExportResult {
         if (running) return TimelineExportResult(false, null, "导出正在进行")
+        // Missing sources are dropped so the remaining clips still render
+        // (EDITOR-SPEC §15, issue #23b).
+        @Suppress("NAME_SHADOWING")
+        val project = project.withoutMissingSources { File(it).isFile }
         running = true
         cancelled = false
         // The preview must close its decoders before this pass opens its own:

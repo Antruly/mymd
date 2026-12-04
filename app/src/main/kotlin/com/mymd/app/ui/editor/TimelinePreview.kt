@@ -2,10 +2,13 @@ package com.mymd.app.ui.editor
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -130,6 +133,8 @@ fun TimelinePreview(
     modifier: Modifier = Modifier,
     selectedTextClipId: String? = null,
     onSelectText: (String?) -> Unit = {},
+    /** Empty project: the `＋ 添加第一段素材` button, null when there is content. */
+    emptyHint: (() -> Unit)? = null,
     onTextLiveChange: (Clip) -> Unit = {},
     onTextCommit: (Clip, String) -> Unit = { _, _ -> },
     onTextEditStart: () -> Unit = {},
@@ -937,6 +942,42 @@ fun TimelinePreview(
                             .fillMaxSize()
                             .focusRequester(focusRequester),
                     )
+                }
+            }
+
+            // Empty project (EDITOR-SPEC §15, issue #23b): a centred action
+            // over the black picture. Tapping opens 添加 and brings focus to
+            // the first material choice.
+            emptyHint?.let { onClick ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .clickable(onClickLabel = "添加第一段素材", onClick = onClick),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "＋ 添加第一段素材",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(
+                                    width = 1.dp,
+                                    color = Palette.Accent.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(14.dp),
+                                )
+                                .background(Palette.Accent.copy(alpha = 0.18f))
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                        )
+                        Text(
+                            text = "从视频、照片或文字开始",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.6f),
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
                 }
             }
         }

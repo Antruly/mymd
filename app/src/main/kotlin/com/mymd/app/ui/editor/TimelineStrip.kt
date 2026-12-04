@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -52,6 +53,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -63,6 +65,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.BuildConfig
@@ -92,10 +96,18 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 private const val RULER_HEIGHT_DP = 22f
-private const val TRACK_HEIGHT_DP = 46f
+private const val TRACK_HEIGHT_DP = 52f
+/** `大触控模式` adds 8 dp to every lane (EDITOR-SPEC §16, issue #23b). */
+private const val LARGE_TRACK_HEIGHT_DP = 60f
 private const val TRACK_GAP_DP = 4f
-private const val HEADER_WIDTH_DP = 132f
+private const val HEADER_WIDTH_DP = 188f
 private const val MIN_CLIP_WIDTH_DP = 24f
+/** Minimum width that shows trim handles; 64 dp in 大触控模式. */
+private const val LARGE_MIN_CLIP_WIDTH_DP = 64f
+/** Trim handles grow a 12 dp invisible hit area on each side. */
+private const val HANDLE_TOUCH_EXPANSION_DP = 12f
+/** 大触控模式 handle hit area (20 dp each side). */
+private const val LARGE_HANDLE_TOUCH_DP = 20f
 private const val SNAP_THRESHOLD_DP = 8f
 private const val TRIM_THUMB_DP = 48f
 private const val LONG_PRESS_MS = 480L
@@ -185,6 +197,10 @@ fun TimelineStrip(
     onToggleOriginalAudio: () -> Unit = {},
     /** Cached RMS envelopes for AUDIO clips, keyed by clip id. */
     waveforms: Map<String, FloatArray> = emptyMap(),
+    /** Clips whose `sourcePath` no longer exists; painted with a hatch. */
+    missingClipIds: Set<String> = emptySet(),
+    /** 大触控模式: 64 dp clip minimum, 20 dp handles, +8 dp lanes. */
+    largeTouch: Boolean = false,
     /** Beat positions in timeline ms drawn as ruler ticks (issue #20). */
     beats: List<Long> = emptyList(),
     /** Project `节拍` toggle; ticks are hidden while false. */
@@ -260,7 +276,7 @@ fun TimelineStrip(
     }
 
     val rulerHeight = RULER_HEIGHT_DP.dp
-    val trackHeight = TRACK_HEIGHT_DP.dp
+    val trackHeight = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP).dp
     val trackGap = TRACK_GAP_DP.dp
     val viewportHeight = rulerHeight + (trackHeight + trackGap) * project.tracks.size + 4.dp
 
@@ -353,6 +369,7 @@ fun TimelineStrip(
                                         onKeyframeDragState(clip, fromMs, toMs)
                                     },
                                     beatsProvider = { beatsState },
+                                    largeTouch = largeTouch,
                                 )
                             },
                     ) {
@@ -370,6 +387,8 @@ fun TimelineStrip(
                             selectedKeyframe = selectedKeyframe,
                             beats = beats,
                             showBeats = showBeats,
+                            missingClipIds = missingClipIds,
+                            largeTouch = largeTouch,
                         )
                     }
                     trimPreview?.let { preview ->
@@ -431,10 +450,15 @@ private fun DrawScope.drawStrip(
     /** Beat ruler positions in timeline ms (issue #20). */
     beats: List<Long> = emptyList(),
     showBeats: Boolean = false,
+    /** Clips whose source file is gone draw a grey hatch (issue #23b). */
+    missingClipIds: Set<String> = emptySet(),
+    largeTouch: Boolean = false,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
-    val lanePx = TRACK_HEIGHT_DP * densityPx
+    val lanePx = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP) * densityPx
     val gapPx = TRACK_GAP_DP * densityPx
+    val handleMinWidthPx =
+        (if (largeTouch) LARGE_MIN_CLIP_WIDTH_DP else MIN_CLIP_WIDTH_DP) * densityPx
     val width = size.width
     val height = size.height
     if (width <= 0f || height <= 0f) return
@@ -511,6 +535,11 @@ private fun DrawScope.drawStrip(
         color = 0xFFECF4FF.toInt()
         textSize = 10.sp.toPx()
     }
+    // 素材已移动 caption on a missing clip; readable over the hatch.
+    val missingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFC9C4.toInt()
+        textSize = 9.sp.toPx()
+    }
     project.tracks.forEachIndexed { index, track ->
         val top = rulerPx + index * (lanePx + gapPx)
         val laneColor = laneColor(track.kind)
@@ -575,6 +604,25 @@ private fun DrawScope.drawStrip(
                 )
                 drawContext.canvas.nativeCanvas.restore()
             }
+            // Missing source (EDITOR-SPEC §15, issue #23b): grey hatch plus the
+            // 素材已移动 label so the clip is recognisable without colour alone.
+            if (clip.id in missingClipIds) {
+                drawMissingHatch(
+                    x = x,
+                    top = clipTop,
+                    width = clipWidth,
+                    height = clipHeight,
+                    densityPx = densityPx,
+                )
+                if (clipWidth > 40f * densityPx) {
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "素材已移动",
+                        x + 6f * densityPx,
+                        clipTop + clipHeight - 5f * densityPx,
+                        missingPaint,
+                    )
+                }
+            }
             if (track.kind == TrackKind.AUDIO) {
                 // Simple RMS envelope sampled 200 times and cached per clip.
                 val points = waveforms[clip.id]
@@ -604,7 +652,7 @@ private fun DrawScope.drawStrip(
                 )
             }
             // Trim handles only on wide enough clips (spec §4.1 / issue #2).
-            if (selected && clipWidth >= MIN_CLIP_WIDTH_DP * densityPx && !track.locked) {
+            if (selected && clipWidth >= handleMinWidthPx && !track.locked) {
                 val handleW = 3f * densityPx
                 val handleH = clipHeight * 0.6f
                 val handleTop = clipTop + clipHeight * 0.2f
@@ -692,6 +740,49 @@ private fun DrawScope.drawStrip(
             end = Offset(width, rulerPx),
             strokeWidth = 1f,
         )
+    }
+}
+
+/** Grey diagonal hatching that marks a clip whose source file is gone. */
+private fun DrawScope.drawMissingHatch(
+    x: Float,
+    top: Float,
+    width: Float,
+    height: Float,
+    densityPx: Float,
+) {
+    drawRoundRect(
+        color = Color(0xFF6B7484).copy(alpha = 0.45f),
+        topLeft = Offset(x, top),
+        size = Size(width, height),
+        cornerRadius = CornerRadius(6f * densityPx),
+    )
+    val step = 7f * densityPx
+    val stroke = 1.2f * densityPx
+    // Clip to the clip's rounded rect so hatches cannot spill into the lane.
+    val path = Path().apply {
+        addRoundRect(
+            androidx.compose.ui.geometry.RoundRect(
+                left = x,
+                top = top,
+                right = x + width,
+                bottom = top + height,
+                radiusX = 6f * densityPx,
+                radiusY = 6f * densityPx,
+            ),
+        )
+    }
+    clipPath(path) {
+        var offset = -height
+        while (offset < width) {
+            drawLine(
+                color = Color(0xFFE6EBF3).copy(alpha = 0.30f),
+                start = Offset(x + offset, top + height),
+                end = Offset(x + offset + height, top),
+                strokeWidth = stroke,
+            )
+            offset += step
+        }
     }
 }
 
@@ -788,22 +879,25 @@ private fun TrackHeaderCell(
             maxLines = 1,
             modifier = Modifier.weight(1f),
         )
+        // The glyph alone is ambiguous to TalkBack, so the content
+        // description names both the action and the track (issue #23b §2).
+        val trackLabel = track.name ?: defaultTrackName(track.kind, index)
         HeaderToggle(
             label = "M",
             active = track.muted,
-            description = if (track.muted) "取消静音" else "静音",
+            description = (if (track.muted) "取消静音 " else "静音 ") + trackLabel,
             onClick = onToggleMute,
         )
         HeaderToggle(
             label = if (track.visible) "👁" else "—",
             active = !track.visible,
-            description = if (track.visible) "隐藏轨道" else "显示轨道",
+            description = (if (track.visible) "隐藏轨道 " else "显示轨道 ") + trackLabel,
             onClick = onToggleVisible,
         )
         HeaderToggle(
             label = if (track.locked) "🔒" else "🔓",
             active = track.locked,
-            description = if (track.locked) "锁定轨道" else "锁定轨道",
+            description = (if (track.locked) "解锁轨道 " else "锁定轨道 ") + trackLabel,
             onClick = onToggleLock,
         )
     }
@@ -813,9 +907,13 @@ private fun TrackHeaderCell(
 private fun HeaderToggle(label: String, active: Boolean, description: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .size(24.dp)
+            // 48 dp target (EDITOR-SPEC §16); the glyph stays small inside.
+            .size(48.dp)
             .clip(RoundedCornerShape(50))
-            .clickable(onClickLabel = description, onClick = onClick),
+            .clickable(onClickLabel = description, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            },
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -830,10 +928,13 @@ private fun HeaderToggle(label: String, active: Boolean, description: String, on
 private fun SnapChip(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(percent = 50))
             .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = label, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -1110,12 +1211,16 @@ private suspend fun PointerInputScope.timelineGestures(
     onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
     onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
     beatsProvider: () -> List<Long> = { emptyList() },
+    largeTouch: Boolean = false,
 ) {
     val rulerPx = RULER_HEIGHT_DP.dp.toPx()
-    val trackPx = TRACK_HEIGHT_DP.dp.toPx()
+    val trackPx = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP).dp.toPx()
     val gapPx = TRACK_GAP_DP.dp.toPx()
-    val edgePx = 14.dp.toPx()
-    val minClipPx = MIN_CLIP_WIDTH_DP.dp.toPx()
+    // 12 dp invisible expansion around a clip edge (20 dp in 大触控模式), so
+    // the 3 dp drawn handle can still be grabbed; all ≥ 48 dp tall via the lane.
+    val edgePx = (if (largeTouch) LARGE_HANDLE_TOUCH_DP else HANDLE_TOUCH_EXPANSION_DP).dp.toPx()
+    val minClipPx =
+        (if (largeTouch) LARGE_MIN_CLIP_WIDTH_DP else MIN_CLIP_WIDTH_DP).dp.toPx()
     val thumbPx = TRIM_THUMB_DP.dp.toPx()
     val slop = viewConfiguration.touchSlop
     // Persists across gestures so two quick taps on the same handle count as

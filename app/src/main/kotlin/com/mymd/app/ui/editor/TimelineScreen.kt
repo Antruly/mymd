@@ -1,9 +1,12 @@
 package com.mymd.app.ui.editor
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.Manifest
 import android.os.Build
+import android.os.StatFs
+import android.provider.Settings
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaCodecList
@@ -30,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -87,6 +91,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -99,6 +104,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.debug.PerfEntry
+import com.mymd.app.debug.PerfLog
 import com.mymd.app.audio.AudioAnalyzer
 import com.mymd.app.audio.BeatAnalysis
 import com.mymd.app.audio.BeatDetector
@@ -278,6 +285,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var beatAnalyses by remember { mutableStateOf<Map<String, BeatAnalysis>>(emptyMap()) }
     var beatSheetClipId by remember { mutableStateOf<String?>(null) }
     var analysingBeats by remember { mutableStateOf(false) }
+    // 大触控模式 (EDITOR-SPEC §16, issue #23b): larger clip minimums and
+    // lanes; read from shared prefs so the 设置 switch takes effect on return.
+    var largeTouch by remember { mutableStateOf(EditorPrefs.largeTouch(context)) }
+    // Missing-source detection by clip id (issue #23b §1). A clip is missing
+    // only when it has a source path that no longer resolves to a file.
+    var missingClipIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // Clip whose 重新定位 sheet is open.
+    var relinkClipId by remember { mutableStateOf<String?>(null) }
+    // Wall-clock start of the running export, for the local perf log.
+    var exportStartedAt by remember { mutableStateOf(0L) }
 
     suspend fun loadProject() {
         loading = true
@@ -299,6 +316,24 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
 
     LaunchedEffect(projectId) { loadProject() }
+
+    // Referenced sources can disappear between sessions (moved, or the SAF
+    // copy was cleaned). Re-check off the main thread whenever the set of
+    // paths changes; text and sticker clips have no source and are skipped.
+    val sourcePathsKey = project?.tracks
+        ?.flatMap { it.clips }
+        ?.filter { it.sourcePath.isNotBlank() }
+        ?.joinToString("|") { "${it.id}:${it.sourcePath}" }
+        .orEmpty()
+    LaunchedEffect(project?.id, sourcePathsKey) {
+        val loaded = project ?: return@LaunchedEffect
+        val paths = loaded.tracks.flatMap { it.clips }
+            .filter { it.sourcePath.isNotBlank() }
+            .associate { it.id to it.sourcePath }
+        missingClipIds = withContext(Dispatchers.IO) {
+            paths.filterValues { path -> !File(path).isFile }.keys.toSet()
+        }
+    }
 
     // Waveforms are re-decoded only when an AUDIO clip's source window moves;
     // the cache in `waveform/<clipId>.json` then wins on later recompositions.
@@ -347,6 +382,31 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         scope.launch { snackbarHostState.showSnackbar(message) }
     }
 
+    /** Appends one local perf sample; filesDir only, never uploaded. */
+    fun logPerf(exportMs: Long = 0L, encoder: String = "") {
+        val current = project ?: return
+        val entry = PerfEntry(
+            ts = System.currentTimeMillis(),
+            project = current.name,
+            previewBackend = previewBackend.name,
+            fpsAvg = if (previewBackend == PreviewBackend.GL) previewFps else 0,
+            droppedFrames = 0L,
+            exportMs = exportMs,
+            exportEncoder = encoder,
+            memoryMb = PerfLog.memoryMb(),
+        )
+        scope.launch(Dispatchers.IO) {
+            runCatching { PerfLog.forContext(context).append(entry) }
+        }
+    }
+
+    // One preview sample per editor session, once the backend is known.
+    LaunchedEffect(project?.id) {
+        if (project == null) return@LaunchedEffect
+        delay(2_500L)
+        logPerf()
+    }
+
     /** Opens the rename dialog from the header title. */
     fun beginRename() {
         val current = project ?: return
@@ -375,8 +435,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         val next = change(base)
         if (next == base) return
         project = next
-        history.record(next, previous = base)
-        historyVersion++
+        // Playhead/zoom/ratio-only changes are UI state and never undoable
+        // (issue #23b §3). Selection lives outside Project already.
+        if (EditorChecks.isUndoableChange(base, next)) {
+            history.record(next, previous = base)
+            historyVersion++
+        }
         refreshPlayback()
     }
 
@@ -390,7 +454,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         val base = editBaseline ?: return
         editBaseline = null
         val now = project ?: return
-        if (now != base) {
+        if (now != base && EditorChecks.isUndoableChange(base, now)) {
             history.record(now, previous = base)
             historyVersion++
         }
@@ -718,6 +782,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             result.ok -> {
                 export = null
                 exportResult = result
+                val exportMs = if (exportStartedAt > 0L) {
+                    System.currentTimeMillis() - exportStartedAt
+                } else {
+                    0L
+                }
+                exportStartedAt = 0L
+                logPerf(
+                    exportMs = exportMs,
+                    encoder = project?.exportSettings?.encoder?.name.orEmpty(),
+                )
             }
             result.error == "已取消" -> export = null
             else -> export = ExportState(
@@ -757,6 +831,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 Lifecycle.Event.ON_RESUME -> {
                     // Pick up a backend change made in 设置 → 渲染测试.
                     previewBackend = PreviewBackendPrefs.read(context)
+                    // 大触控模式 lives in 设置 and applies on return (issue #23b).
+                    largeTouch = EditorPrefs.largeTouch(context)
                 }
                 else -> Unit
             }
@@ -780,6 +856,41 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         exportSheet = true
     }
 
+    /** Bytes free on the volume holding the export output. */
+    fun freeExportBytes(): Long = runCatching {
+        val target = AppDirs.exports
+        if (!target.isDirectory) target.mkdirs()
+        StatFs(target.absolutePath).availableBytes
+    }.getOrDefault(Long.MAX_VALUE)
+
+    /**
+     * Blocks the export when the volume cannot hold the estimate plus its
+     * 50 % margin (EDITOR-SPEC §15, issue #23b). Returns true when it may run.
+     */
+    fun hasSpaceForExport(settings: ExportSettings): Boolean {
+        val current = project ?: return false
+        val durationMs = current.effectiveDurationMs()
+        val hasAudio = (current.originalAudio && current.videoClips().isNotEmpty()) ||
+            current.tracks.any { track ->
+                track.kind == TrackKind.AUDIO && !track.muted && track.clips.isNotEmpty()
+            }
+        val estimate = settings.estimateBytes(current, durationMs, hasAudio)
+        if (!EditorChecks.isSpaceBlocked(freeExportBytes(), estimate)) return true
+        exportSheet = false
+        scope.launch {
+            val result = snackbarHostState.showSnackbar(
+                message = EditorChecks.spaceMessage(estimate),
+                actionLabel = "去清理",
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                openMediaFolder(context)
+            }
+        }
+        return false
+    }
+
     /**
      * Runs the export with [settings]. The default GL pipeline is the same
      * renderer as the preview and runs in a dataSync foreground service
@@ -798,8 +909,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         } else {
             settings.normalized()
         }
+        if (!hasSpaceForExport(actual)) return
         exportSheet = false
         saveExportPrefs(context, actual)
+        exportStartedAt = System.currentTimeMillis()
         // Autosave already watches the project, so the preset persists with it.
         project = current.copy(exportSettings = actual)
         playback.pause()
@@ -834,7 +947,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     TimelineExportResult(false, null, "导出失败，请重试")
                 }
             }
+            val exportMs = if (exportStartedAt > 0L) {
+                System.currentTimeMillis() - exportStartedAt
+            } else {
+                0L
+            }
+            exportStartedAt = 0L
             if (result.ok) {
+                logPerf(exportMs = exportMs, encoder = actual.encoder.name)
                 export = null
                 exportResult = result
             } else if (result.error == "已取消") {
@@ -917,7 +1037,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 editBaseline = null
                 if (next == base) return
                 project = next
-                if (start != null && start != next) {
+                if (start != null && start != next &&
+                    EditorChecks.isUndoableChange(start, next)
+                ) {
                     history.record(next, previous = start)
                     historyVersion++
                 }
@@ -927,6 +1049,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 project = current,
                 playback = playback,
                 onPictureSize = { },
+                emptyHint = if (current.tracks.all { it.clips.isEmpty() }) {
+                    { addSheet = true }
+                } else {
+                    null
+                },
                 selectedTextClipId = selectedClipId,
                 onSelectText = { id -> selectedClipId = id },
                 onTextLiveChange = { updated ->
@@ -1002,6 +1129,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 onSelect = { clip ->
                     selectedClipId = clip?.id
                     val hit = clip ?: return@TimelineStrip
+                    // A moved source cannot be played; tapping opens 重新定位
+                    // instead of seeking into a blank picture (issue #23b).
+                    if (hit.id in missingClipIds) {
+                        relinkClipId = hit.id
+                        return@TimelineStrip
+                    }
                     // Select without yanking the playhead: it stays where the user scrubbed.
                     if (playback.playheadMs !in hit.timelineStartMs until hit.endMs()) {
                         playback.seek(current, hit.timelineStartMs)
@@ -1074,6 +1207,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     updateProject { p -> p.copy(showBeats = !p.showBeats) }
                 },
                 waveforms = waveforms,
+                missingClipIds = missingClipIds,
+                largeTouch = largeTouch,
                 selectedKeyframe = keyframeSelection,
                 onKeyframeTap = { clip, atMs ->
                     keyframeSelection = KeyframeSelection(clip.id, atMs)
@@ -1105,6 +1240,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     }
     val addRowSlot: @Composable () -> Unit = {
         if (current != null) {
+            // Empty project (EDITOR-SPEC §15, issue #23b): 分割 and 撤销 start
+            // disabled, and the strip's hint row points at `添加`.
+            val empty = current.tracks.all { it.clips.isEmpty() }
             Column(Modifier.fillMaxWidth()) {
                 // historyVersion is the recomposition trigger; the history
                 // itself is plain Kotlin and not observable.
@@ -1121,6 +1259,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                     ripple = current.rippleDelete,
                     hasSelection = selectedClipId != null,
                     beatEnabled = canBeat,
+                    empty = empty,
                     onUndo = { undo() },
                     onRedo = { redo() },
                     onSplit = { splitAtPlayhead() },
@@ -1299,7 +1438,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                                 Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
                                     if (current.videoClips().isEmpty()) {
                                         Text(
-                                            text = "还没有工程，从一个视频开始",
+                                            text = if (current.tracks.all { it.clips.isEmpty() }) {
+                                                "时间轴还是空的 · 点下方「添加」放入第一段素材"
+                                            } else {
+                                                "还没有视频，从一个视频开始"
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = Palette.Muted,
                                             modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
@@ -1716,6 +1859,31 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         )
     }
 
+    // 素材已移动 → 重新定位 (EDITOR-SPEC §15, issue #23b): candidates ranked by
+    // name similarity; retargeting keeps the clip's timing and effects.
+    val relinkTarget = relinkClipId?.let { id ->
+        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+    }
+    if (relinkTarget != null) {
+        RelinkSheet(
+            clip = relinkTarget,
+            repository = repository,
+            onDismiss = { relinkClipId = null },
+            onPick = { item ->
+                val base = project ?: return@RelinkSheet
+                commitEdit { p ->
+                    p.updateClip(relinkTarget.id) { clip ->
+                        clip.copy(sourcePath = item.file.absolutePath)
+                    }
+                }
+                missingClipIds = missingClipIds - relinkTarget.id
+                relinkClipId = null
+                refreshPlayback()
+                showToast("已重新定位「${item.name}」")
+            },
+        )
+    }
+
     if (showPlaybackStats) {
         AlertDialog(
             onDismissRequest = { showPlaybackStats = false },
@@ -1837,6 +2005,8 @@ private fun ClipToolbar(
     onToggleRipple: () -> Unit,
     beatEnabled: Boolean = false,
     onBeat: () -> Unit = {},
+    /** Empty project: nothing to split until the first clip lands (§15). */
+    empty: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1845,7 +2015,7 @@ private fun ClipToolbar(
     ) {
         ToolbarChip(label = "撤销", enabled = canUndo, onClick = onUndo)
         ToolbarChip(label = "重做", enabled = canRedo, onClick = onRedo)
-        ToolbarChip(label = "分割", enabled = true, onClick = onSplit)
+        ToolbarChip(label = "分割", enabled = !empty, onClick = onSplit)
         ToolbarChip(
             label = "闭合空隙",
             enabled = true,
@@ -1874,6 +2044,7 @@ private fun ToolbarChip(
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(
                 when {
@@ -1883,7 +2054,9 @@ private fun ToolbarChip(
                 },
             )
             .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -2341,6 +2514,7 @@ private fun ExportPill(enabled: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(
                 if (enabled) Palette.AccentBrush
@@ -2349,6 +2523,7 @@ private fun ExportPill(enabled: Boolean, onClick: () -> Unit) {
                 ),
             )
             .clickable(enabled = enabled, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2392,17 +2567,21 @@ private fun Transport(
     ) {
         Box(
             modifier = Modifier
-                .size(38.dp)
+                .size(48.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Palette.Accent.copy(alpha = 0.16f))
-                .clickable(onClick = onToggle),
+                .clickable(
+                    onClickLabel = if (playing) "暂停" else "播放",
+                    onClick = onToggle,
+                )
+                .semantics(mergeDescendants = true) {},
             contentAlignment = Alignment.Center,
         ) {
             androidx.compose.material3.Icon(
                 imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (playing) "暂停" else "播放",
                 tint = Palette.Accent,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(22.dp),
             )
         }
         StepButton(label = "−1 帧", description = "后退一帧") { onStep(-frameMs) }
@@ -2466,10 +2645,13 @@ private fun StepButton(
 ) {
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(percent = 50))
             .background(if (active) Palette.Accent.copy(alpha = 0.20f) else Palette.SurfaceHi)
             .clickable(onClickLabel = description, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
@@ -2791,13 +2973,16 @@ private fun ClipInspector(
                             text = "◆",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (selected) Palette.Accent else Palette.Audio,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             modifier = Modifier
-                                .size(24.dp)
+                                .size(48.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable {
+                                .clickable(
+                                    onClickLabel = "跳到关键帧",
+                                ) {
                                     onSeekTo(KeyframeEval.timelineMsAt(clip, atMs))
                                 }
-                                .padding(horizontal = 2.dp),
+                                .padding(vertical = 15.dp),
                         )
                     }
                 }
@@ -2957,7 +3142,8 @@ private fun KeyframeToggle(
     val animated = KeyframeEval.has(clip, property)
     Box(
         modifier = Modifier
-            .size(24.dp)
+            // 48 dp touch target (EDITOR-SPEC §16); the diamond stays small.
+            .size(48.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(
                 when {
@@ -2968,7 +3154,8 @@ private fun KeyframeToggle(
             )
             .clickable(
                 onClickLabel = if (onKey) "删除关键帧" else "添加关键帧",
-            ) { onToggle(property) },
+            ) { onToggle(property) }
+            .semantics(mergeDescendants = true) {},
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -3581,10 +3768,13 @@ private fun TimeChip(label: String, active: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = label, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = 12.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -3599,10 +3789,13 @@ private fun PillButton(label: String, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(Palette.SurfaceHi)
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = label, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = Palette.Ink)
     }
@@ -3755,6 +3948,42 @@ private fun isHevcEncodingSupported(): Boolean = runCatching {
             info.supportedTypes.any { it.equals(ExportCodec.HEVC.mime, ignoreCase = true) }
     }
 }.getOrDefault(false)
+
+/**
+ * `去清理` target for the low-space export block (issue #23b): the app's own
+ * media folder in the system file manager, falling back to app settings when
+ * no document browser is installed.
+ */
+private fun openMediaFolder(context: Context) {
+    val dir = AppDirs.mediaRoot
+    if (!dir.isDirectory) dir.mkdirs()
+    val uri = runCatching {
+        androidx.core.content.FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            dir,
+        )
+    }.getOrNull()
+    val opened = uri != null && runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "resource/folder")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+        true
+    }.getOrDefault(false)
+    if (opened) return
+    runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+}
 
 /** Result-page copy: predicted size next to what the file actually reports. */
 private fun exportResultText(result: TimelineExportResult): String {

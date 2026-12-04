@@ -2545,6 +2545,7 @@ private suspend fun storeToVault(
     store.add(
         source = item.file,
         isVideo = item.isVideo,
+        isAudio = item.kind == MediaKind.AUDIO,
         folderId = folderId,
         originDir = com.mymd.app.data.AppDirs.originDirOf(item.file),
     ) { }

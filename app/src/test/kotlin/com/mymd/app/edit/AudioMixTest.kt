@@ -103,7 +103,7 @@ class AudioMixTest {
         val fadeOutAt = graph.indexOf("afade=t=out")
         val delayAt = graph.indexOf("adelay=500|500")
         val mixAt = graph.indexOf("amix=inputs=3:normalize=0")
-        val limitAt = graph.indexOf("alimiter=limit=0.89")
+        val limitAt = graph.indexOf("alimiter=limit=0.89:level=false")
         assertTrue(volumeAt in 0 until fadeAt)
         assertTrue(fadeAt in 0 until fadeOutAt)
         assertTrue(fadeOutAt in 0 until delayAt)
@@ -112,6 +112,29 @@ class AudioMixTest {
         assertTrue(graph.trimEnd(';').endsWith("[aout]"))
         // The already-timed concat bed must not be delayed a second time.
         assertTrue(graph.contains("[acat]volume=1[am2]"))
+    }
+
+    @Test
+    fun deviceChainUsesMillisecondDelaySecondsAndTransparentLimiter() {
+        // Values verified against a real export (issue #19b): adelay takes
+        // milliseconds, afade takes seconds, and alimiter must not auto-level
+        // a quiet mix upward.
+        val graph = AudioMix.mixGraph(
+            listOf(
+                AudioMix.Input(
+                    label = "1:a",
+                    startMs = 1_000L,
+                    durationMs = 4_000L,
+                    volume = 0.8f,
+                    fadeInMs = 500,
+                ),
+            ),
+        )
+        assertTrue(graph.contains("volume=0.8,afade=t=in:st=0:d=0.500"))
+        assertTrue(graph.contains("adelay=1000|1000"))
+        assertTrue(graph.contains("alimiter=limit=0.89:level=false"))
+        // Only one gain stage per source: the clip volume appears once.
+        assertEquals(1, Regex("volume=").findAll(graph).count())
     }
 
     @Test

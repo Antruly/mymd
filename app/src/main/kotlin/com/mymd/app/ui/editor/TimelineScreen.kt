@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -49,13 +50,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,12 +92,14 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
@@ -103,6 +112,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.util.UnstableApi
@@ -1196,7 +1206,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         }
     }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    var sheetFraction by remember { mutableFloatStateOf(0.70f) }
+    var sheetFraction by remember { mutableFloatStateOf(0.48f) }
     val density = LocalDensity.current.density
 
     /** Persists a UI-only change (zoom, ratio, toggles, playhead). */
@@ -1331,6 +1341,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 showFps = playback.debugDiagnostics && previewBackend == PreviewBackend.GL,
                 proxyActive = proxyActive,
                 slowHint = slowPreviewWarned,
+                compact = landscape,
             )
         }
     }
@@ -1432,6 +1443,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 waveforms = waveforms,
                 missingClipIds = missingClipIds,
                 largeTouch = largeTouch,
+                centerPlayheadOnPan = landscape,
                 selectedKeyframe = keyframeSelection,
                 onKeyframeTap = { clip, atMs ->
                     keyframeSelection = KeyframeSelection(clip.id, atMs)
@@ -1461,55 +1473,67 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             )
         }
     }
+    // Icon toolbar (剪辑 / 分割 / 撤销 / 重做 / 文字 / 贴纸 / 导出). Portrait keeps
+    // it under the strip; landscape pins it to the bottom of the sheet.
+    val toolbarSlot: @Composable () -> Unit = {
+        if (current != null) {
+            // historyVersion is the recomposition trigger; the history
+            // itself is plain Kotlin and not observable.
+            val canUndo = remember(historyVersion) { history.canUndo }
+            val canRedo = remember(historyVersion) { history.canRedo }
+            val selected = current.tracks.flatMap { it.clips }
+                .firstOrNull { it.id == selectedClipId }
+            val selectedKind = selected?.let { current.trackOf(it.id)?.kind }
+            val canBeat = selected != null && selected.sourcePath.isNotBlank() &&
+                (selectedKind == TrackKind.AUDIO || selectedKind == TrackKind.VIDEO)
+            ClipToolbar(
+                canUndo = canUndo,
+                canRedo = canRedo,
+                ripple = current.rippleDelete,
+                hasSelection = selectedClipId != null,
+                beatEnabled = canBeat,
+                empty = current.tracks.all { it.clips.isEmpty() },
+                exportEnabled = export?.running != true,
+                onEdit = { selected?.let { longPressClip = it } },
+                onUndo = { undo() },
+                onRedo = { redo() },
+                onSplit = { splitAtPlayhead() },
+                onToggleRipple = {
+                    commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
+                },
+                onBeat = { selected?.let { analyseBeats(it) } },
+                onText = {
+                    project?.let { base ->
+                        val clip = newTextClip(base, playback.playheadMs)
+                        commitEdit { p -> p.addClip(TrackKind.TEXT, clip) }
+                        selectedClipId = clip.id
+                        refreshPlayback()
+                    }
+                },
+                onSticker = { stickerSheetFor = "" },
+                onExport = { openExportSheet() },
+            )
+        }
+    }
     val addRowSlot: @Composable () -> Unit = {
         if (current != null) {
-            // Empty project (EDITOR-SPEC §15, issue #23b): 分割 and 撤销 start
-            // disabled, and the strip's hint row points at `添加`.
-            val empty = current.tracks.all { it.clips.isEmpty() }
-            Column(Modifier.fillMaxWidth()) {
-                // historyVersion is the recomposition trigger; the history
-                // itself is plain Kotlin and not observable.
-                val canUndo = remember(historyVersion) { history.canUndo }
-                val canRedo = remember(historyVersion) { history.canRedo }
-                val selected = current.tracks.flatMap { it.clips }
-                    .firstOrNull { it.id == selectedClipId }
-                val selectedKind = selected?.let { current.trackOf(it.id)?.kind }
-                val canBeat = selected != null && selected.sourcePath.isNotBlank() &&
-                    (selectedKind == TrackKind.AUDIO || selectedKind == TrackKind.VIDEO)
-                ClipToolbar(
-                    canUndo = canUndo,
-                    canRedo = canRedo,
-                    ripple = current.rippleDelete,
-                    hasSelection = selectedClipId != null,
-                    beatEnabled = canBeat,
-                    empty = empty,
-                    onUndo = { undo() },
-                    onRedo = { redo() },
-                    onSplit = { splitAtPlayhead() },
-                    onToggleRipple = {
-                        commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
-                    },
-                    onBeat = { selected?.let { analyseBeats(it) } },
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AccentFab(
+                    text = "添加",
+                    icon = Icons.Filled.Add,
+                    onClick = { addSheet = true },
                 )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AccentFab(
-                        text = "添加",
-                        icon = Icons.Filled.Add,
-                        onClick = { addSheet = true },
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "${formatDuration(playback.playheadMs)} / " +
-                            formatDuration(current.effectiveDurationMs()),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.Muted,
-                    )
-                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "${formatDuration(playback.playheadMs)} / " +
+                        formatDuration(current.effectiveDurationMs()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                )
             }
         }
     }
@@ -1610,6 +1634,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     preview = previewSlot,
                     transport = transportSlot,
                     strip = stripSlot,
+                    toolbar = toolbarSlot,
                     addRow = addRowSlot,
                     sheetFraction = sheetFraction,
                     onSheetFractionChange = { sheetFraction = it },
@@ -1704,6 +1729,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                         ),
                                     )
                                     Spacer(Modifier.height(8.dp))
+                                    toolbarSlot()
+                                    Spacer(Modifier.height(6.dp))
                                     addRowSlot()
                                 }
                             }
@@ -2265,33 +2292,166 @@ private fun ClipToolbar(
     onBeat: () -> Unit = {},
     /** Empty project: nothing to split until the first clip lands (§15). */
     empty: Boolean = false,
+    exportEnabled: Boolean = true,
+    onEdit: () -> Unit = {},
+    onText: () -> Unit = {},
+    onSticker: () -> Unit = {},
+    onExport: () -> Unit = {},
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ToolbarChip(label = "撤销", enabled = canUndo, onClick = onUndo)
-        ToolbarChip(label = "重做", enabled = canRedo, onClick = onRedo)
-        ToolbarChip(label = "分割", enabled = !empty, onClick = onSplit)
-        ToolbarChip(
-            label = "闭合空隙",
-            enabled = true,
-            active = ripple,
-            onClick = onToggleRipple,
-        )
-        ToolbarChip(label = "卡点", enabled = beatEnabled, onClick = onBeat)
-        Spacer(Modifier.weight(1f))
-        if (hasSelection) {
-            Text(
-                text = "已选中片段",
-                style = MaterialTheme.typography.labelSmall,
-                color = Palette.Muted,
+    var editMenu by remember { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = 2.dp
+        // 7 items × 48 dp; narrow portrait screens scroll instead of shrinking
+        // below the 48 dp touch target (EDITOR-SPEC §16).
+        val scrollable = maxWidth < 48.dp * 7 + gap * 6
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .then(
+                    if (scrollable) {
+                        Modifier.horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                    },
+                ),
+            horizontalArrangement = if (scrollable) {
+                Arrangement.spacedBy(gap)
+            } else {
+                Arrangement.SpaceEvenly
+            },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box {
+                ToolbarAction(
+                    icon = Icons.Filled.Movie,
+                    label = "剪辑",
+                    enabled = hasSelection,
+                    active = hasSelection,
+                    onClick = { editMenu = true },
+                )
+                DropdownMenu(
+                    expanded = editMenu,
+                    onDismissRequest = { editMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("片段操作") },
+                        enabled = hasSelection,
+                        onClick = {
+                            editMenu = false
+                            onEdit()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (ripple) "闭合空隙 ✓" else "闭合空隙") },
+                        onClick = {
+                            editMenu = false
+                            onToggleRipple()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("卡点") },
+                        enabled = beatEnabled,
+                        onClick = {
+                            editMenu = false
+                            onBeat()
+                        },
+                    )
+                }
+            }
+            ToolbarAction(
+                icon = Icons.Filled.ContentCut,
+                label = "分割",
+                enabled = !empty,
+                onClick = onSplit,
+            )
+            ToolbarAction(
+                icon = Icons.AutoMirrored.Filled.Undo,
+                label = "撤销",
+                enabled = canUndo,
+                onClick = onUndo,
+            )
+            ToolbarAction(
+                icon = Icons.AutoMirrored.Filled.Redo,
+                label = "重做",
+                enabled = canRedo,
+                onClick = onRedo,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.TextFields,
+                label = "文字",
+                enabled = true,
+                onClick = onText,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.EmojiEmotions,
+                label = "贴纸",
+                enabled = true,
+                onClick = onSticker,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.IosShare,
+                label = "导出",
+                enabled = exportEnabled,
+                onClick = onExport,
             )
         }
     }
 }
 
+/** One 24 dp icon over a 10 sp label, with a 2 dp accent underline when active. */
+@Composable
+private fun ToolbarAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val tint = when {
+        !enabled -> Palette.Muted.copy(alpha = 0.4f)
+        active -> Palette.Accent
+        else -> Palette.Ink
+    }
+    Column(
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 52.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .a11yButton(
+                label,
+                selected = active,
+                enabled = enabled,
+                onTap = onClick,
+            )
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(24.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = tint,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(2.dp))
+        Box(
+            Modifier
+                .width(18.dp)
+                .height(2.dp)
+                .background(if (active) Palette.Accent else Color.Transparent),
+        )
+    }
+}
+
+/** Compact outlined chip used by inspector steppers (not the bottom toolbar). */
 @Composable
 private fun ToolbarChip(
     label: String,
@@ -2863,11 +3023,16 @@ private fun Transport(
     showFps: Boolean = false,
     proxyActive: Boolean = false,
     slowHint: Boolean = false,
+    /** Landscape: one 48 dp row between preview and sheet, no vertical padding. */
+    compact: Boolean = false,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(
+                horizontal = if (compact) 12.dp else 16.dp,
+                vertical = if (compact) 0.dp else 8.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -2894,7 +3059,7 @@ private fun Transport(
                 modifier = Modifier.size(22.dp),
             )
         }
-        StepButton(label = "−1 帧", description = "后退一帧") { onStep(-frameMs) }
+        StepButton(label = "−1 帧", description = "后退一帧", compact = compact) { onStep(-frameMs) }
         Text(
             text = "${formatTimelineTime(playheadMs)} / ${formatTimelineTime(totalMs)}",
             style = MaterialTheme.typography.bodySmall.copy(
@@ -2914,11 +3079,12 @@ private fun Transport(
                     detectTapGestures(onLongPress = { onLongPressTime() })
                 },
         )
-        StepButton(label = "+1 帧", description = "前进一帧") { onStep(frameMs) }
+        StepButton(label = "+1 帧", description = "前进一帧", compact = compact) { onStep(frameMs) }
         StepButton(
             label = "循环",
             description = if (loop) "关闭循环播放" else "开启循环播放",
             active = loop,
+            compact = compact,
         ) { onToggleLoop() }
         Spacer(Modifier.weight(1f))
         // Debug-only GL frame rate, toggled with the long-press diagnostics.
@@ -2960,6 +3126,7 @@ private fun StepButton(
     label: String,
     description: String,
     active: Boolean = false,
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     Box(
@@ -2975,7 +3142,10 @@ private fun StepButton(
             )
             .clickable(onClickLabel = description, onClick = onClick)
             .a11yButton(description, selected = active, onTap = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .padding(
+                horizontal = if (compact) 8.dp else 10.dp,
+                vertical = 5.dp,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -3016,12 +3186,17 @@ private fun PreviewRatioDivider(onDrag: (fractionDelta: Float) -> Unit) {
     }
 }
 
-/** Landscape: preview fills the screen, the editor is a 70%-height bottom sheet. */
+/**
+ * Landscape reference layout: preview 40 %, a fixed 48 dp transport row, and a
+ * resizable timeline sheet (default 48 %, drag handle 35–70 %). The sheet
+ * scrolls internally and is inset above the navigation bar.
+ */
 @Composable
 private fun LandscapeEditor(
     preview: @Composable (Modifier) -> Unit,
     transport: @Composable () -> Unit,
     strip: @Composable (Modifier) -> Unit,
+    toolbar: @Composable () -> Unit,
     addRow: @Composable () -> Unit,
     sheetFraction: Float,
     onSheetFractionChange: (Float) -> Unit,
@@ -3030,70 +3205,115 @@ private fun LandscapeEditor(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val fullHeight = maxHeight
         val sheetHeight = fullHeight * sheetFraction
-        header()
-        Box(Modifier.fillMaxSize()) {
-            preview(
+        // Fixed 48 dp transport row: at ~12 % this still leaves the preview at
+// 40 % with the sheet at its default 48 %. Every control keeps its 48 dp
+// touch target (SPEC §16).
+        val transportHeight = 48.dp
+        val previewHeight = (fullHeight - sheetHeight - transportHeight)
+            .coerceAtLeast(0.dp)
+        val fractionState by rememberUpdatedState(sheetFraction)
+        Column(Modifier.fillMaxSize()) {
+            Box(
                 Modifier
-                    .fillMaxSize()
-                    .padding(top = 52.dp, bottom = sheetHeight - 8.dp),
-            )
-        }
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(sheetHeight)
-                .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                .background(Palette.CanvasDeep.copy(alpha = 0.97f)),
-        ) {
+                    .fillMaxWidth()
+                    .height(previewHeight)
+                    .background(Color.Black),
+            ) {
+                preview(Modifier.fillMaxSize())
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(22.dp)
-                    .pointerInput(Unit) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            onSheetFractionChange(
-                                (sheetFraction - dragAmount.y / fullHeight.value)
-                                    .coerceIn(0.35f, 0.85f),
-                            )
-                        }
-                    },
+                    .height(transportHeight),
                 contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    Modifier
-                        .width(44.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(Palette.Muted.copy(alpha = 0.5f)),
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
                 transport()
             }
             Column(
                 modifier = Modifier
-                    .weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
+                    .height(sheetHeight)
+                    .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                    .background(Palette.CanvasDeep.copy(alpha = 0.97f)),
             ) {
-                GlassCard(modifier = Modifier.fillMaxWidth(), corner = 18.dp) {
-                    Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
-                        strip(Modifier)
-                        Spacer(Modifier.height(8.dp))
-                        addRow()
-                    }
+                // 32 dp grabber hit area; the visible pill stays 4 dp.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .pointerInput(fullHeight) {
+                            var startFraction = fractionState
+                            var totalDy = 0f
+                            detectDragGestures(
+                                onDragStart = {
+                                    startFraction = fractionState
+                                    totalDy = 0f
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    totalDy += dragAmount.y
+                                    onSheetFractionChange(
+                                        (startFraction - totalDy / fullHeight.value)
+                                            .coerceIn(0.35f, 0.70f),
+                                    )
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .width(44.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(Palette.Muted.copy(alpha = 0.5f)),
+                    )
                 }
-                Spacer(Modifier.height(20.dp))
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                ) {
+                    GlassCard(modifier = Modifier.fillMaxWidth(), corner = 18.dp) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
+                            strip(Modifier)
+                            Spacer(Modifier.height(8.dp))
+                            addRow()
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+                // The icon row is pinned to the sheet's bottom edge in
+                // landscape so it never scrolls out of reach; nav-bar inset
+                // keeps it clear of the system gesture area.
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    toolbar()
+                }
             }
         }
+        // Scrim + header float above the picture; the preview keeps the full
+        // 40–44 % height instead of losing a strip at the top.
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(72.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Palette.Canvas.copy(alpha = 0.88f),
+                            Palette.Canvas.copy(alpha = 0f),
+                        ),
+                    ),
+                ),
+        )
+        header()
     }
 }
 

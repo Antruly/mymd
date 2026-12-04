@@ -28,6 +28,8 @@ sealed interface Screen {
     data class ProjectEditor(val projectId: String) : Screen
     data object Vault : Screen
     data object Settings : Screen
+    /** Plaintext media recycle bin (issue #33). */
+    data object MediaTrash : Screen
     data object About : Screen
     /** Hidden GPU-compositor test page (issue #8); no user-facing entry. */
     data object DebugRender : Screen

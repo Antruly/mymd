@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -54,6 +55,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -211,6 +214,14 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var trashSheet by remember { mutableStateOf(false) }
     var trashEntries by remember { mutableStateOf<List<TrashEntry>>(emptyList()) }
 
+    // Issue #33: multi-select over the recent cards and the plaintext bin.
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDelete by remember { mutableStateOf<MediaItem?>(null) }
+    var pendingBatchDelete by remember { mutableStateOf(false) }
+    var permanentTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var permanentBatch by remember { mutableStateOf<List<MediaItem>?>(null) }
+
     suspend fun refresh() {
         val (v, p, a) = coroutineScope {
             val vv = async { repository.listVideos() }
@@ -227,11 +238,16 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             MediaKind.AUDIO to KindStat(a.size, a.sumOf { it.sizeBytes }),
         )
         recent = (v + p + a).sortedByDescending { it.addedAt }.take(4)
+        // Keeps the hero's `N 个草稿` badge and the sheet in step on resume.
+        projects = withContext(Dispatchers.IO) {
+            runCatching { projectStore.list() }.getOrDefault(emptyList())
+        }
         loaded = true
     }
 
     LaunchedEffect(Unit) { refresh() }
     OnResume { scope.launch { refresh() } }
+
 
     fun mimeOf(uri: Uri): String? {
         context.contentResolver.getType(uri)?.let { return it }
@@ -448,6 +464,65 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         }
     }
 
+    fun exitSelect() {
+        selectMode = false
+        selectedKeys = emptySet()
+    }
+
+    // Back exits multi-select before it would leave the workbench (issue #33).
+    BackHandler(enabled = selectMode) { exitSelect() }
+
+    fun toggleSelect(item: MediaItem) {
+        val key = item.file.absolutePath
+        selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
+    }
+
+    /**
+     * Moves [items] to `media/.trash/` and offers one undo action for the whole
+     * batch (issue #33).
+     */
+    fun trashMedia(items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        scope.launch {
+            val ids = withContext(Dispatchers.IO) { repository.trashAll(items) }
+            refresh()
+            exitSelect()
+            if (ids.isEmpty()) {
+                snackbarHostState.showSnackbar("删除失败")
+                return@launch
+            }
+            val label = if (ids.size == 1) "已删除" else "已删除 ${ids.size} 项"
+            val action = withTimeoutOrNull(5_000L) {
+                snackbarHostState.showSnackbar(
+                    message = "$label · 可在 7 天内撤销",
+                    actionLabel = "撤销",
+                    withDismissAction = false,
+                    duration = SnackbarDuration.Indefinite,
+                )
+            }
+            if (action == SnackbarResult.ActionPerformed) {
+                withContext(Dispatchers.IO) { repository.restoreTrash(ids) }
+                refresh()
+                snackbarHostState.showSnackbar("已恢复")
+            }
+        }
+    }
+
+    /** Explicit one-way path for imported originals: no recycle bin, no undo. */
+    fun purgeMedia(items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        scope.launch {
+            val failed = withContext(Dispatchers.IO) {
+                items.count { runCatching { repository.delete(it) }.isFailure }
+            }
+            refresh()
+            exitSelect()
+            snackbarHostState.showSnackbar(
+                if (failed == 0) "已彻底删除" else "部分文件删除失败",
+            )
+        }
+    }
+
     fun play(item: MediaItem) {
         if (item.kind == MediaKind.PHOTO) {
             val list = photos.ifEmpty { listOf(item) }
@@ -528,15 +603,34 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             ) {
                 item(key = "header") {
                     FadeRise(visible = true, delayMs = 0) {
-                        HomeHeader(
-                            totalCount = totalCount,
-                            onSettings = { state.go(Screen.Settings) },
-                        )
+                        if (selectMode) {
+                            SelectionHeader(
+                                count = selectedKeys.size,
+                                onCancel = { exitSelect() },
+                                onDelete = {
+                                    val chosen = recent.filter { it.file.absolutePath in selectedKeys }
+                                    if (chosen.isNotEmpty()) pendingBatchDelete = true
+                                },
+                            )
+                        } else {
+                            HomeHeader(
+                                totalCount = totalCount,
+                                selectable = recent.isNotEmpty(),
+                                onSelect = {
+                                    selectMode = true
+                                    selectedKeys = emptySet()
+                                },
+                                onSettings = { state.go(Screen.Settings) },
+                            )
+                        }
                     }
                 }
                 item(key = "hero") {
                     FadeRise(visible = true, delayMs = 40) {
-                        HeroCard(onClick = { openProjects() })
+                        HeroCard(
+                            draftCount = projects.count { it.exportedAt == null },
+                            onClick = { openProjects() },
+                        )
                     }
                 }
                 item(key = "tools") {
@@ -577,8 +671,16 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                             RecentGrid(
                                 items = recent,
                                 repository = repository,
+                                selectMode = selectMode,
+                                selectedKeys = selectedKeys,
                                 onOpen = { play(it) },
-                                onLongPress = { quickItem = it },
+                                onLongPress = { item ->
+                                    if (!selectMode) {
+                                        selectMode = true
+                                        selectedKeys = setOf(item.file.absolutePath)
+                                    }
+                                },
+                                onToggleSelect = ::toggleSelect,
                                 onMore = { quickItem = it },
                             )
                         }
@@ -643,11 +745,13 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 .navigationBarsPadding()
                 .padding(end = 18.dp, bottom = 22.dp),
         ) {
-            AccentFab(
-                text = "导入",
-                icon = Icons.Filled.Add,
-                onClick = { sourceSheet = true },
-            )
+            if (!selectMode) {
+                AccentFab(
+                    text = "导入",
+                    icon = Icons.Filled.Add,
+                    onClick = { sourceSheet = true },
+                )
+            }
         }
 
         SnackbarHost(
@@ -978,6 +1082,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 quickItem = null
                 openInTimeline(item)
             },
+            onDelete = {
+                quickItem = null
+                pendingDelete = item
+            },
             onAddToVault = if (vaultVisible) {
                 {
                     val target = item
@@ -1024,11 +1132,74 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             },
         )
     }
+
+    pendingDelete?.let { item ->
+        DeleteMediaDialog(
+            fileName = item.name,
+            sizeBytes = item.sizeBytes,
+            onDismiss = { pendingDelete = null },
+            onTrash = {
+                pendingDelete = null
+                trashMedia(listOf(item))
+            },
+            onPermanent = {
+                pendingDelete = null
+                permanentTarget = item
+            },
+        )
+    }
+
+    if (pendingBatchDelete) {
+        val chosen = recent.filter { it.file.absolutePath in selectedKeys }
+        DeleteMediaBatchDialog(
+            count = chosen.size,
+            totalBytes = chosen.sumOf { it.sizeBytes },
+            onDismiss = { pendingBatchDelete = false },
+            onTrash = {
+                pendingBatchDelete = false
+                trashMedia(chosen)
+            },
+            onPermanent = {
+                pendingBatchDelete = false
+                permanentBatch = chosen
+            },
+        )
+    }
+
+    permanentTarget?.let { item ->
+        PermanentDeleteDialog(
+            fileName = item.name,
+            count = 1,
+            totalBytes = item.sizeBytes,
+            onDismiss = { permanentTarget = null },
+            onConfirm = {
+                permanentTarget = null
+                purgeMedia(listOf(item))
+            },
+        )
+    }
+
+    permanentBatch?.let { items ->
+        if (items.isNotEmpty()) {
+            PermanentDeleteDialog(
+                fileName = null,
+                count = items.size,
+                totalBytes = items.sumOf { it.sizeBytes },
+                onDismiss = { permanentBatch = null },
+                onConfirm = {
+                    permanentBatch = null
+                    purgeMedia(items)
+                },
+            )
+        }
+    }
 }
 
 @Composable
 private fun HomeHeader(
     totalCount: Int,
+    selectable: Boolean,
+    onSelect: () -> Unit,
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1054,6 +1225,20 @@ private fun HomeHeader(
                 modifier = Modifier.padding(start = 2.dp, top = 4.dp),
             )
         }
+        if (selectable) {
+            Text(
+                text = "选择",
+                style = MaterialTheme.typography.labelLarge,
+                color = Palette.Accent,
+                modifier = Modifier
+                    .minTouchTarget()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onSelect)
+                    .a11yButton("选择素材，进入多选", onTap = onSelect)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+        }
+        Spacer(Modifier.width(4.dp))
         GlassIconButton(
             icon = Icons.Filled.Settings,
             description = "设置",
@@ -1062,8 +1247,52 @@ private fun HomeHeader(
     }
 }
 
+/** Multi-select header: `已选 N 项 / 取消 / 删除` (issue #33). */
 @Composable
-private fun HeroCard(onClick: () -> Unit) {
+private fun SelectionHeader(
+    count: Int,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "已选 $count 项",
+            style = MaterialTheme.typography.titleMedium,
+            color = Palette.Ink,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "取消",
+            style = MaterialTheme.typography.labelLarge,
+            color = Palette.Muted,
+            modifier = Modifier
+                .minTouchTarget()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onCancel)
+                .a11yButton("取消多选", onTap = onCancel)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+        Text(
+            text = "删除",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (count > 0) Palette.Danger else Palette.Muted.copy(alpha = 0.5f),
+            modifier = Modifier
+                .minTouchTarget()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = count > 0, onClick = onDelete)
+                .a11yButton("删除已选 $count 项", enabled = count > 0, onTap = onDelete)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
     val dark = Palette.dark
     val shape = RoundedCornerShape(24.dp)
     PressableScale { press ->
@@ -1103,15 +1332,36 @@ private fun HeroCard(onClick: () -> Unit) {
                     ),
                     color = Palette.Accent,
                 )
-                Text(
-                    text = "开始创作",
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = 21.sp,
-                        letterSpacing = (-0.3).sp,
-                    ),
-                    color = Palette.Ink,
-                    modifier = Modifier.padding(top = 7.dp),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "开始创作",
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = 21.sp,
+                            letterSpacing = (-0.3).sp,
+                        ),
+                        color = Palette.Ink,
+                    )
+                    if (draftCount > 0) {
+                        Text(
+                            text = "$draftCount 个草稿",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = Palette.Accent,
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(Palette.Accent.copy(alpha = 0.14f))
+                                .border(
+                                    1.dp,
+                                    Palette.Accent.copy(alpha = 0.30f),
+                                    RoundedCornerShape(percent = 50),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
                 Text(
                     text = "选一段视频或照片\n剪辑 · 打码 · 贴纸 · 提取音频",
                     style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
@@ -1359,8 +1609,11 @@ private fun SectionHeader(title: String, action: String, onAction: () -> Unit) {
 private fun RecentGrid(
     items: List<MediaItem>,
     repository: MediaRepository,
+    selectMode: Boolean,
+    selectedKeys: Set<String>,
     onOpen: (MediaItem) -> Unit,
     onLongPress: (MediaItem) -> Unit,
+    onToggleSelect: (MediaItem) -> Unit,
     onMore: (MediaItem) -> Unit,
 ) {
     val rows = items.chunked(2)
@@ -1376,8 +1629,13 @@ private fun RecentGrid(
                             item = item,
                             index = rowIndex * 2 + columnIndex,
                             repository = repository,
-                            onClick = { onOpen(item) },
+                            selectMode = selectMode,
+                            selected = item.file.absolutePath in selectedKeys,
+                            onClick = {
+                                if (selectMode) onToggleSelect(item) else onOpen(item)
+                            },
                             onLongClick = { onLongPress(item) },
+                            onToggleSelect = { onToggleSelect(item) },
                             onMore = { onMore(item) },
                         )
                     }
@@ -1394,8 +1652,11 @@ private fun RecentCard(
     item: MediaItem,
     index: Int,
     repository: MediaRepository,
+    selectMode: Boolean,
+    selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onToggleSelect: () -> Unit,
     onMore: () -> Unit,
 ) {
     val gradient = RecentGradients[index % RecentGradients.size]
@@ -1403,7 +1664,11 @@ private fun RecentCard(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .a11yLabel("最近素材 " + item.name, onTap = onClick),
+            .a11yLabel(
+                "最近素材 " + item.name + if (selectMode) (if (selected) "，已选择" else "，未选择") else "",
+                selected = selectMode && selected,
+                onTap = onClick,
+            ),
     ) {
         Box(
             modifier = Modifier
@@ -1411,7 +1676,11 @@ private fun RecentCard(
                 .height(104.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(Brush.linearGradient(listOf(gradient.first, gradient.second)))
-                .border(1.dp, Palette.Line, RoundedCornerShape(16.dp)),
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) Palette.Accent else Palette.Line,
+                    shape = RoundedCornerShape(16.dp),
+                ),
         ) {
             if (item.kind == MediaKind.AUDIO) {
                 Box(
@@ -1475,19 +1744,45 @@ private fun RecentCard(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
+                if (!selectMode) {
+                    Box(
+                        Modifier
+                            .size(26.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Color.Black.copy(alpha = 0.32f))
+                            .clickable(onClick = onMore),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+            if (selectMode) {
                 Box(
                     Modifier
-                        .size(26.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(Color.Black.copy(alpha = 0.32f))
-                        .clickable(onClick = onMore),
-                    contentAlignment = Alignment.Center,
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.88f),
-                        modifier = Modifier.size(16.dp),
+                    Checkbox(
+                        checked = selected,
+                        onCheckedChange = { onToggleSelect() },
+                        modifier = Modifier
+                            .size(24.dp)
+                            .a11yButton(
+                                (if (selected) "取消选择 " else "选择 ") + item.name,
+                                selected = selected,
+                                onTap = onToggleSelect,
+                            ),
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = Palette.Accent,
+                            uncheckedColor = Color.White.copy(alpha = 0.8f),
+                            checkmarkColor = Palette.OnAccent,
+                        ),
                     )
                 }
             }
@@ -1701,7 +1996,37 @@ private fun ProjectSheet(
             subtitle = "从 .mymdproj 文件恢复",
             onClick = onImport,
         )
-        if (projects.isNotEmpty()) {
+        val drafts = projects.filter { it.exportedAt == null }
+        val exported = projects.filter { it.exportedAt != null }
+        if (drafts.isNotEmpty()) {
+            Text(
+                text = "草稿",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(drafts, key = { "draft-" + it.id }) { project ->
+                    ProjectRow(
+                        project = project,
+                        draft = true,
+                        menuFor = menuFor,
+                        onMenuFor = { menuFor = it },
+                        onOpen = onOpen,
+                        onRename = onRename,
+                        onDuplicate = onDuplicate,
+                        onExport = onExport,
+                        onDelete = onDelete,
+                    )
+                }
+            }
+        }
+        if (exported.isNotEmpty()) {
             Text(
                 text = "继续编辑",
                 style = MaterialTheme.typography.labelSmall,
@@ -1714,99 +2039,18 @@ private fun ProjectSheet(
                     .heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(projects, key = { it.id }) { project ->
-                    Box {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .combinedClickable(
-                                    onClick = { onOpen(project) },
-                                    onLongClick = { menuFor = project },
-                                )
-                                .a11yLabel(
-                                    "工程 " + project.name + "，" +
-                                        "${formatDuration(project.durationMs())}，" +
-                                        formatRelative(project.updatedAt),
-                                    onTap = { onOpen(project) },
-                                )
-                                .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = project.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = Palette.Ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${formatDuration(project.durationMs())} · " +
-                                        formatRelative(project.updatedAt),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Palette.Muted,
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { menuFor = project }
-                                    .a11yButton(
-                                        "工程菜单 · " + project.name,
-                                        onTap = { menuFor = project },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.MoreVert,
-                                    contentDescription = "更多操作",
-                                    tint = Palette.Muted,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                        DropdownMenu(
-                            expanded = menuFor?.id == project.id,
-                            onDismissRequest = { menuFor = null },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("重命名") },
-                                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-                                onClick = {
-                                    menuFor = null
-                                    onRename(project)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("复制") },
-                                leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
-                                onClick = {
-                                    menuFor = null
-                                    onDuplicate(project)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("导出工程") },
-                                leadingIcon = { Icon(Icons.Filled.FileUpload, contentDescription = null) },
-                                onClick = {
-                                    menuFor = null
-                                    onExport(project)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("删除", color = Palette.Danger) },
-                                leadingIcon = {
-                                    Icon(Icons.Filled.DeleteOutline, contentDescription = null)
-                                },
-                                onClick = {
-                                    menuFor = null
-                                    onDelete(project)
-                                },
-                            )
-                        }
-                    }
+                items(exported, key = { "project-" + it.id }) { project ->
+                    ProjectRow(
+                        project = project,
+                        draft = false,
+                        menuFor = menuFor,
+                        onMenuFor = { menuFor = it },
+                        onOpen = onOpen,
+                        onRename = onRename,
+                        onDuplicate = onDuplicate,
+                        onExport = onExport,
+                        onDelete = onDelete,
+                    )
                 }
             }
         }
@@ -1817,6 +2061,142 @@ private fun ProjectSheet(
             subtitle = "删除的工程保留 30 天",
             onClick = onOpenTrash,
         )
+    }
+}
+
+/**
+ * One project line shared by the 草稿 and 继续编辑 sections (issue #32).
+ * [draft] rows lead with a 继续 affordance and label the meta line as a
+ * draft; both open the editor on tap and expose the same ⋮ menu.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ProjectRow(
+    project: Project,
+    draft: Boolean,
+    menuFor: Project?,
+    onMenuFor: (Project?) -> Unit,
+    onOpen: (Project) -> Unit,
+    onRename: (Project) -> Unit,
+    onDuplicate: (Project) -> Unit,
+    onExport: (Project) -> Unit,
+    onDelete: (Project) -> Unit,
+) {
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .combinedClickable(
+                    onClick = { onOpen(project) },
+                    onLongClick = { onMenuFor(project) },
+                )
+                .a11yLabel(
+                    (if (draft) "草稿 " else "工程 ") + project.name + "，" +
+                        "${formatDuration(project.durationMs())}，" +
+                        formatRelative(project.updatedAt) +
+                        if (draft) "，点按继续" else "",
+                    onTap = { onOpen(project) },
+                )
+                .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = project.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Palette.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        if (draft) append("草稿 · ")
+                        append(formatDuration(project.durationMs()))
+                        append(" · ")
+                        append(formatRelative(project.updatedAt))
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+            if (draft) {
+                Text(
+                    text = "继续",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Palette.Accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onOpen(project) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onMenuFor(project) }
+                    .a11yButton(
+                        "工程菜单 · " + project.name,
+                        onTap = { onMenuFor(project) },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.MoreVert,
+                    contentDescription = "更多操作",
+                    tint = Palette.Muted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = menuFor?.id == project.id,
+            onDismissRequest = { onMenuFor(null) },
+        ) {
+            if (draft) {
+                DropdownMenuItem(
+                    text = { Text("继续") },
+                    leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                    onClick = {
+                        onMenuFor(null)
+                        onOpen(project)
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("重命名") },
+                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onRename(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("复制") },
+                leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onDuplicate(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("导出工程") },
+                leadingIcon = { Icon(Icons.Filled.FileUpload, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onExport(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("删除", color = Palette.Danger) },
+                leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onDelete(project)
+                },
+            )
+        }
     }
 }
 
@@ -2001,6 +2381,7 @@ private fun QuickActionSheet(
     onExtract: () -> Unit,
     onMultiTrack: () -> Unit,
     onAddToVault: (() -> Unit)?,
+    onDelete: () -> Unit,
 ) {
     SheetScaffold(onDismiss = onDismiss) {
         Text(
@@ -2036,6 +2417,13 @@ private fun QuickActionSheet(
         onAddToVault?.let {
             SheetActionRow(Icons.Filled.Lock, Palette.Vault, "添加到保险箱", onClick = it)
         }
+        SheetActionRow(
+            icon = Icons.Filled.DeleteOutline,
+            tint = Palette.Danger,
+            title = "删除",
+            subtitle = "移入回收站，7 天内可撤销",
+            onClick = onDelete,
+        )
     }
 }
 

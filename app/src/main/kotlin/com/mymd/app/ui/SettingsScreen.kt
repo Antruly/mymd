@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.TouchApp
@@ -68,7 +69,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.VaultStore
+import com.mymd.app.model.MediaKind
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.theme.ThemeMode
 import com.mymd.app.ui.editor.EditorPrefs
@@ -86,6 +89,7 @@ private const val PULL_OPEN_DP = 140f
 /** Settings: storage path, encrypted count, key state and the hidden entrance. */
 @Composable
 fun SettingsScreen(
+    repository: MediaRepository,
     store: VaultStore,
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit,
@@ -224,6 +228,25 @@ fun SettingsScreen(
                         clipboard.setPrimaryClip(ClipData.newPlainText("path", path))
                         scope.launch { snackbarHostState.showSnackbar("已复制") }
                     },
+                )
+                // Plaintext recycle bin: deleted media waits here for 7 days (#33).
+                var trashCounts by remember { mutableStateOf<Map<MediaKind, Int>>(emptyMap()) }
+                var trashTick by remember { mutableIntStateOf(0) }
+                LaunchedEffect(trashTick) {
+                    trashCounts = withContext(Dispatchers.IO) { repository.trashCounts() }
+                }
+                OnResume { trashTick++ }
+                val trashTotal = trashCounts.values.sum()
+                SettingRow(
+                    icon = Icons.Filled.DeleteOutline,
+                    title = "媒体回收站（$trashTotal）",
+                    value = listOf(
+                        MediaKind.VIDEO to "视频",
+                        MediaKind.PHOTO to "照片",
+                        MediaKind.AUDIO to "音频",
+                    ).joinToString(" · ") { (kind, label) -> "$label ${trashCounts[kind] ?: 0}" } +
+                        " · 删除的文件保留 7 天",
+                    onClick = { state.go(Screen.MediaTrash) },
                 )
                 Text(
                     text = "MyMD · 视频、照片与音频都保存在本机，不上传任何位置。",

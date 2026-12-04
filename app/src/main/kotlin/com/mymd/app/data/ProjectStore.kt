@@ -71,6 +71,20 @@ class ProjectStore(
     /** Loads one project; null when the file is missing or the JSON is corrupt. */
     fun load(id: String): Project? = loadChecked(id)?.project
 
+    /** Projects that have never had a successful export (issue #32). */
+    fun drafts(): List<Project> = list().filter { it.exportedAt == null }
+
+    /**
+     * Stamps a successful export (issue #32), which moves the project out of
+     * the workbench's 草稿 section. Idempotent: an already-exported project is
+     * returned untouched. Null when [id] cannot be loaded.
+     */
+    fun markExported(id: String): Project? {
+        val project = load(id) ?: return null
+        if (project.exportedAt != null) return project
+        return save(project.copy(exportedAt = now()))
+    }
+
     /**
      * Loads one project and reports whether a stale `project.json.tmp` had to
      * be promoted because the real file was missing (crash recovery, §14).

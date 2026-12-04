@@ -3,8 +3,10 @@ package com.mymd.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -98,15 +101,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.MediaNaming
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectBundle
 import com.mymd.app.data.ProjectBundleException
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.data.RenameResult
 import com.mymd.app.data.TrashEntry
 import com.mymd.app.data.VaultStore
 import com.mymd.app.model.Clip
@@ -221,6 +227,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var pendingBatchDelete by remember { mutableStateOf(false) }
     var permanentTarget by remember { mutableStateOf<MediaItem?>(null) }
     var permanentBatch by remember { mutableStateOf<List<MediaItem>?>(null) }
+
+    // Issue #36: share + rename from the workbench.
+    var renameTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var renameStem by remember { mutableStateOf("") }
 
     suspend fun refresh() {
         val (v, p, a) = coroutineScope {
@@ -464,6 +474,121 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         }
     }
 
+    /**
+     * Shares [items] through the system chooser (issue #36). Files are exposed
+     * via the app's [FileProvider] with a read grant; the Intent carries no
+     * world-readable copy, so revoking the grant (chooser dismissed) leaves
+     * nothing behind.
+     */
+    fun shareMedia(items: List<MediaItem>) {
+        val existing = items.filter { it.file.isFile }
+        if (existing.isEmpty()) {
+            snack("文件不存在")
+            return
+        }
+        val uris = ArrayList<Uri>(existing.size)
+        val failures = existing.count { item ->
+            val uri = runCatching {
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    item.file,
+                )
+            }.getOrNull()
+            if (uri != null) uris += uri
+            uri == null
+        }
+        if (uris.isEmpty()) {
+            snack("分享失败")
+            return
+        }
+        val types = existing.map { item ->
+            when (item.kind) {
+                MediaKind.VIDEO -> "video/*"
+                MediaKind.PHOTO -> "image/*"
+                MediaKind.AUDIO -> "audio/*"
+            }
+        }.toSet()
+        val mime = if (types.size == 1) types.first() else "*/*"
+        val send = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            }
+        }
+        send.clipData = ClipData.newRawUri(
+            "MyMD",
+            uris.first(),
+        ).apply {
+            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+        }
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // A chooser always launches, so probe for a real handler first.
+        val handler = context.packageManager
+            .queryIntentActivities(send, 0)
+            .any { it.activityInfo.packageName != context.packageName }
+        if (!handler) {
+            Toast.makeText(context, "没有可用的分享应用", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val chooser = Intent.createChooser(send, "分享").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val launched = runCatching {
+            context.startActivity(chooser)
+        }.isSuccess
+        if (!launched) {
+            Toast.makeText(context, "没有可用的分享应用", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (failures > 0) {
+            Toast.makeText(context, "部分文件无法分享", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openRename(item: MediaItem) {
+        renameTarget = item
+        renameStem = MediaNaming.stemOf(item.name)
+    }
+
+    /**
+     * Renames through [MediaRepository.rename]; the returned item replaces the
+     * old one in every list (a rename changes `file`, which the card and the
+     * searchable material sheet key on). A vanished file is reported and the
+     * lists refresh so the stale card disappears.
+     */
+    fun commitRename(item: MediaItem, stem: String) {
+        val extension = MediaNaming.extensionOf(item.name)
+        MediaNaming.validationError(stem, extension)?.let {
+            snack(it)
+            return
+        }
+        renameTarget = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { repository.rename(item, stem) }
+            when (result) {
+                is RenameResult.Success -> {
+                    refresh()
+                    snack("已重命名为「${result.item.name}」")
+                }
+                is RenameResult.Invalid -> snack(result.message)
+                RenameResult.Missing -> {
+                    refresh()
+                    snack("文件不存在，列表已刷新")
+                }
+                RenameResult.Failed -> {
+                    refresh()
+                    snack("重命名失败")
+                }
+            }
+        }
+    }
+
     fun exitSelect() {
         selectMode = false
         selectedKeys = emptySet()
@@ -607,6 +732,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                             SelectionHeader(
                                 count = selectedKeys.size,
                                 onCancel = { exitSelect() },
+                                onShare = {
+                                    val chosen = recent.filter { it.file.absolutePath in selectedKeys }
+                                    if (chosen.isNotEmpty()) shareMedia(chosen)
+                                },
                                 onDelete = {
                                     val chosen = recent.filter { it.file.absolutePath in selectedKeys }
                                     if (chosen.isNotEmpty()) pendingBatchDelete = true
@@ -838,6 +967,73 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             },
             dismissButton = {
                 TextButton(onClick = { renameProject = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
+    renameTarget?.let { item ->
+        val extension = MediaNaming.extensionOf(item.name)
+        val maxStem = MediaNaming.maxStemLength(extension)
+        val trimmed = renameStem.trim()
+        val error = MediaNaming.validationError(renameStem, extension)
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("重命名") },
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = renameStem,
+                            onValueChange = {
+                                renameStem = MediaNaming.limitStem(it, extension)
+                            },
+                            singleLine = true,
+                            isError = error != null && trimmed.isNotEmpty(),
+                            label = { Text("名称") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .a11yLabel("文件名称，最多 $maxStem 个字符"),
+                        )
+                        if (extension.isNotEmpty()) {
+                            Text(
+                                text = extension,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Palette.Muted,
+                                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                            )
+                        }
+                    }
+                    val hint = when {
+                        error != null && trimmed.isNotEmpty() -> error
+                        trimmed.isEmpty() -> "名称不能为空"
+                        else -> "扩展名 $extension 保持不变 · 最多 $maxStem 个字符"
+                    }
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (error != null) Palette.Danger else Palette.Muted,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { commitRename(item, renameStem) },
+                    enabled = error == null,
+                ) {
+                    Text(
+                        "保存",
+                        color = if (error == null) Palette.Accent else Palette.Muted,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
                     Text("取消", color = Palette.Muted)
                 }
             },
@@ -1082,6 +1278,14 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 quickItem = null
                 openInTimeline(item)
             },
+            onShare = {
+                quickItem = null
+                shareMedia(listOf(item))
+            },
+            onRename = {
+                quickItem = null
+                openRename(item)
+            },
             onDelete = {
                 quickItem = null
                 pendingDelete = item
@@ -1247,11 +1451,12 @@ private fun HomeHeader(
     }
 }
 
-/** Multi-select header: `已选 N 项 / 取消 / 删除` (issue #33). */
+/** Multi-select header: `已选 N 项 / 取消 / 分享 / 删除` (issues #33, #36). */
 @Composable
 private fun SelectionHeader(
     count: Int,
     onCancel: () -> Unit,
+    onShare: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Row(
@@ -1275,6 +1480,17 @@ private fun SelectionHeader(
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onCancel)
                 .a11yButton("取消多选", onTap = onCancel)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+        Text(
+            text = "分享",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (count > 0) Palette.Accent else Palette.Muted.copy(alpha = 0.5f),
+            modifier = Modifier
+                .minTouchTarget()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = count > 0, onClick = onShare)
+                .a11yButton("分享已选 $count 项", enabled = count > 0, onTap = onShare)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
         )
         Text(
@@ -2381,6 +2597,8 @@ private fun QuickActionSheet(
     onExtract: () -> Unit,
     onMultiTrack: () -> Unit,
     onAddToVault: (() -> Unit)?,
+    onShare: () -> Unit,
+    onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
     SheetScaffold(onDismiss = onDismiss) {
@@ -2417,6 +2635,20 @@ private fun QuickActionSheet(
         onAddToVault?.let {
             SheetActionRow(Icons.Filled.Lock, Palette.Vault, "添加到保险箱", onClick = it)
         }
+        SheetActionRow(
+            icon = Icons.Filled.Share,
+            tint = Palette.Accent2,
+            title = "分享",
+            subtitle = "发送到其他应用",
+            onClick = onShare,
+        )
+        SheetActionRow(
+            icon = Icons.Filled.Edit,
+            tint = Palette.Accent,
+            title = "重命名",
+            subtitle = "保留文件扩展名",
+            onClick = onRename,
+        )
         SheetActionRow(
             icon = Icons.Filled.DeleteOutline,
             tint = Palette.Danger,

@@ -4,4 +4,7 @@
     <!-- `去清理` opens the app's media folder in the system file manager
          (EDITOR-SPEC §15, issue #23b). Read-only grant. -->
     <external-files-path name="media" path="media/" />
+    <!-- Same media tree when AppDirs falls back to the internal files dir
+         (external storage unavailable). Share/rename expose files here. -->
+    <files-path name="media_internal" path="media/" />
 </paths>

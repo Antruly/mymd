@@ -227,6 +227,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             MediaKind.AUDIO to KindStat(a.size, a.sumOf { it.sizeBytes }),
         )
         recent = (v + p + a).sortedByDescending { it.addedAt }.take(4)
+        // Keeps the hero's `N 个草稿` badge and the sheet in step on resume.
+        projects = withContext(Dispatchers.IO) {
+            runCatching { projectStore.list() }.getOrDefault(emptyList())
+        }
         loaded = true
     }
 
@@ -536,7 +540,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 }
                 item(key = "hero") {
                     FadeRise(visible = true, delayMs = 40) {
-                        HeroCard(onClick = { openProjects() })
+                        HeroCard(
+                            draftCount = projects.count { it.exportedAt == null },
+                            onClick = { openProjects() },
+                        )
                     }
                 }
                 item(key = "tools") {
@@ -1063,7 +1070,7 @@ private fun HomeHeader(
 }
 
 @Composable
-private fun HeroCard(onClick: () -> Unit) {
+private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
     val dark = Palette.dark
     val shape = RoundedCornerShape(24.dp)
     PressableScale { press ->
@@ -1103,15 +1110,36 @@ private fun HeroCard(onClick: () -> Unit) {
                     ),
                     color = Palette.Accent,
                 )
-                Text(
-                    text = "开始创作",
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = 21.sp,
-                        letterSpacing = (-0.3).sp,
-                    ),
-                    color = Palette.Ink,
-                    modifier = Modifier.padding(top = 7.dp),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "开始创作",
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = 21.sp,
+                            letterSpacing = (-0.3).sp,
+                        ),
+                        color = Palette.Ink,
+                    )
+                    if (draftCount > 0) {
+                        Text(
+                            text = "$draftCount 个草稿",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = Palette.Accent,
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(Palette.Accent.copy(alpha = 0.14f))
+                                .border(
+                                    1.dp,
+                                    Palette.Accent.copy(alpha = 0.30f),
+                                    RoundedCornerShape(percent = 50),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
                 Text(
                     text = "选一段视频或照片\n剪辑 · 打码 · 贴纸 · 提取音频",
                     style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
@@ -1701,7 +1729,37 @@ private fun ProjectSheet(
             subtitle = "从 .mymdproj 文件恢复",
             onClick = onImport,
         )
-        if (projects.isNotEmpty()) {
+        val drafts = projects.filter { it.exportedAt == null }
+        val exported = projects.filter { it.exportedAt != null }
+        if (drafts.isNotEmpty()) {
+            Text(
+                text = "草稿",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(drafts, key = { "draft-" + it.id }) { project ->
+                    ProjectRow(
+                        project = project,
+                        draft = true,
+                        menuFor = menuFor,
+                        onMenuFor = { menuFor = it },
+                        onOpen = onOpen,
+                        onRename = onRename,
+                        onDuplicate = onDuplicate,
+                        onExport = onExport,
+                        onDelete = onDelete,
+                    )
+                }
+            }
+        }
+        if (exported.isNotEmpty()) {
             Text(
                 text = "继续编辑",
                 style = MaterialTheme.typography.labelSmall,
@@ -1714,99 +1772,18 @@ private fun ProjectSheet(
                     .heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(projects, key = { it.id }) { project ->
-                    Box {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .combinedClickable(
-                                    onClick = { onOpen(project) },
-                                    onLongClick = { menuFor = project },
-                                )
-                                .a11yLabel(
-                                    "工程 " + project.name + "，" +
-                                        "${formatDuration(project.durationMs())}，" +
-                                        formatRelative(project.updatedAt),
-                                    onTap = { onOpen(project) },
-                                )
-                                .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = project.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = Palette.Ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${formatDuration(project.durationMs())} · " +
-                                        formatRelative(project.updatedAt),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Palette.Muted,
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { menuFor = project }
-                                    .a11yButton(
-                                        "工程菜单 · " + project.name,
-                                        onTap = { menuFor = project },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.MoreVert,
-                                    contentDescription = "更多操作",
-                                    tint = Palette.Muted,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                        DropdownMenu(
-                            expanded = menuFor?.id == project.id,
-                            onDismissRequest = { menuFor = null },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("重命名") },
-                                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-                                onClick = {
-                                    menuFor = null
-                                    onRename(project)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("复制") },
-                                leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
-                                onClick = {
-                                    menuFor = null
-                                    onDuplicate(project)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("导出工程") },
-                                leadingIcon = { Icon(Icons.Filled.FileUpload, contentDescription = null) },
-                                onClick = {
-                                    menuFor = null
-                                    onExport(project)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("删除", color = Palette.Danger) },
-                                leadingIcon = {
-                                    Icon(Icons.Filled.DeleteOutline, contentDescription = null)
-                                },
-                                onClick = {
-                                    menuFor = null
-                                    onDelete(project)
-                                },
-                            )
-                        }
-                    }
+                items(exported, key = { "project-" + it.id }) { project ->
+                    ProjectRow(
+                        project = project,
+                        draft = false,
+                        menuFor = menuFor,
+                        onMenuFor = { menuFor = it },
+                        onOpen = onOpen,
+                        onRename = onRename,
+                        onDuplicate = onDuplicate,
+                        onExport = onExport,
+                        onDelete = onDelete,
+                    )
                 }
             }
         }
@@ -1817,6 +1794,142 @@ private fun ProjectSheet(
             subtitle = "删除的工程保留 30 天",
             onClick = onOpenTrash,
         )
+    }
+}
+
+/**
+ * One project line shared by the 草稿 and 继续编辑 sections (issue #32).
+ * [draft] rows lead with a 继续 affordance and label the meta line as a
+ * draft; both open the editor on tap and expose the same ⋮ menu.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ProjectRow(
+    project: Project,
+    draft: Boolean,
+    menuFor: Project?,
+    onMenuFor: (Project?) -> Unit,
+    onOpen: (Project) -> Unit,
+    onRename: (Project) -> Unit,
+    onDuplicate: (Project) -> Unit,
+    onExport: (Project) -> Unit,
+    onDelete: (Project) -> Unit,
+) {
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .combinedClickable(
+                    onClick = { onOpen(project) },
+                    onLongClick = { onMenuFor(project) },
+                )
+                .a11yLabel(
+                    (if (draft) "草稿 " else "工程 ") + project.name + "，" +
+                        "${formatDuration(project.durationMs())}，" +
+                        formatRelative(project.updatedAt) +
+                        if (draft) "，点按继续" else "",
+                    onTap = { onOpen(project) },
+                )
+                .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = project.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Palette.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        if (draft) append("草稿 · ")
+                        append(formatDuration(project.durationMs()))
+                        append(" · ")
+                        append(formatRelative(project.updatedAt))
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+            if (draft) {
+                Text(
+                    text = "继续",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Palette.Accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onOpen(project) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onMenuFor(project) }
+                    .a11yButton(
+                        "工程菜单 · " + project.name,
+                        onTap = { onMenuFor(project) },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.MoreVert,
+                    contentDescription = "更多操作",
+                    tint = Palette.Muted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = menuFor?.id == project.id,
+            onDismissRequest = { onMenuFor(null) },
+        ) {
+            if (draft) {
+                DropdownMenuItem(
+                    text = { Text("继续") },
+                    leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                    onClick = {
+                        onMenuFor(null)
+                        onOpen(project)
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("重命名") },
+                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onRename(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("复制") },
+                leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onDuplicate(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("导出工程") },
+                leadingIcon = { Icon(Icons.Filled.FileUpload, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onExport(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("删除", color = Palette.Danger) },
+                leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onDelete(project)
+                },
+            )
+        }
     }
 }
 

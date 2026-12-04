@@ -272,6 +272,37 @@ class ProjectStoreTest {
     }
 
     @Test
+    fun exportedAtRoundTripsAndNewProjectsAreDrafts() {
+        val store = store()
+        val created = store.create("草稿")
+        assertNull(created.exportedAt)
+        assertNull(store.load(created.id)!!.exportedAt)
+
+        val saved = store.save(created.copy(exportedAt = 42_000L))
+        assertEquals(42_000L, store.load(saved.id)!!.exportedAt)
+    }
+
+    @Test
+    fun draftsFiltersProjectsThatHaveBeenExported() {
+        val store = store()
+        val draft = store.create("未导出")
+        val exported = store.markExported(store.create("已导出").id)!!
+        assertEquals(listOf(draft.id), store.drafts().map { it.id })
+        assertEquals(listOf(draft.id, exported.id).sorted(), store.list().map { it.id }.sorted())
+    }
+
+    @Test
+    fun markExportedStampsOnceAndIsIdempotent() {
+        val store = store()
+        val created = store.create("工程")
+        val marked = store.markExported(created.id)!!
+        assertTrue((marked.exportedAt ?: 0L) > 0L)
+        val again = store.markExported(created.id)!!
+        assertEquals(marked.exportedAt, again.exportedAt)
+        assertNull(store.markExported("missing"))
+    }
+
+    @Test
     fun listOrdersByUpdatedAtDescending() {
         val store = store()
         val first = store.create("一")

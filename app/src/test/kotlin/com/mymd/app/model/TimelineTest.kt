@@ -227,6 +227,18 @@ class TimelineTest {
     }
 
     @Test
+    fun exportedAtRoundTripsAndIsNullForLegacyProjects() {
+        val p = project(Track("v", TrackKind.VIDEO, listOf(videoClip("a", 0))))
+            .copy(exportedAt = 1_700_000_000_000L)
+        assertEquals(1_700_000_000_000L, TimelineJson.decode(TimelineJson.encode(p))!!.exportedAt)
+
+        // Projects written before issue #32 have no field and stay drafts.
+        val legacy =
+            """{"version":1,"id":"p","name":"旧","createdAt":0,"updatedAt":0,"tracks":[]}"""
+        assertNull(TimelineJson.decode(legacy)!!.exportedAt)
+    }
+
+    @Test
     fun exportSettingsRoundTripThroughJson() {
         val settings = ExportSettings(
             resolution = ExportResolution.P720,

@@ -60,6 +60,12 @@ data class Project(
      * exists; false always previews the original source. Export ignores it.
      */
     val proxyPreview: Boolean = true,
+    /**
+     * When the project last produced a successful export (issue #32). Null
+     * makes it a 草稿 on the workbench; old projects load as drafts until
+     * they are exported again.
+     */
+    val exportedAt: Long? = null,
 )
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
@@ -826,6 +832,7 @@ object TimelineJson {
         root.put("originalAudio", project.originalAudio)
         root.put("showBeats", project.showBeats)
         root.put("proxyPreview", project.proxyPreview)
+        project.exportedAt?.let { root.put("exportedAt", it) }
         root.put("exportSettings", JSONObject().apply {
             val settings = project.exportSettings
             put("resolution", settings.resolution.name)
@@ -893,6 +900,7 @@ object TimelineJson {
             originalAudio = root.optBoolean("originalAudio", true),
             showBeats = root.optBoolean("showBeats", false),
             proxyPreview = root.optBoolean("proxyPreview", true),
+            exportedAt = root.optLong("exportedAt", 0L).takeIf { it > 0L },
             exportSettings = decodeExportSettings(root.optJSONObject("exportSettings")),
         )
     }.getOrNull()

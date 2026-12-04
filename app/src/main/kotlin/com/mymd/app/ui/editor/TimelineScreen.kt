@@ -837,6 +837,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             result.ok -> {
                 export = null
                 exportResult = result
+                // The service stamped `exportedAt` on disk (issue #32); adopt
+                // it so a later autosave does not drag the project back to 草稿.
+                project?.let { current ->
+                    if (current.exportedAt == null) {
+                        project = current.copy(exportedAt = System.currentTimeMillis())
+                    }
+                }
                 val exportMs = if (exportStartedAt > 0L) {
                     System.currentTimeMillis() - exportStartedAt
                 } else {
@@ -1010,6 +1017,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             exportStartedAt = 0L
             if (result.ok) {
                 logPerf(exportMs = exportMs, encoder = actual.encoder.name)
+                // Mark the draft exported in-process too: this path never goes
+                // through ExportService, which owns the stamp for GL (#32).
+                val stamped = project?.let { current ->
+                    val marked = current.copy(exportedAt = System.currentTimeMillis())
+                    withContext(Dispatchers.IO) { runCatching { store.save(marked) } }
+                    marked
+                }
+                if (stamped != null) project = stamped
                 export = null
                 exportResult = result
             } else if (result.error == "已取消") {

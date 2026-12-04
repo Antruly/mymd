@@ -47,6 +47,10 @@ class ExportService : Service() {
     @Volatile
     private var exporter: GlExporter? = null
 
+    /** Project this run exports; stamped as exported once it succeeds (#32). */
+    @Volatile
+    private var activeProjectId: String? = null
+
     override fun onCreate() {
         super.onCreate()
         // The acceptance matrix starts this service from adb with no activity
@@ -71,6 +75,7 @@ class ExportService : Service() {
                         return START_NOT_STICKY
                     }
                     val settings = settingsFrom(intent)
+                    activeProjectId = projectId
                     ExportJobs.begin()
                     startForegroundCompat(buildNotification(0f, "正在准备", running = true))
                     if (settings.encoder == ExportEncoder.FFMPEG) {
@@ -169,6 +174,15 @@ class ExportService : Service() {
         )
         ExportJobs.finish(result)
         val cancelled = result.error == "已取消"
+        if (result.ok) {
+            // A successful export clears the 草稿 state (issue #32).
+            activeProjectId?.let { id ->
+                runCatching {
+                    ProjectStore(File(applicationContext.filesDir, "projects")).markExported(id)
+                }.onFailure { Log.w(TAG, "export stamp failed: ${it.message}") }
+            }
+        }
+        activeProjectId = null
         if (cancelled) {
             // A cancelled export leaves nothing behind; no result notification.
             stopForegroundCompat(remove = true)

@@ -93,6 +93,22 @@ object VaultProjectMedia {
     fun vaultOriginClips(project: Project): List<Clip> = project.vaultOriginClips()
 
     /**
+     * Paths of the plaintext copies a vault import points at: each vault clip's
+     * `sourcePath` plus any sticker image. Cleanup uses this to drop derived
+     * artifacts (preview proxies) that a deleted copy would otherwise leave
+     * behind. Paths stay inside the project; callers must not delete anything
+     * outside `projects/<id>/`.
+     */
+    fun vaultSourcePaths(project: Project): Set<String> = vaultOriginClips(project)
+        .flatMap { clip ->
+            listOfNotNull(
+                clip.sourcePath.takeIf { it.isNotBlank() },
+                clip.stickerPath?.takeIf { it.isNotBlank() },
+            )
+        }
+        .toSet()
+
+    /**
      * Removes one project's vault-imported clips and their private plaintext
      * copies. A file under `media/` is deleted when no remaining non-vault
      * clip references it, which also sweeps copies orphaned by an earlier

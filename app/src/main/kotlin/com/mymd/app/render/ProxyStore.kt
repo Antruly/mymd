@@ -57,6 +57,29 @@ class ProxyStore(private val projectDir: File) {
     }
 
     /**
+     * Deletes the cached proxy of a source that is going away (vault media
+     * pulled into a project, deleted by 清理保险箱素材). A proxy is a plaintext
+     * copy of the decrypted file, so it must not outlive it.
+     */
+    fun deleteFor(sourcePath: String) {
+        if (sourcePath.isBlank()) return
+        val cached = synchronized(lock) {
+            requested -= sourcePath
+            known.remove(sourcePath)
+        }
+        cached?.delete()
+        // The proxy may have been produced by another ProxyStore instance or
+        // before this one cached it; re-derive the cache name from the file.
+        val source = File(sourcePath)
+        if (source.isFile) {
+            runCatching {
+                val key = ProxyPolicy.cacheKey(fingerprint(source), source.length())
+                File(proxyDir, key).delete()
+            }
+        }
+    }
+
+    /**
      * Asks for a proxy for [sourcePath]; [onReady] runs on the main thread when
      * a proxy becomes usable. Repeated calls for the same source are coalesced.
      * Ineligible sources are remembered so they are only probed once.

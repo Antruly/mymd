@@ -146,6 +146,32 @@ class VaultProjectMediaTest {
     }
 
     @Test
+    fun vaultSourcePathsCoverVideoAndStickerButNotNormalClips() {
+        val project = project(
+            Track(
+                "v",
+                TrackKind.VIDEO,
+                listOf(
+                    clip("normal", "/p/media/normal.mp4"),
+                    clip("vault", "/p/media/v.mp4", vaultOrigin = "blob_1"),
+                ),
+            ),
+            Track(
+                "s",
+                TrackKind.STICKER,
+                listOf(
+                    clip("photo", "", vaultOrigin = "blob_2")
+                        .copy(stickerPath = "/p/media/p.jpg"),
+                ),
+            ),
+        )
+        assertEquals(
+            setOf("/p/media/v.mp4", "/p/media/p.jpg"),
+            VaultProjectMedia.vaultSourcePaths(project),
+        )
+    }
+
+    @Test
     fun cleanupLeavesFilesSharedWithNormalClips() {
         val projectDir = temp.newFolder("shared")
         val media = File(projectDir, "media").apply { mkdirs() }

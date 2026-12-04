@@ -123,6 +123,7 @@ import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
+import com.mymd.app.render.ProxyStore
 import com.mymd.app.model.Clip
 import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
@@ -1055,8 +1056,13 @@ fun TimelineScreen(
             showToast("工程里没有保险箱素材")
             return
         }
+        // Proxies are plaintext 540p copies of the decrypted sources; dropping
+        // the clips must take them with it, not just the media/ files.
+        val vaultSources = VaultProjectMedia.vaultSourcePaths(base)
         scope.launch {
             withContext(Dispatchers.IO) {
+                val proxies = ProxyStore(store.projectDir(base.id))
+                vaultSources.forEach(proxies::deleteFor)
                 plan.files.forEach { runCatching { it.delete() } }
             }
             project = plan.project.reflowTracks()
@@ -1767,6 +1773,9 @@ fun TimelineScreen(
             },
             onPickVaultPhoto = {
                 addSheet = false
+                // The sheet entry always adds a new clip; a target left over
+                // from an earlier sticker picker must not be overwritten (#24).
+                pendingStickerClipId = null
                 vaultPhotoDialog = true
             },
         )
@@ -1781,17 +1790,6 @@ fun TimelineScreen(
                 addVaultPhotoSticker(entry)
             },
         )
-    }
-
-    // One-time notice after the editor's vault session expires (ON_STOP or
-    // 锁定 elsewhere): the decrypted copies are app-private, so the project
-    // keeps playing but the user is told how many leftovers exist.
-    LaunchedEffect(vaultUnlocked) {
-        if (vaultUnlocked) return@LaunchedEffect
-        val count = project?.let { it.vaultOriginClips().size } ?: 0
-        if (count > 0 && vaultExpiryNotice == null) {
-            vaultExpiryNotice = count
-        }
     }
 
     val pickerTarget = stickerSheetFor

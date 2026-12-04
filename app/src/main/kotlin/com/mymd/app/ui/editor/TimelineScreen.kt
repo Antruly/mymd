@@ -81,6 +81,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -236,6 +237,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     // GL is the default preview; 渲染测试 can switch back to ExoPlayer (#12a).
     var previewBackend by remember { mutableStateOf(PreviewBackendPrefs.read(context)) }
     var previewFps by remember { mutableIntStateOf(0) }
+    // Missed vsyncs in the current GL play session (issue #22 stress run).
+    var previewDroppedFrames by remember { mutableLongStateOf(0L) }
     // True while the GL preview decodes a generated proxy (issue #22).
     var proxyActive by remember { mutableStateOf(false) }
     // Warn once per editor session when a long project may use proxies.
@@ -283,6 +286,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var renameOpen by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
     var showPlaybackStats by remember { mutableStateOf(false) }
+    // `压测数据` overlay (issue #22b): latest local perf sample while the
+    // diagnostics overlay is on. Never uploaded.
+    var latestPerf by remember { mutableStateOf<PerfEntry?>(null) }
     // Keyframe interaction state (issue #14): the diamond under the inspector
     // and the property its curve panel edits.
     var keyframeSelection by remember { mutableStateOf<KeyframeSelection?>(null) }
@@ -407,10 +413,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             project = current.name,
             previewBackend = previewBackend.name,
             fpsAvg = if (previewBackend == PreviewBackend.GL) previewFps else 0,
-            droppedFrames = 0L,
+            droppedFrames = previewDroppedFrames,
             exportMs = exportMs,
             exportEncoder = encoder,
             memoryMb = PerfLog.memoryMb(),
+            pssMb = PerfLog.processPssMb(),
         )
         scope.launch(Dispatchers.IO) {
             runCatching { PerfLog.forContext(context).append(entry) }
@@ -422,6 +429,27 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         if (project == null) return@LaunchedEffect
         delay(2_500L)
         logPerf()
+    }
+
+    // While the `压测数据` overlay is on, append a local sample every 10 s and
+    // show the newest one. This is the same perf.log the 诊断信息 screen reads.
+    LaunchedEffect(playback.debugDiagnostics, project?.id) {
+        if (!playback.debugDiagnostics || project == null) {
+            latestPerf = null
+            return@LaunchedEffect
+        }
+        logPerf()
+        latestPerf = withContext(Dispatchers.IO) {
+            PerfLog.forContext(context).tail(1).lastOrNull()
+        }
+        while (true) {
+            delay(10_000L)
+            if (project == null) break
+            logPerf()
+            latestPerf = withContext(Dispatchers.IO) {
+                PerfLog.forContext(context).tail(1).lastOrNull()
+            }
+        }
     }
 
     /** Opens the rename dialog from the header title. */
@@ -1240,12 +1268,44 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     playback.resync(current)
                 },
                 onFps = { previewFps = it },
+                onDroppedFrames = { previewDroppedFrames = it },
                 proxyProjectDir = store.projectDir(current.id),
                 proxyEnabled = current.proxyPreview,
                 onUsingProxy = { proxyActive = it },
                 onSlowFrameRate = { slowPreviewWarned = true },
                 modifier = Modifier.fillMaxSize(),
             )
+            if (playback.debugDiagnostics) {
+                val perf = latestPerf
+                // Overlay entry named 压测数据: live GL fps plus the PSS/JVM
+                // fields the last perf.log sample recorded (issue #22b).
+                Text(
+                    text = buildString {
+                        append("压测数据 · ")
+                        append(
+                            if (previewBackend == PreviewBackend.GL) {
+                                "$previewFps fps"
+                            } else {
+                                "ExoPlayer"
+                            },
+                        )
+                        append(" · PSS ")
+                        append(perf?.pssMb?.takeIf { it > 0 }?.let { "$it MB" } ?: "—")
+                        append(" · 掉帧 ")
+                        append(previewDroppedFrames.toString())
+                        if (perf != null) append(" · 堆 ${perf.memoryMb} MB")
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Palette.Accent2,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .background(Palette.Canvas.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
             }
         }
     }

@@ -41,7 +41,10 @@ class ProxyStore(private val projectDir: File) {
 
     /** source path -> proxy file, or null when it is ineligible/unavailable. */
     private val known = HashMap<String, File?>()
-    private val requested = HashSet<String>()
+
+    /** Paths whose normal / forced probe has already been started. */
+    private val requestedNormal = HashSet<String>()
+    private val requestedForced = HashSet<String>()
 
     /** Proxy file already resolved for [sourcePath], or null while unknown. */
     fun existing(sourcePath: String): File? = synchronized(lock) {
@@ -51,7 +54,8 @@ class ProxyStore(private val projectDir: File) {
     /** Forgets a proxy that failed to decode so the original is used again. */
     fun invalidate(sourcePath: String) {
         synchronized(lock) {
-            requested -= sourcePath
+            requestedNormal -= sourcePath
+            requestedForced -= sourcePath
             known[sourcePath] = null
         }
     }
@@ -60,15 +64,28 @@ class ProxyStore(private val projectDir: File) {
      * Asks for a proxy for [sourcePath]; [onReady] runs on the main thread when
      * a proxy becomes usable. Repeated calls for the same source are coalesced.
      * Ineligible sources are remembered so they are only probed once.
+     *
+     * [force] bypasses the per-source eligibility rule: a long project previews
+     * through proxies even when every source is short (issue #22b). A forced
+     * project re-probes a source that a normal request already rejected.
      */
-    fun request(sourcePath: String, durationMs: Long, onReady: () -> Unit) {
+    fun request(
+        sourcePath: String,
+        durationMs: Long,
+        force: Boolean = false,
+        onReady: () -> Unit,
+    ) {
         if (sourcePath.isBlank()) return
         synchronized(lock) {
-            if (requested.contains(sourcePath) || known.containsKey(sourcePath)) return
-            requested += sourcePath
+            if (known[sourcePath]?.isFile == true) return
+            val started = if (force) requestedForced else requestedNormal
+            // A normal probe does not block a later forced one; a forced probe
+            // is final.
+            if (sourcePath in started) return
+            if (force) requestedForced += sourcePath else requestedNormal += sourcePath
         }
         executor.execute {
-            val file = runCatching { prepare(File(sourcePath), durationMs) }
+            val file = runCatching { prepare(File(sourcePath), durationMs, force) }
                 .onFailure { Log.w(TAG, "proxy failed for ${File(sourcePath).name}: ${it.message}") }
                 .getOrNull()
             synchronized(lock) {
@@ -78,7 +95,7 @@ class ProxyStore(private val projectDir: File) {
         }
     }
 
-    private fun prepare(source: File, durationMs: Long): File? {
+    private fun prepare(source: File, durationMs: Long, force: Boolean): File? {
         if (!source.isFile || !source.canRead()) return null
         val size = source.length()
         if (size <= 0L) return null
@@ -88,7 +105,14 @@ class ProxyStore(private val projectDir: File) {
 
         val probe = probe(source)
         val effectiveDuration = if (durationMs > 0L) durationMs else probe.durationMs
-        if (!ProxyPolicy.needsProxy(effectiveDuration, probe.width, probe.height)) return null
+        if (!ProxyPolicy.needsProxy(effectiveDuration, probe.width, probe.height)) {
+            // A long project forces proxies, but only where one actually
+            // shrinks the picture; a source already at or below 540p decodes
+            // cheaply enough that transcoding it would only add latency.
+            if (!force || !ProxyPolicy.proxyWouldShrink(probe.width, probe.height)) {
+                return null
+            }
+        }
 
         val displayWidth = if (probe.rotation % 180 != 0) probe.height else probe.width
         val displayHeight = if (probe.rotation % 180 != 0) probe.width else probe.height

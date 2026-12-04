@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.os.Build
 import android.util.Log
 import android.view.Choreographer
 import android.view.SurfaceHolder
@@ -13,6 +14,7 @@ import com.mymd.app.model.Clip
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.videoTrack
 import com.mymd.app.ui.editor.TimelineMap
 import java.io.File
@@ -49,6 +51,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     /** Called once per second while playing with the measured frame rate. */
     var onFps: ((Int) -> Unit)? = null
+
+    /** Called with the running count of missed display callbacks while playing. */
+    var onDroppedFrames: ((Long) -> Unit)? = null
 
     /** Called once per session when playback stays below [MIN_SMOOTH_FPS]. */
     var onSlowFrameRate: (() -> Unit)? = null
@@ -100,7 +105,13 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private var proxyStore: ProxyStore? = null
     private val failedProxies = HashSet<String>()
+    /** Sources whose proxy request was already logged once. */
+    private val proxyRequested = HashSet<String>()
     private var usingProxy = false
+
+    /** Whether the current project is long enough to force 540p proxies. */
+    private val longProject: Boolean
+        get() = ProxyPolicy.needsProxyForProject(project?.effectiveDurationMs() ?: 0L)
 
     /** Timeline playhead in milliseconds. */
     var positionMs: Long = 0L
@@ -121,6 +132,11 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
                 fpsWindowStartNs = 0L
                 fpsWindows = 0
                 fpsHistory.clear()
+                lastVsyncNs = 0L
+            } else {
+                // A new play session measures its own misses.
+                droppedFrames = 0L
+                lastVsyncNs = 0L
             }
             requestFrame()
         }
@@ -174,6 +190,17 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private var framesInWindow = 0
     private var fpsWindowStartNs = 0L
+    /** Missed display callbacks while playing (issue #22 measurement). */
+    private var droppedFrames = 0L
+    private var lastVsyncNs = 0L
+    private val vsyncNanos: Long = run {
+        val hz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.display?.refreshRate?.takeIf { it > 1f } ?: 60f
+        } else {
+            60f
+        }
+        (1_000_000_000L / hz).toLong().coerceAtLeast(1L)
+    }
     /** 掉帧提示 is once per editor session (SPEC §12). */
     private var slowHintSent = false
     private var fpsWindows = 0
@@ -287,6 +314,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private fun doFrame(frameTimeNanos: Long) {
         if (!animating) return
+        if (playing) countDisplayTicks(frameTimeNanos)
         val compositor = compositor
         val project = project
         // While a GL export owns the decoder budget the preview must not hold
@@ -327,9 +355,13 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
                 clipSlots.values.any { it.decoder.seekPending }
             val settling = frameTimeNanos < settleUntilNs &&
                 slots.values.any { it.decoder.seekPending }
-            if (playing || forceDraw || positionMs != lastRenderedPositionMs ||
-                settling || pumping
-            ) {
+            // While playing the clock moves in display-independent steps (the
+            // editor ticks it every ~33 ms), so a redraw at every 60 Hz vsync
+            // would decode each source frame twice and double the main-thread
+            // GL queue without changing the picture (issue #22b). Redraw only
+            // when the playhead actually moved, the pipeline needs pumping or
+            // something forced it.
+            if (forceDraw || positionMs != lastRenderedPositionMs || settling || pumping) {
                 renderFrame(compositor, project, frameTimeNanos)
             }
         }
@@ -459,6 +491,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         compositor.drawFrame(layers, ms)
         lastRenderedPositionMs = ms
         forceDraw = false
+        if (first && BuildConfig.DEBUG) {
+            Log.i(TAG, "first frame at ${nowNs / 1_000_000L}ms, timeline=$ms")
+        }
         if (playing) countFrame(nowNs)
         checkAudioDrift(nowNs, project)
     }
@@ -600,7 +635,13 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         if (!proxyEnabled || !RenderArbiter.previewMayOpenDecoders()) return original
         val proxy = store.existing(original)
         if (proxy == null) {
-            store.request(original, durationMs) { requestFrame() }
+            // A long project previews through 540p proxies even when each
+            // source is short (issue #22b); export still uses the original.
+            if (!proxyRequested.contains(original)) {
+                proxyRequested += original
+                Log.i(TAG, "proxy requested for ${File(original).name} (long=$longProject)")
+            }
+            store.request(original, durationMs, force = longProject) { requestFrame() }
             return original
         }
         return if (proxy.absolutePath in failedProxies) original else proxy.absolutePath
@@ -744,6 +785,20 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         }
     }
 
+    /** Counts display callbacks the main thread missed between two frames. */
+    private fun countDisplayTicks(frameTimeNanos: Long) {
+        val previous = lastVsyncNs
+        lastVsyncNs = frameTimeNanos
+        if (previous == 0L) return
+        val delta = frameTimeNanos - previous
+        if (delta <= 0L) return
+        val ticks = (delta + vsyncNanos / 2L) / vsyncNanos
+        if (ticks > 1L) {
+            droppedFrames += ticks - 1L
+            onDroppedFrames?.invoke(droppedFrames)
+        }
+    }
+
     private fun countFrame(nowNs: Long) {
         if (fpsWindowStartNs == 0L) fpsWindowStartNs = nowNs
         framesInWindow++
@@ -753,7 +808,10 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         framesInWindow = 0
         fpsWindowStartNs = nowNs
         onFps?.invoke(fps)
-        if (BuildConfig.DEBUG) Log.i(TAG, "preview fps=$fps")
+        onDroppedFrames?.invoke(droppedFrames)
+        if (BuildConfig.DEBUG) {
+            Log.i(TAG, "preview fps=$fps dropped=$droppedFrames")
+        }
         fpsHistory.addLast(fps)
         while (fpsHistory.size > FPS_WINDOW_S) fpsHistory.removeFirst()
         if (fpsHistory.size == FPS_WINDOW_S) {

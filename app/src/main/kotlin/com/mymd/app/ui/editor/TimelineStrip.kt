@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.BuildConfig
 import com.mymd.app.model.Clip
+import com.mymd.app.model.EffectiveClip
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MIN_TRANSITION_MS
@@ -284,6 +285,21 @@ fun TimelineStrip(
     val trackHeight = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP).dp
     val trackGap = TRACK_GAP_DP.dp
     val viewportHeight = rulerHeight + (trackHeight + trackGap) * project.tracks.size + 4.dp
+    // Effective placements are laid out once per project edit, not per draw:
+    // drawStrip, the join badges and the a11y nodes all reuse them, so a
+    // 30-minute track is not re-sorted on every playhead tick (issue #22b).
+    val placementsByTrack = remember(project.tracks) {
+        project.tracks.associate { track ->
+            track.id to track.effectiveClips().sortedBy { it.startMs }
+        }
+    }
+    // Half a viewport of margin keeps partially visible clips and joins alive.
+    val window = StripWindowMath.visible(
+        offsetSec = offsetSec - (stripSize.width / pps.coerceAtLeast(1f)) / 2f,
+        pxPerSec = pps,
+        widthPx = stripSize.width * 2f,
+        durationMs = project.effectiveDurationMs(),
+    )
 
     Box(modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
@@ -400,6 +416,7 @@ fun TimelineStrip(
                             showBeats = showBeats,
                             missingClipIds = missingClipIds,
                             largeTouch = largeTouch,
+                            placementsByTrack = placementsByTrack,
                         )
                     }
                     trimPreview?.let { preview ->
@@ -416,6 +433,8 @@ fun TimelineStrip(
                     }
                     TransitionJoinLayer(
                         project = project,
+                        placementsByTrack = placementsByTrack,
+                        window = window,
                         pps = pps,
                         offsetSec = offsetSec,
                         rulerHeight = rulerHeight,
@@ -430,6 +449,8 @@ fun TimelineStrip(
                     // 第 <n> 段，共 <m> 段 (SPEC §16, issue #23c).
                     ClipA11yLayer(
                         project = project,
+                        placementsByTrack = placementsByTrack,
+                        window = window,
                         pps = pps,
                         offsetSec = offsetSec,
                         rulerHeight = rulerHeight,
@@ -483,6 +504,8 @@ private fun DrawScope.drawStrip(
     /** Clips whose source file is gone draw a grey hatch (issue #23b). */
     missingClipIds: Set<String> = emptySet(),
     largeTouch: Boolean = false,
+    /** Effective placements per track, laid out once per project edit (#22b). */
+    placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>> = emptyMap(),
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP) * densityPx
@@ -587,14 +610,14 @@ private fun DrawScope.drawStrip(
         val trackAlpha = if (track.visible) 1f else 0.35f
         // VIDEO clips draw at their effective positions so a transition's
         // overlap is visible as two clips meeting inside the window (#16).
-        // Binary-search the visible range instead of painting a 30-minute
-        // project's every clip.
-        val placements = track.effectiveClips().sortedBy { it.startMs }
+        // Placements are cached per project edit and binary-searched to the
+        // visible range, instead of re-laying out every clip per frame (#22b).
+        val placements = placementsByTrack[track.id] ?: track.effectiveClips().sortedBy { it.startMs }
         val starts = LongArray(placements.size) { placements[it].startMs }
         val ends = LongArray(placements.size) { placements[it].endMs }
         val visible = StripWindowMath.visibleRange(starts, ends, window)
-        for (index in visible) {
-            val placement = placements[index]
+        for (i in visible) {
+            val placement = placements[i]
             if (placement.startMs >= window.endMs) break
             if (!window.intersects(placement.startMs, placement.endMs)) continue
             val clip = placement.clip
@@ -1174,6 +1197,8 @@ internal fun trimClipTo(clip: Clip, handle: TrimHandle, targetMs: Long): Clip {
 @Composable
 private fun TransitionJoinLayer(
     project: Project,
+    placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>>,
+    window: StripWindow,
     pps: Float,
     offsetSec: Float,
     rulerHeight: androidx.compose.ui.unit.Dp,
@@ -1184,10 +1209,16 @@ private fun TransitionJoinLayer(
 ) {
     project.tracks.forEachIndexed { index, track ->
         if (track.kind != TrackKind.VIDEO || track.locked) return@forEachIndexed
-        val sorted = track.clips.sortedBy { it.timelineStartMs }
-        sorted.forEachIndexed { clipIndex, incoming ->
+        // Effective placements are already sorted and carry the transition
+        // shift, so neither the layout nor `effectiveClipOf` runs per join.
+        val sorted = placementsByTrack[track.id] ?: return@forEachIndexed
+        sorted.forEachIndexed { clipIndex, placed ->
             if (clipIndex == 0) return@forEachIndexed
-            val outgoing = sorted[clipIndex - 1]
+            // Only joins inside (or just outside) the viewport become nodes,
+            // so a 30-minute track does not build 59 `＋` bubbles per frame.
+            if (!window.intersects(placed.startMs, placed.endMs)) return@forEachIndexed
+            val incoming = placed.clip
+            val outgoing = sorted[clipIndex - 1].clip
             if (!TransitionWindow.isAdjacent(outgoing, incoming)) return@forEachIndexed
             if (TransitionWindow.maxDurationMs(outgoing, incoming) <
                 MIN_TRANSITION_MS
@@ -1196,8 +1227,7 @@ private fun TransitionJoinLayer(
             }
             // A transition moves the incoming clip left to the overlap start,
             // which is where the join is drawn, so the badge follows it.
-            val joinMs = track.effectiveClipOf(incoming.id)?.startMs
-                ?: incoming.timelineStartMs
+            val joinMs = placed.startMs
             // `x` is in strip pixels; convert before offsetting in dp.
             val xPx = ((joinMs / 1000f - offsetSec) * pps) - 11f
             val x = with(LocalDensity.current) { xPx.toDp() }
@@ -1279,6 +1309,8 @@ internal fun transitionSummary(transition: Transition): String =
 @Composable
 private fun ClipA11yLayer(
     project: Project,
+    placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>>,
+    window: StripWindow,
     pps: Float,
     offsetSec: Float,
     rulerHeight: androidx.compose.ui.unit.Dp,
@@ -1290,9 +1322,14 @@ private fun ClipA11yLayer(
     val density = LocalDensity.current
     val laneHeightPx = with(density) { trackHeight.toPx() }
     project.tracks.forEachIndexed { trackIndex, track ->
-        val placements = track.effectiveClips().sortedBy { it.startMs }
+        val placements = placementsByTrack[track.id] ?: return@forEachIndexed
         val total = placements.size
         placements.forEachIndexed { clipIndex, placement ->
+            // TalkBack walks what is on screen; off-screen clips are skipped
+            // so the node count stays bounded by the viewport (#22b).
+            if (!window.intersects(placement.startMs, placement.endMs)) {
+                return@forEachIndexed
+            }
             val clip = placement.clip
             val left = (placement.startMs / 1000f - offsetSec) * pps
             val right = (placement.startMs / 1000f + placement.durationMs / 1000f - offsetSec) * pps

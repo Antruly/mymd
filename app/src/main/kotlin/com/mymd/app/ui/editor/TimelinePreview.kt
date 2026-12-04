@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -150,6 +151,8 @@ fun TimelinePreview(
     onGlFallback: () -> Unit = {},
     /** Measured GL preview frame rate, once per second while playing. */
     onFps: (Int) -> Unit = {},
+    /** Missed display callbacks in the current play session (issue #22). */
+    onDroppedFrames: (Long) -> Unit = {},
     /** `projects/<id>` for the 540p proxy cache (issue #22). */
     proxyProjectDir: java.io.File? = null,
     /** `代理预览` auto: prefer a proxy when one exists. Export is unaffected. */
@@ -171,6 +174,7 @@ fun TimelinePreview(
     val useGl = previewBackend == PreviewBackend.GL && !glFailed
     val latestOnGlFallback by rememberUpdatedState(onGlFallback)
     val latestOnFps by rememberUpdatedState(onFps)
+    val latestOnDroppedFrames by rememberUpdatedState(onDroppedFrames)
     val latestOnUsingProxy by rememberUpdatedState(onUsingProxy)
     val latestOnSlowFrameRate by rememberUpdatedState(onSlowFrameRate)
     val latestProxyDir by rememberUpdatedState(proxyProjectDir)
@@ -184,23 +188,39 @@ fun TimelinePreview(
     val focusRequester = remember { FocusRequester() }
 
     // Drives the timeline clock; also flushes a throttled scrub seek while idle.
+    // The clock steps on the frame clock instead of a `delay(33)` timer: a
+    // timer drifts against the display, so some frames advanced the playhead
+    // twice per vsync and others not at all (issue #22b measured 24–28 fps for
+    // a 30 fps project). Stepping at the project's own frame interval keeps
+    // the picture and the clock aligned.
     LaunchedEffect(playback, pipPlayback, useGl) {
         if (useGl) pipPlayback?.pause()
+        var lastFrameNs = 0L
+        var carriedMs = 0.0
         while (isActive) {
-            if (playback.playing) {
-                val elapsed = playback.elapsedSinceLastTickMs()
-                playback.tick(projectState, elapsed)
-            } else {
-                playback.elapsedSinceLastTickMs()
-                playback.pump(projectState)
+            withFrameNanos { nowNs ->
+                val previous = lastFrameNs
+                lastFrameNs = nowNs
+                if (playback.playing && previous != 0L) {
+                    val frameMs = 1_000.0 / projectState.fps.coerceAtLeast(1)
+                    carriedMs += (nowNs - previous) / 1_000_000.0
+                    if (carriedMs >= frameMs) {
+                        val elapsed = carriedMs.toLong().coerceAtLeast(1L)
+                        carriedMs -= elapsed
+                        playback.tick(projectState, elapsed)
+                    }
+                } else if (!playback.playing) {
+                    carriedMs = 0.0
+                    if (previous == 0L) playback.elapsedSinceLastTickMs()
+                    playback.pump(projectState)
+                }
+                // The PIP player follows the same clock but has no clock of
+                // its own; outside the PIP clip it idles and the overlay layer
+                // stays hidden. The GL backend composites it instead.
+                if (!useGl) {
+                    pipPlayback?.sync(projectState, playback.playheadMs, playback.playing)
+                }
             }
-            // The PIP player follows the same clock but has no clock of its
-            // own; outside the PIP clip it idles and the overlay layer stays
-            // hidden. The GL backend composites the PIP track instead.
-            if (!useGl) {
-                pipPlayback?.sync(projectState, playback.playheadMs, playback.playing)
-            }
-            delay(33L)
         }
     }
 
@@ -386,6 +406,7 @@ fun TimelinePreview(
                             // `this.` because the composable's onFps parameter
                             // would otherwise shadow the view's property.
                             this.onFps = { value -> latestOnFps(value) }
+                            this.onDroppedFrames = { value -> latestOnDroppedFrames(value) }
                             this.onUsingProxy = { value -> latestOnUsingProxy(value) }
                             this.onSlowFrameRate = { latestOnSlowFrameRate() }
                             this.proxyProjectDir = latestProxyDir

@@ -53,7 +53,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.data.AppDirs
 import com.mymd.app.debug.PerfLog
+import com.mymd.app.debug.StressProjectFactory
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MediaItem
@@ -161,6 +163,10 @@ fun DebugRenderScreen() {
     var selectedTestProjectId by remember { mutableStateOf<String?>(null) }
     var consistencyRunning by remember { mutableStateOf(false) }
     var consistencyText by remember { mutableStateOf("") }
+    // 30-minute fixture (issue #22b): 60 copies of a 30 s source plus text and
+    // sticker overlays. Recreatable here without adb.
+    var stressRunning by remember { mutableStateOf(false) }
+    var stressText by remember { mutableStateOf("") }
     // Local performance log (issue #23b §4): the last 20 entries and a copy
     // action. File lives in filesDir and is never uploaded.
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -192,6 +198,52 @@ fun DebugRenderScreen() {
             consistencyText = report.summary() +
                 if (report.passed) " · 通过" else " · 未达标（≥0.98）"
             consistencyRunning = false
+        }
+    }
+
+    /**
+     * Recreates `长片压测` from the project-local 1080p source when the adb
+     * fixture is present, otherwise from the first imported video. The source
+     * duration decides the timeline length, so a 30 s clip gives 30 minutes.
+     */
+    fun createStressProject() {
+        if (stressRunning) return
+        stressRunning = true
+        stressText = "正在生成…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val local = File(
+                        projectStore.projectDir(StressProjectFactory.PROJECT_ID),
+                        "media/" + StressProjectFactory.SOURCE_FILE_NAME,
+                    )
+                    val source = local.takeIf { it.isFile }
+                        ?: AppDirs.videos.listFiles().orEmpty()
+                            .filter { it.isFile && it.length() > 0L }
+                            .filter { file ->
+                                file.extension.lowercase(Locale.US) in
+                                    setOf("mp4", "mov", "mkv", "webm", "m4v")
+                            }
+                            .maxByOrNull { repository.durationMs(it) }
+                    if (source == null || !source.isFile) {
+                        error("请先导入一个视频")
+                    }
+                    val duration = repository.durationMs(source)
+                    if (duration <= 0L) error("无法读取视频时长")
+                    StressProjectFactory.create(
+                        store = projectStore,
+                        sourcePath = source.absolutePath,
+                        sourceDurationMs = duration,
+                    )
+                }
+            }
+            stressRunning = false
+            result.onSuccess { created ->
+                stressText = "已生成 ${created.name} · ${created.tracks.sumOf { it.clips.size }} 个片段"
+                state.go(com.mymd.app.ui.Screen.ProjectEditor(created.id))
+            }.onFailure { error ->
+                stressText = error.message ?: "生成失败"
+            }
         }
     }
 
@@ -348,6 +400,38 @@ fun DebugRenderScreen() {
         if (consistencyText.isNotBlank()) {
             Text(
                 text = consistencyText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Accent2,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+            )
+        }
+
+        // 30-minute stress fixture (issue #22b). Deterministic JSON layout:
+        // `scripts/make_stress_project.sh` writes the same file over adb.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "长片压测",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            ActionChip(
+                label = if (stressRunning) "生成中…" else "生成长片压测工程",
+                enabled = !stressRunning,
+                onClick = { createStressProject() },
+            )
+        }
+        if (stressText.isNotBlank()) {
+            Text(
+                text = stressText,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFeatureSettings = "tnum",
                 ),

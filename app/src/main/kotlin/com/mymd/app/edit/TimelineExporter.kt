@@ -155,7 +155,17 @@ object TimelineExportPlan {
             )
         }
         val hasAudio = mixInputs.isNotEmpty()
-        if (hasAudio) graph.append(AudioMix.mixGraph(mixInputs))
+        if (hasAudio) {
+            graph.append(AudioMix.mixGraph(mixInputs))
+        }
+        if (!videoOwnAudio && segments.isNotEmpty()) {
+            // The concat chain above always emits an [acat] audio pad. When
+            // 原声 is off that pad feeds nothing — neither the mixer (which
+            // only has the AUDIO track inputs) nor the output — and ffmpeg
+            // aborts with "Filter concat has an unconnected output". Drain it
+            // explicitly (issue #19b, found on device).
+            graph.append("[acat]anullsink;")
+        }
 
         var current = "vcat"
         // Bottom-most track first, exactly the preview's draw order (issue #6).

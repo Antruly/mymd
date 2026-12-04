@@ -120,7 +120,13 @@ object AudioMix {
         val labels = inputs.indices.joinToString("") { "[am$it]" }
         graph.append(labels)
         graph.append("amix=inputs=${inputs.size}:normalize=0:duration=longest:dropout_transition=0")
-        graph.append(",alimiter=limit=${decimal(LIMITER_LIMIT)}[$outputLabel];")
+        // `level=false` keeps alimiter's gain measurement transparent: with
+        // its default auto-level it raises a quiet mix by ~1 dB at the limit
+        // and would break the "only attenuate, never boost" promise of the
+        // clipping guard (measured on device, issue #19b).
+        graph.append(
+            ",alimiter=limit=${decimal(LIMITER_LIMIT)}:level=false[$outputLabel];",
+        )
         return graph.toString()
     }
 

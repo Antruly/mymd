@@ -483,8 +483,12 @@ class TimelineExportPlanTest {
         assertTrue(args.contains("-an"))
         assertTrue(!args.contains("-c:a"))
         assertTrue(!filter.contains("amix"))
-        // The video segment still provides a silent pad for the concat.
+        // The video segment still provides a silent pad for the concat, and
+        // that concat's now-unmapped [acat] must be drained: ffmpeg aborts on
+        // an unconnected pad (regression found on device, issue #19b).
         assertTrue(filter.contains("anullsrc=r=48000:cl=stereo"))
+        assertTrue(filter.contains("concat=n=1:v=1:a=1[vcat][acat]"))
+        assertTrue(filter.contains("[acat]anullsink"))
     }
 
     @Test
@@ -502,6 +506,9 @@ class TimelineExportPlanTest {
         assertTrue(filter.contains("amix=inputs=1:normalize=0"))
         assertTrue(filter.contains("adelay=0|0"))
         assertTrue(args.contains("[aout]"))
+        // The video-sound concat bed is not in the mix when 原声 is off; its
+        // pad must still be drained or ffmpeg refuses the graph (issue #19b).
+        assertTrue(filter.contains("[acat]anullsink"))
     }
 
     @Test

@@ -5,6 +5,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.TimelineJson
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.VaultClipSupport
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -13,6 +14,13 @@ import java.util.UUID
 
 /** Result of [ProjectStore.loadWithRecovery]: [recovered] marks a tmp restore. */
 data class ProjectLoad(val project: Project, val recovered: Boolean)
+
+/** What `清理保险箱素材` removed (issue #24). */
+data class VaultCleanupResult(
+    val project: Project,
+    val removedClips: Int,
+    val removedFiles: Int,
+)
 
 /** One recyclable project. [id] is the directory name inside `.trash/`. */
 data class TrashEntry(
@@ -255,6 +263,36 @@ class ProjectStore(
         val dir = File(projectsDir, projectId)
         if (!dir.isDirectory) dir.mkdirs()
         return dir
+    }
+
+    /** Per-project media directory; vault plaintext copies land here. */
+    fun mediaDir(projectId: String): File {
+        val dir = File(projectDir(projectId), "media")
+        if (!dir.isDirectory) dir.mkdirs()
+        return dir
+    }
+
+    /**
+     * Removes every clip whose [Clip.vaultOrigin] is set and deletes the
+     * plaintext files those clips reference. Only files inside this project's
+     * `media/` are touched, so a tampered `sourcePath` cannot delete anything
+     * else. The project is saved before files are removed.
+     */
+    fun cleanupVaultMedia(project: Project): VaultCleanupResult {
+        val clips = VaultClipSupport.clips(project)
+        val files = VaultClipSupport.files(project)
+        val cleaned = VaultClipSupport.withoutVaultClips(project)
+        val saved = save(cleaned)
+        val root = runCatching { mediaDir(project.id).canonicalFile }.getOrNull()
+        val deleted = if (root == null) {
+            0
+        } else {
+            files.count { file ->
+                val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return@count false
+                canonical.parentFile == root && canonical.isFile && canonical.delete()
+            }
+        }
+        return VaultCleanupResult(saved, clips.size, deleted)
     }
 
     /** Writes one sticker PNG, returning its absolute path or null on failure. */

@@ -119,6 +119,12 @@ data class Clip(
     /** Animation keys, positioned relative to the clip's timeline start. */
     val keyframes: List<Keyframe> = emptyList(),
     /**
+     * Blob name of the vault entry this clip was decrypted from (issue #24).
+     * The plaintext lives only under `projects/<id>/media/`; this marker lets
+     * the UI show a lock badge and drives `清理保险箱素材`.
+     */
+    val vaultOrigin: String? = null,
+    /**
      * Transition at the join with the previous clip on the same track
      * (EDITOR-SPEC §9, issue #16). Null means a hard cut.
      */
@@ -959,6 +965,7 @@ object TimelineJson {
         }
         clip.stickerPath?.let { put("stickerPath", it) }
         clip.stickerAsset?.let { put("stickerAsset", it) }
+        clip.vaultOrigin?.takeIf { it.isNotBlank() }?.let { put("vaultOrigin", it) }
         if (clip.stickerAnimated) put("stickerAnimated", true)
         clip.transitionIn?.let { transition ->
             put("transitionIn", JSONObject().apply {
@@ -1034,6 +1041,7 @@ object TimelineJson {
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
             stickerAsset = json.optString("stickerAsset").takeIf { it.isNotBlank() },
             stickerAnimated = json.optBoolean("stickerAnimated", false),
+            vaultOrigin = json.optString("vaultOrigin").takeIf { it.isNotBlank() },
             transitionIn = json.optJSONObject("transitionIn")?.let { transition ->
                 Transition(
                     kind = transition.optString("kind", TransitionKind.DISSOLVE)

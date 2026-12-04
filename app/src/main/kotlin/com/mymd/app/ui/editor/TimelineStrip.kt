@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEvent
@@ -540,6 +541,11 @@ private fun DrawScope.drawStrip(
         color = 0xFFFFC9C4.toInt()
         textSize = 9.sp.toPx()
     }
+    // 锁 badge on clips decrypted out of the vault (issue #24).
+    val vaultPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Palette.Vault.toArgb()
+        textSize = 8.sp.toPx()
+    }
     project.tracks.forEachIndexed { index, track ->
         val top = rulerPx + index * (lanePx + gapPx)
         val laneColor = laneColor(track.kind)
@@ -622,6 +628,24 @@ private fun DrawScope.drawStrip(
                         missingPaint,
                     )
                 }
+            }
+            // 锁 badge: the clip came out of the vault and has a plaintext copy
+            // in the project's media/ directory (issue #24).
+            if (clip.vaultOrigin != null && clipWidth > 30f * densityPx) {
+                val badgeW = 18f * densityPx
+                val badgeH = 12f * densityPx
+                drawRoundRect(
+                    color = Palette.Vault.copy(alpha = 0.92f),
+                    topLeft = Offset(x + 3f * densityPx, clipTop + 2f * densityPx),
+                    size = Size(badgeW, badgeH),
+                    cornerRadius = CornerRadius(4f * densityPx),
+                )
+                drawContext.canvas.nativeCanvas.drawText(
+                    "锁",
+                    x + 6f * densityPx,
+                    clipTop + 11f * densityPx,
+                    vaultPaint,
+                )
             }
             if (track.kind == TrackKind.AUDIO) {
                 // Simple RMS envelope sampled 200 times and cached per clip.
@@ -1016,7 +1040,8 @@ private fun isImagePath(path: String): Boolean =
 private fun clipLabel(clip: Clip): String = when {
     clip.text != null -> clip.text.text.ifBlank { "文字" }
     clip.stickerAsset != null -> builtinStickerLabel(clip.stickerAsset) ?: "贴纸"
-    clip.stickerPath != null -> "贴纸"
+    clip.stickerPath != null -> "保险箱素材".takeIf { clip.vaultOrigin != null } ?: "贴纸"
+    clip.vaultOrigin != null -> "保险箱素材"
     else -> clip.sourcePath.substringAfterLast('/')
 }
 

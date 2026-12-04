@@ -25,9 +25,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,28 +43,35 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mymd.app.crypto.WrongCredentialsException
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.VaultStore
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -80,6 +91,11 @@ private enum class MaterialSort(val label: String) {
     TIME("时间"),
     NAME("名称"),
     SIZE("大小"),
+}
+
+private enum class VaultFilter(val label: String, val video: Boolean) {
+    VIDEO("视频", true),
+    PHOTO("照片", false),
 }
 
 /**
@@ -108,12 +124,15 @@ class MaterialThumbnailCache(maxBytes: Int = 12 * 1024 * 1024) {
 @Composable
 fun MaterialSheet(
     repository: MediaRepository,
+    vaultStore: VaultStore,
     onDismiss: () -> Unit,
     onAdd: (TrackKind, List<MediaItem>) -> Unit,
+    onAddVault: suspend (List<VaultEntry>) -> Unit,
     onAddText: () -> Unit,
     onAddSticker: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(MaterialTab.VIDEO) }
+    var vaultMode by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf<Map<MaterialTab, List<MediaItem>>>(emptyMap()) }
     var loading by remember { mutableStateOf(true) }
     var query by remember { mutableStateOf("") }
@@ -122,6 +141,20 @@ fun MaterialSheet(
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var limitHit by remember { mutableIntStateOf(0) }
     val thumbnailCache = remember { MaterialThumbnailCache() }
+
+    val unlocked by vaultStore.unlocked.collectAsState()
+    val scope = rememberCoroutineScope()
+    var vaultFilter by remember { mutableStateOf(VaultFilter.VIDEO) }
+    var vaultEntries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
+    var vaultLoading by remember { mutableStateOf(false) }
+    var vaultSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var password by remember { mutableStateOf("") }
+    var unlockError by remember { mutableStateOf<String?>(null) }
+    var unlocking by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
+    val keyLabel = remember(vaultMode, unlocked) {
+        vaultStore.activeKey()?.label ?: "本机密钥"
+    }
 
     LaunchedEffect(tab) {
         selected = emptySet()
@@ -140,6 +173,22 @@ fun MaterialSheet(
         }
         loaded = loaded + (tab to items)
         loading = false
+    }
+
+    LaunchedEffect(vaultMode, unlocked) {
+        if (!vaultMode || !unlocked) {
+            vaultEntries = emptyList()
+            vaultLoading = false
+            if (!vaultMode) vaultSelected = emptySet()
+            return@LaunchedEffect
+        }
+        vaultLoading = true
+        vaultEntries = withContext(Dispatchers.IO) {
+            runCatching {
+                vaultStore.entries().filter { it.trashedAt == null }
+            }.getOrDefault(emptyList())
+        }
+        vaultLoading = false
     }
 
     LaunchedEffect(query) {
@@ -176,6 +225,27 @@ fun MaterialSheet(
         }
     }
 
+    fun toggleVault(entry: VaultEntry) {
+        val key = entry.blobName
+        vaultSelected = when {
+            key in vaultSelected -> vaultSelected - key
+            vaultSelected.size >= MATERIAL_SELECT_LIMIT -> {
+                limitHit++
+                vaultSelected
+            }
+            else -> vaultSelected + key
+        }
+    }
+
+    val vaultFiltered = remember(vaultEntries, vaultFilter) {
+        vaultEntries.filter { it.isVideo == vaultFilter.video }
+    }
+    val chosenVault = remember(vaultEntries, vaultSelected) {
+        vaultEntries.filter { it.blobName in vaultSelected }
+    }
+    val selectionCount = if (vaultMode) vaultSelected.size else selected.size
+    val addEnabled = if (vaultMode) chosenVault.isNotEmpty() && !importing else selectedItems.isNotEmpty()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -198,9 +268,9 @@ fun MaterialSheet(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "已选 ${selected.size}/$MATERIAL_SELECT_LIMIT",
+                    text = "已选 $selectionCount/$MATERIAL_SELECT_LIMIT",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (selected.size >= MATERIAL_SELECT_LIMIT) Palette.Accent else Palette.Muted,
+                    color = if (selectionCount >= MATERIAL_SELECT_LIMIT) Palette.Accent else Palette.Muted,
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -209,104 +279,209 @@ fun MaterialSheet(
                     val count = loaded[entry]?.size
                     MaterialChip(
                         label = if (count == null) entry.label else "${entry.label} $count",
-                        active = tab == entry,
-                        onClick = { tab = entry },
+                        active = !vaultMode && tab == entry,
+                        onClick = {
+                            vaultMode = false
+                            tab = entry
+                        },
                     )
                 }
+                MaterialChip(
+                    label = if (unlocked) "保险箱 ${vaultEntries.size}" else "保险箱",
+                    active = vaultMode,
+                    onClick = { vaultMode = true },
+                )
             }
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = {
+            if (vaultMode) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
-                        "搜索名称",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.Muted,
-                    )
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null,
-                        tint = Palette.Muted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                },
-                textStyle = MaterialTheme.typography.bodyMedium,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Palette.Accent,
-                    unfocusedBorderColor = Palette.Line,
-                    focusedTextColor = Palette.Ink,
-                    unfocusedTextColor = Palette.Ink,
-                    cursorColor = Palette.Accent,
-                    focusedPlaceholderColor = Palette.Muted,
-                    unfocusedPlaceholderColor = Palette.Muted,
-                ),
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("排序", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
-                MaterialSort.entries.forEach { entry ->
-                    MaterialChip(
-                        label = entry.label,
-                        active = sort == entry,
-                        onClick = { sort = entry },
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                if (limitHit > 0) {
-                    Text(
-                        text = "最多选择 $MATERIAL_SELECT_LIMIT 个",
+                        text = "密钥 · $keyLabel",
                         style = MaterialTheme.typography.labelSmall,
-                        color = Palette.Danger,
+                        color = if (unlocked) Palette.Accent else Palette.Muted,
                     )
+                    Spacer(Modifier.width(4.dp))
+                    VaultFilter.entries.forEach { entry ->
+                        MaterialChip(
+                            label = entry.label,
+                            active = vaultFilter == entry,
+                            onClick = { vaultFilter = entry },
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (limitHit > 0) {
+                        Text(
+                            text = "最多选择 $MATERIAL_SELECT_LIMIT 个",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.Danger,
+                        )
+                    }
+                }
+            } else {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            "搜索名称",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = Palette.Muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    textStyle = MaterialTheme.typography.bodyMedium,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Palette.Accent,
+                        unfocusedBorderColor = Palette.Line,
+                        focusedTextColor = Palette.Ink,
+                        unfocusedTextColor = Palette.Ink,
+                        cursorColor = Palette.Accent,
+                        focusedPlaceholderColor = Palette.Muted,
+                        unfocusedPlaceholderColor = Palette.Muted,
+                    ),
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("排序", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+                    MaterialSort.entries.forEach { entry ->
+                        MaterialChip(
+                            label = entry.label,
+                            active = sort == entry,
+                            onClick = { sort = entry },
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (limitHit > 0) {
+                        Text(
+                            text = "最多选择 $MATERIAL_SELECT_LIMIT 个",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.Danger,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
             GlassCard(modifier = Modifier.fillMaxWidth(), corner = 14.dp) {
-                when {
-                    loading -> Box(
-                        Modifier.fillMaxWidth().height(120.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("正在读取素材…", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
-                    }
-                    visible.isEmpty() -> Box(
-                        Modifier.fillMaxWidth().height(120.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = when {
-                                source.isEmpty() && tab == MaterialTab.VIDEO -> "视频库还是空的，先在首页导入视频。"
-                                source.isEmpty() && tab == MaterialTab.PHOTO -> "照片库还是空的。"
-                                source.isEmpty() -> "音频库还是空的。"
-                                else -> "没有匹配的素材"
+                if (vaultMode) {
+                    when {
+                        !unlocked -> VaultUnlockRow(
+                            keyLabel = keyLabel,
+                            password = password,
+                            onPasswordChange = {
+                                password = it
+                                unlockError = null
                             },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
+                            error = unlockError,
+                            busy = unlocking,
+                            onUnlock = {
+                                val chars = password.toCharArray()
+                                scope.launch {
+                                    unlocking = true
+                                    unlockError = null
+                                    try {
+                                        withContext(Dispatchers.IO) { vaultStore.unlock(chars) }
+                                        password = ""
+                                    } catch (e: WrongCredentialsException) {
+                                        unlockError = "密码或密钥不正确"
+                                    } catch (e: Throwable) {
+                                        unlockError = "解锁失败，请重试"
+                                    } finally {
+                                        chars.fill('\u0000')
+                                        unlocking = false
+                                    }
+                                }
+                            },
                         )
-                    }
-                    else -> LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(340.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        items(visible, key = { it.file.absolutePath }) { item ->
-                            MaterialRow(
-                                item = item,
-                                video = tab != MaterialTab.AUDIO,
-                                selected = item.file.absolutePath in selected,
-                                cache = thumbnailCache,
-                                onClick = { toggle(item) },
+                        vaultLoading -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("正在读取保险箱…", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+                        }
+                        vaultFiltered.isEmpty() -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (vaultFilter == VaultFilter.VIDEO) {
+                                    "保险箱里没有视频素材"
+                                } else {
+                                    "保险箱里没有照片素材"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Palette.Muted,
                             )
+                        }
+                        else -> LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(340.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            items(vaultFiltered, key = { it.blobName }) { entry ->
+                                VaultRow(
+                                    entry = entry,
+                                    selected = entry.blobName in vaultSelected,
+                                    onClick = { toggleVault(entry) },
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    when {
+                        loading -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("正在读取素材…", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+                        }
+                        visible.isEmpty() -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = when {
+                                    source.isEmpty() && tab == MaterialTab.VIDEO -> "视频库还是空的，先在首页导入视频。"
+                                    source.isEmpty() && tab == MaterialTab.PHOTO -> "照片库还是空的。"
+                                    source.isEmpty() -> "音频库还是空的。"
+                                    else -> "没有匹配的素材"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Palette.Muted,
+                            )
+                        }
+                        else -> LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(340.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            items(visible, key = { it.file.absolutePath }) { item ->
+                                MaterialRow(
+                                    item = item,
+                                    video = tab != MaterialTab.AUDIO,
+                                    selected = item.file.absolutePath in selected,
+                                    cache = thumbnailCache,
+                                    onClick = { toggle(item) },
+                                )
+                            }
                         }
                     }
                 }
@@ -324,10 +499,24 @@ fun MaterialSheet(
                 }
                 Spacer(Modifier.weight(1f))
                 AddButton(
-                    enabled = selectedItems.isNotEmpty(),
+                    enabled = addEnabled,
+                    label = if (importing) "导入中…" else "添加",
                     onClick = {
-                        onAdd(tab.track, selectedItems)
-                        onDismiss()
+                        if (vaultMode) {
+                            val chosen = chosenVault
+                            scope.launch {
+                                importing = true
+                                try {
+                                    onAddVault(chosen)
+                                } finally {
+                                    importing = false
+                                }
+                                onDismiss()
+                            }
+                        } else {
+                            onAdd(tab.track, selectedItems)
+                            onDismiss()
+                        }
                     },
                 )
             }
@@ -359,7 +548,7 @@ private fun MaterialChip(label: String, active: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun AddButton(enabled: Boolean, onClick: () -> Unit) {
+private fun AddButton(enabled: Boolean, label: String, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
@@ -370,10 +559,166 @@ private fun AddButton(enabled: Boolean, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "添加",
+            text = label,
             style = MaterialTheme.typography.labelLarge,
             color = if (enabled) Palette.OnAccent else Palette.Muted,
         )
+    }
+}
+
+@Composable
+private fun VaultUnlockRow(
+    keyLabel: String,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    error: String?,
+    busy: Boolean,
+    onUnlock: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Filled.Lock,
+                contentDescription = null,
+                tint = Palette.Vault,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "保险箱已锁定 · 密钥 $keyLabel",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = password,
+            onValueChange = onPasswordChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text("密码") },
+            visualTransformation = PasswordVisualTransformation(),
+            textStyle = MaterialTheme.typography.bodyMedium,
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Palette.Accent,
+                unfocusedBorderColor = Palette.Line,
+                focusedTextColor = Palette.Ink,
+                unfocusedTextColor = Palette.Ink,
+                cursorColor = Palette.Accent,
+                focusedLabelColor = Palette.Accent,
+                unfocusedLabelColor = Palette.Muted,
+            ),
+        )
+        if (error != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = error,
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Danger,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = onUnlock,
+            enabled = password.isNotEmpty() && !busy,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Palette.Vault,
+                contentColor = Palette.OnAccent,
+                disabledContainerColor = Palette.Surface,
+                disabledContentColor = Palette.Muted,
+            ),
+            modifier = Modifier.align(Alignment.End),
+        ) {
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = Palette.OnAccent,
+                )
+            } else {
+                Text("解锁")
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "解锁后仅在本编辑会话内保留，离开或切到后台即锁定。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+    }
+}
+
+@Composable
+private fun VaultRow(entry: VaultEntry, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) Palette.Accent.copy(alpha = 0.10f) else androidx.compose.ui.graphics.Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(Palette.Vault.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Lock,
+                contentDescription = null,
+                tint = Palette.Vault,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = entry.alias,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = listOfNotNull(
+                    entry.durationMs.takeIf { it > 0L }?.let { formatDuration(it) },
+                    formatSize(entry.sizeBytes),
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (selected) Palette.Accent else Palette.Surface)
+                .border(
+                    width = 1.dp,
+                    color = if (selected) Palette.Accent else Palette.Line,
+                    shape = RoundedCornerShape(50),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "已选择",
+                    tint = Palette.OnAccent,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
     }
 }
 

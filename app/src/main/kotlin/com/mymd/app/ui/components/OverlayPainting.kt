@@ -362,13 +362,10 @@ fun DrawScope.drawStickerClip(clip: Clip, bitmap: ImageBitmap?) {
     }
 }
 
-/** Rotates [point] around [pivot] by [degrees]; used for handle hit-testing. */
-fun rotatePoint(point: Offset, pivot: Offset, degrees: Float): Offset {
-    if (degrees == 0f) return point
-    val radians = Math.toRadians(degrees.toDouble())
-    val cos = kotlin.math.cos(radians).toFloat()
-    val sin = kotlin.math.sin(radians).toFloat()
-    val dx = point.x - pivot.x
-    val dy = point.y - pivot.y
-    return Offset(pivot.x + dx * cos - dy * sin, pivot.y + dx * sin + dy * cos)
-}
+/**
+ * Rotates [point] around [pivot] by [degrees]. Kept as the shared entry point
+ * for overlay code; the implementation lives with the rest of the overlay
+ * geometry so drawing and hit-testing cannot disagree (issue #35).
+ */
+fun rotatePoint(point: Offset, pivot: Offset, degrees: Float): Offset =
+    com.mymd.app.ui.editor.rotateAround(point, pivot, degrees)

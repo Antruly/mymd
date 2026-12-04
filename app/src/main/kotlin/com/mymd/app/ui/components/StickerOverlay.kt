@@ -6,6 +6,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -37,28 +39,42 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.mymd.app.model.MAX_STICKER_SCALE
 import com.mymd.app.model.MAX_TEXT_ANIM_MS
+import com.mymd.app.model.MIN_STICKER_SCALE
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
 import com.mymd.app.model.TextAnim
+import com.mymd.app.model.stickerSidePx
 import com.mymd.app.ui.components.MIN_TOUCH_DP
 import com.mymd.app.ui.components.a11yButton
+import com.mymd.app.ui.editor.BODY_DRAG_SLOP_DP
+import com.mymd.app.ui.editor.OverlayHandle
+import com.mymd.app.ui.editor.OverlayHit
+import com.mymd.app.ui.editor.PictureRect
+import com.mymd.app.ui.editor.hitTest
+import com.mymd.app.ui.editor.normalizeDegrees
 import com.mymd.app.ui.theme.Palette
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Sticker placement in normalised picture coordinates: the centre (0..1), the
- * edge scale (0.15..3) and opacity (0..1). [emoji] is only a hint for the
- * preview fallback; the export always uses a rendered bitmap.
+ * edge scale (0.15..3), opacity (0..1) and rotation in degrees. [emoji] is
+ * only a hint for the preview fallback; the export always uses a rendered
+ * bitmap.
  */
 data class StickerState(
     val centerX: Float,
@@ -66,12 +82,15 @@ data class StickerState(
     val scale: Float,
     val alpha: Float,
     val emoji: String?,
+    val rotation: Float = 0f,
 )
 
 /**
  * Draws the sticker centred on the preview; drag moves it (centre clamped to
- * 0..1) and a pinch scales it (0.15..3). The edge length is
- * `min(w, h) * 0.28 * scale`, matching the ffmpeg export.
+ * 0..1), corner handles scale it, the handle above the box rotates it and a
+ * pinch does scale, rotate and move together. The edge length is
+ * `stickerSidePx(width, scale)` — the same rule as every exporter — so the
+ * preview cannot drift from the output (issue #35).
  */
 @Composable
 fun StickerCanvas(
@@ -80,25 +99,163 @@ fun StickerCanvas(
     emoji: String?,
     onStateChange: (StickerState) -> Unit,
     modifier: Modifier = Modifier,
+    rotationEnabled: Boolean = true,
 ) {
     val currentState by rememberUpdatedState(state)
     val currentOnChange by rememberUpdatedState(onStateChange)
+    val density = LocalDensity.current
+    var selectedHandle by remember { mutableStateOf<OverlayHandle?>(null) }
     Canvas(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val current = currentState
+            .pointerInput(rotationEnabled) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
                     val w = size.width.toFloat()
                     val h = size.height.toFloat()
-                    if (w <= 0f || h <= 0f) return@detectTransformGestures
-                    currentOnChange(
-                        current.copy(
-                            centerX = (current.centerX + pan.x / w).coerceIn(0f, 1f),
-                            centerY = (current.centerY + pan.y / h).coerceIn(0f, 1f),
-                            scale = (current.scale * zoom).coerceIn(0.15f, 3f),
-                        ),
+                    if (w <= 0f || h <= 0f) return@awaitEachGesture
+                    val picture = PictureRect(0f, 0f, w, h)
+                    val start = currentState
+                    val startBox = stickerBox(start, w, h) ?: return@awaitEachGesture
+                    val hit = hitTest(
+                        down.position,
+                        picture,
+                        startBox,
+                        start.rotation,
+                        density.density,
                     )
+                    val handle = (hit as? OverlayHit.Handle)?.handle
+                    if (handle == OverlayHandle.ROTATION && !rotationEnabled) {
+                        return@awaitEachGesture
+                    }
+                    // Issue #35 acceptance: every handle tap must resolve to
+                    // exactly that handle. Debug-only, no user data involved.
+                    android.util.Log.d(
+                        "OverlayHit",
+                        "sticker hit=${handle ?: hit} at ${down.position} " +
+                            "box=${startBox.left},${startBox.top}," +
+                            "${startBox.right},${startBox.bottom} rot=${start.rotation}",
+                    )
+                    val mode = when (hit) {
+                        is OverlayHit.Handle -> {
+                            if (hit.handle == OverlayHandle.ROTATION) {
+                                StickerDragMode.ROTATE
+                            } else {
+                                StickerDragMode.SCALE
+                            }
+                        }
+                        OverlayHit.Body -> StickerDragMode.MOVE
+                        OverlayHit.None -> return@awaitEachGesture
+                    }
+                    if (handle != null) selectedHandle = handle
+                    val centerPx = Offset(start.centerX * w, start.centerY * h)
+                    val startDistance = hypot(
+                        (down.position.x - centerPx.x).toDouble(),
+                        (down.position.y - centerPx.y).toDouble(),
+                    ).toFloat().coerceAtLeast(1f)
+                    val startAngle = atan2(
+                        (down.position.y - centerPx.y).toDouble(),
+                        (down.position.x - centerPx.x).toDouble(),
+                    ).toFloat()
+                    val slopPx = BODY_DRAG_SLOP_DP * density.density
+                    var active = false
+                    var pinchSeen = false
+                    var pinchBase = start
+                    var pinchSpan = 1f
+                    var pinchAngle = 0f
+                    var pinchCentroid = Offset.Zero
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        if (pressed.size >= 2) {
+                            val points = pressed.map { it.position }
+                            val centroid = points.reduce { a, b -> a + b } /
+                                points.size.toFloat()
+                            val span = hypot(
+                                (points[0].x - points[1].x).toDouble(),
+                                (points[0].y - points[1].y).toDouble(),
+                            ).toFloat().coerceAtLeast(1f)
+                            val angle = atan2(
+                                (points[1].y - points[0].y).toDouble(),
+                                (points[1].x - points[0].x).toDouble(),
+                            ).toFloat()
+                            if (!pinchSeen) {
+                                pinchSeen = true
+                                pinchBase = currentState
+                                pinchSpan = span
+                                pinchAngle = angle
+                                pinchCentroid = centroid
+                            }
+                            val zoom = (span / pinchSpan).takeIf { it.isFinite() } ?: 1f
+                            val delta = if (rotationEnabled) {
+                                Math.toDegrees((angle - pinchAngle).toDouble()).toFloat()
+                            } else {
+                                0f
+                            }
+                            currentOnChange(
+                                pinchBase.copy(
+                                    centerX = (pinchBase.centerX +
+                                        (centroid.x - pinchCentroid.x) / w).coerceIn(0f, 1f),
+                                    centerY = (pinchBase.centerY +
+                                        (centroid.y - pinchCentroid.y) / h).coerceIn(0f, 1f),
+                                    scale = (pinchBase.scale * zoom)
+                                        .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE),
+                                    rotation = normalizeDegrees(pinchBase.rotation + delta),
+                                    emoji = emoji ?: pinchBase.emoji,
+                                ),
+                            )
+                            event.changes.forEach { if (it.pressed) it.consume() }
+                            continue
+                        }
+                        if (pinchSeen) break
+                        val point = pressed.first().position
+                        val travelled = hypot(
+                            (point.x - down.position.x).toDouble(),
+                            (point.y - down.position.y).toDouble(),
+                        ).toFloat()
+                        if (!active) {
+                            if (handle != null && travelled <= 1f) continue
+                            if (handle == null && travelled <= slopPx) continue
+                            active = true
+                        }
+                        val next = when (mode) {
+                            StickerDragMode.MOVE -> start.copy(
+                                centerX = (start.centerX + (point.x - down.position.x) / w)
+                                    .coerceIn(0f, 1f),
+                                centerY = (start.centerY + (point.y - down.position.y) / h)
+                                    .coerceIn(0f, 1f),
+                                emoji = emoji ?: start.emoji,
+                            )
+                            StickerDragMode.SCALE -> {
+                                val distance = hypot(
+                                    (point.x - centerPx.x).toDouble(),
+                                    (point.y - centerPx.y).toDouble(),
+                                ).toFloat()
+                                start.copy(
+                                    scale = (start.scale * (distance / startDistance))
+                                        .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE),
+                                    emoji = emoji ?: start.emoji,
+                                )
+                            }
+                            StickerDragMode.ROTATE -> {
+                                val angle = atan2(
+                                    (point.y - centerPx.y).toDouble(),
+                                    (point.x - centerPx.x).toDouble(),
+                                ).toFloat()
+                                start.copy(
+                                    rotation = normalizeDegrees(
+                                        start.rotation + Math.toDegrees(
+                                            (angle - startAngle).toDouble(),
+                                        ).toFloat(),
+                                    ),
+                                    emoji = emoji ?: start.emoji,
+                                )
+                            }
+                        }
+                        currentOnChange(next)
+                        event.changes.forEach { if (it.pressed) it.consume() }
+                    }
                 }
             },
     ) {
@@ -106,14 +263,16 @@ fun StickerCanvas(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        val scale = state.scale.coerceIn(0.15f, 3f)
+        val scale = state.scale.coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE)
         val alpha = state.alpha.coerceIn(0f, 1f)
-        val side = min(w, h) * 0.28f * scale
+        val side = stickerSidePx(w, scale)
         val cx = state.centerX.coerceIn(0f, 1f) * w
         val cy = state.centerY.coerceIn(0f, 1f) * h
         val left = cx - side / 2f
         val top = cy - side / 2f
-
+        val canvas = drawContext.canvas.nativeCanvas
+        canvas.save()
+        canvas.rotate(state.rotation, cx, cy)
         if (bitmap != null) {
             drawImage(
                 image = bitmap,
@@ -138,29 +297,34 @@ fun StickerCanvas(
                 }
                 val metrics = paint.fontMetrics
                 val baseline = cy - (metrics.ascent + metrics.descent) / 2f
-                drawContext.canvas.nativeCanvas.drawText(glyph, cx, baseline, paint)
+                canvas.drawText(glyph, cx, baseline, paint)
             }
         }
+        canvas.restore()
 
-        // Selection frame: thin accent outline plus four white corner handles.
-        drawRect(
-            color = Palette.Accent,
-            topLeft = Offset(left, top),
-            size = Size(side, side),
-            style = Stroke(width = 1.5.dp.toPx()),
+        val box = stickerBox(state, w, h) ?: return@Canvas
+        drawOverlaySelection(
+            picture = PictureRect(0f, 0f, w, h),
+            box = box,
+            rotationDeg = state.rotation,
+            accent = Palette.Accent,
+            densityPx = density.density,
+            selectedHandle = selectedHandle,
+            showRotation = rotationEnabled,
         )
-        val handleRadius = 4.dp.toPx()
-        val corners = listOf(
-            Offset(left, top),
-            Offset(left + side, top),
-            Offset(left, top + side),
-            Offset(left + side, top + side),
-        )
-        for (corner in corners) {
-            drawCircle(Color.White, handleRadius, corner)
-            drawCircle(Palette.Accent, handleRadius * 0.5f, corner)
-        }
     }
+}
+
+private enum class StickerDragMode { MOVE, SCALE, ROTATE }
+
+/** Normalised box of [state] inside a [w] x [h] picture, or null if empty. */
+private fun stickerBox(state: StickerState, w: Float, h: Float): Rect? {
+    if (w <= 0f || h <= 0f) return null
+    val side = stickerSidePx(w, state.scale.coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE))
+    if (side <= 0f) return null
+    val cx = state.centerX.coerceIn(0f, 1f) * w
+    val cy = state.centerY.coerceIn(0f, 1f) * h
+    return Rect((cx - side / 2f) / w, (cy - side / 2f) / h, (cx + side / 2f) / w, (cy + side / 2f) / h)
 }
 
 /** Size and opacity sliders shared by the video and photo sticker editors. */
@@ -280,22 +444,23 @@ fun textColor(hex: String): Color = runCatching {
 
 /**
  * Draggable text preview. [state.sizePx] is scaled by
- * `height / referenceHeightPx` so a video-pixel font size maps onto the
- * letterboxed preview; pass 0 to use the preview pixels as-is (photos).
+ * `width / referenceWidthPx` so a video-pixel font size maps onto the
+ * letterboxed preview exactly as the exporter's `fontsize = sizePx *
+ * frameWidth / 1080` does (issue #35). Pass 0 to use preview pixels as-is.
  */
 @Composable
 fun TextOverlay(
     state: TextState,
     onStateChange: (TextState) -> Unit,
     modifier: Modifier = Modifier,
-    referenceHeightPx: Float = 0f,
+    referenceWidthPx: Float = 0f,
 ) {
     val currentState by rememberUpdatedState(state)
     val currentOnChange by rememberUpdatedState(onStateChange)
     Canvas(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
+            .pointerInput(referenceWidthPx) {
                 detectTransformGestures { _, pan, _, _ ->
                     val current = currentState
                     val w = size.width.toFloat()
@@ -313,7 +478,7 @@ fun TextOverlay(
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f || state.text.isEmpty()) return@Canvas
-        val scale = if (referenceHeightPx > 0f) h / referenceHeightPx else 1f
+        val scale = if (referenceWidthPx > 0f) w / referenceWidthPx else 1f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface = Typeface.DEFAULT_BOLD
             textSize = (state.sizePx * scale).coerceAtLeast(1f)

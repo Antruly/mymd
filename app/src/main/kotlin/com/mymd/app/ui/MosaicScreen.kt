@@ -7,7 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -61,6 +63,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -82,6 +85,7 @@ import com.mymd.app.edit.MosaicRect
 import com.mymd.app.edit.StickerSpec
 import com.mymd.app.edit.TextSpec
 import com.mymd.app.model.MediaItem
+import com.mymd.app.model.stickerSidePx
 import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.AuroraBackground
 import com.mymd.app.ui.components.EffectToggleRow
@@ -99,9 +103,22 @@ import com.mymd.app.ui.components.TextControls
 import com.mymd.app.ui.components.TextOverlay
 import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.components.decodeSticker
+import com.mymd.app.ui.components.drawOverlaySelection
 import com.mymd.app.ui.components.findCjkFont
 import com.mymd.app.ui.components.renderEmojiBitmap
 import com.mymd.app.ui.components.writeStickerPng
+import com.mymd.app.ui.editor.BODY_DRAG_SLOP_DP
+import com.mymd.app.ui.editor.MIN_MOSAIC_BOX_DP
+import com.mymd.app.ui.editor.OverlayHandle
+import com.mymd.app.ui.editor.OverlayHit
+import com.mymd.app.ui.editor.PictureRect
+import com.mymd.app.ui.editor.boxCorners
+import com.mymd.app.ui.editor.hitTest
+import com.mymd.app.ui.editor.normalizeDegrees
+import com.mymd.app.ui.editor.pictureRect
+import com.mymd.app.ui.editor.resizeBox
+import com.mymd.app.ui.editor.rotateAround
+import com.mymd.app.ui.editor.toScreen
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import kotlinx.coroutines.Dispatchers
@@ -113,6 +130,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -133,7 +152,7 @@ private sealed interface MosaicResult {
 }
 
 /** Drag mode for the mosaic rectangle overlay. */
-private enum class DragMode { MOVE, RESIZE }
+private enum class DragMode { MOVE, RESIZE, ROTATE }
 
 /**
  * Draw a pixelated rectangle and/or overlay one emoji/image sticker on the
@@ -355,7 +374,7 @@ fun MosaicScreen(
                         TextOverlay(
                             state = textState,
                             onStateChange = { textState = it },
-                            referenceHeightPx = (videoSize?.second ?: 720).toFloat(),
+                            referenceWidthPx = com.mymd.app.model.TEXT_REFERENCE_WIDTH_PX,
                         )
                     }
                 }
@@ -783,7 +802,8 @@ private fun EditorTopBar(onBack: () -> Unit) {
 
 /**
  * Places content exactly over the letterboxed picture inside its parent, so
- * normalised sticker coordinates map 1:1 onto the video frame.
+ * normalised sticker coordinates map 1:1 onto the video frame. Uses the same
+ * [pictureRect] mapping as the overlay geometry and the export (issue #35).
  */
 @Composable
 private fun AspectFrame(
@@ -791,28 +811,15 @@ private fun AspectFrame(
     content: @Composable () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val containerWidth = maxWidth
-        val containerHeight = maxHeight
         val videoAspect = videoSize?.let { (w, h) ->
             if (w > 0 && h > 0) w.toFloat() / h else null
         }
-        val aspect = videoAspect ?: (containerWidth.value / containerHeight.value)
-        val containerAspect = containerWidth.value / containerHeight.value
-        val frameWidth: Dp
-        val frameHeight: Dp
-        if (aspect >= containerAspect) {
-            frameWidth = containerWidth
-            frameHeight = containerWidth / aspect
-        } else {
-            frameHeight = containerHeight
-            frameWidth = containerHeight * aspect
-        }
-        val offsetX = (containerWidth - frameWidth) / 2f
-        val offsetY = (containerHeight - frameHeight) / 2f
+        val aspect = videoAspect ?: (maxWidth.value / maxHeight.value)
+        val picture = pictureRect(Size(maxWidth.value, maxHeight.value), aspect)
         Box(
             modifier = Modifier
-                .offset(offsetX, offsetY)
-                .size(frameWidth, frameHeight),
+                .offset(picture.left.dp, picture.top.dp)
+                .size(picture.width.dp, picture.height.dp),
         ) {
             content()
         }
@@ -823,121 +830,249 @@ private fun AspectFrame(
  * Aspect-fit rectangle over the PlayerView. The video is letterboxed, so the
  * overlay is placed exactly over the picture; a null [videoSize] means the
  * container itself is assumed to be the picture.
+ *
+ * The box uses the same normalised picture coordinates and the same
+ * [hitTest]/[handlePositions] rules as text and stickers (issue #35). The
+ * ffmpeg mosaic chain cannot rotate its crop, so [rotationEnabled] is false
+ * for video and the rotation handle is hidden.
  */
 @Composable
 private fun MosaicOverlay(
     rect: MosaicRect,
     videoSize: Pair<Int, Int>?,
+    rotationEnabled: Boolean = false,
     onRectChange: (MosaicRect) -> Unit,
 ) {
     val currentRect by rememberUpdatedState(rect)
     val currentOnRectChange by rememberUpdatedState(onRectChange)
+    val density = LocalDensity.current
+    val densityPx = density.density
+    var selectedHandle by remember { mutableStateOf<OverlayHandle?>(null) }
+    // The mosaic screen has no undo stack; the hooks stay for symmetry with
+    // the timeline overlay editor and future callers.
+    val latestStart: () -> Unit = {}
+    val latestEnd: () -> Unit = {}
     AspectFrame(videoSize = videoSize) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
-                    val handlePx = 28.dp.toPx()
-                    var mode = DragMode.MOVE
-                    detectDragGestures(
-                        onDragStart = { position ->
-                            val current = currentRect
-                            val w = size.width.toFloat()
-                            val h = size.height.toFloat()
-                            if (w <= 0f || h <= 0f) return@detectDragGestures
-                            val right = (current.left + current.width) * w
-                            val bottom = (current.top + current.height) * h
-                            val nearRight = position.x >= right - handlePx && position.x <= right + handlePx
-                            val nearBottom = position.y >= bottom - handlePx && position.y <= bottom + handlePx
-                            mode = if (nearRight && nearBottom) DragMode.RESIZE else DragMode.MOVE
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val w = size.width.toFloat()
-                            val h = size.height.toFloat()
-                            if (w <= 0f || h <= 0f) return@detectDragGestures
-                            val dx = dragAmount.x / w
-                            val dy = dragAmount.y / h
-                            val current = currentRect
-                            currentOnRectChange(
-                                if (mode == DragMode.RESIZE) {
-                                    current.copy(
-                                        width = (current.width + dx).coerceIn(0.05f, 1f - current.left),
-                                        height = (current.height + dy).coerceIn(0.05f, 1f - current.top),
-                                    )
+                .pointerInput(rotationEnabled) {
+                    val minEdgePx = MIN_MOSAIC_BOX_DP.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val w = size.width.toFloat()
+                        val h = size.height.toFloat()
+                        if (w <= 0f || h <= 0f) return@awaitEachGesture
+                        val picture = PictureRect(0f, 0f, w, h)
+                        val start = currentRect
+                        val startBox = Rect(
+                            start.left,
+                            start.top,
+                            start.left + start.width,
+                            start.top + start.height,
+                        )
+                        val hit = hitTest(
+                            down.position,
+                            picture,
+                            startBox,
+                            start.rotation,
+                            densityPx,
+                        )
+                        val handle = (hit as? OverlayHit.Handle)?.handle
+                        if (handle == OverlayHandle.ROTATION && !rotationEnabled) {
+                            return@awaitEachGesture
+                        }
+                        val mode = when (hit) {
+                            is OverlayHit.Handle -> {
+                                if (hit.handle == OverlayHandle.ROTATION) {
+                                    DragMode.ROTATE
                                 } else {
-                                    current.copy(
-                                        left = (current.left + dx).coerceIn(0f, 1f - current.width),
-                                        top = (current.top + dy).coerceIn(0f, 1f - current.height),
+                                    DragMode.RESIZE
+                                }
+                            }
+                            OverlayHit.Body -> DragMode.MOVE
+                            OverlayHit.None -> return@awaitEachGesture
+                        }
+                        // Tapping a handle selects it; only travel edits.
+                        if (handle != null) selectedHandle = handle
+                        val centerPx = toScreen(startBox.center.x, startBox.center.y, picture)
+                        val startAngle = atan2(
+                            (down.position.y - centerPx.y).toDouble(),
+                            (down.position.x - centerPx.x).toDouble(),
+                        ).toFloat()
+                        val minWidthFrac = minEdgePx / w
+                        val minHeightFrac = minEdgePx / h
+                        var active = false
+                        var pinchSeen = false
+                        var pinchBase = start
+                        var pinchSpan = 1f
+                        var pinchAngle = 0f
+                        var pinchCentroid = Offset.Zero
+                        val resizeCorner = handle
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            if (pressed.size >= 2) {
+                                val points = pressed.map { it.position }
+                                val centroid = points.reduce { a, b -> a + b } /
+                                    points.size.toFloat()
+                                val span = hypot(
+                                    (points[0].x - points[1].x).toDouble(),
+                                    (points[0].y - points[1].y).toDouble(),
+                                ).toFloat().coerceAtLeast(1f)
+                                val angle = atan2(
+                                    (points[1].y - points[0].y).toDouble(),
+                                    (points[1].x - points[0].x).toDouble(),
+                                ).toFloat()
+                                if (!pinchSeen) {
+                                    pinchSeen = true
+                                    pinchBase = currentRect
+                                    pinchSpan = span
+                                    pinchAngle = angle
+                                    pinchCentroid = centroid
+                                    if (!active) {
+                                        active = true
+                                        latestStart()
+                                    }
+                                }
+                                val zoom = (span / pinchSpan).takeIf { it.isFinite() } ?: 1f
+                                val baseCenter = Offset(
+                                    (pinchBase.left + pinchBase.width / 2f) * w,
+                                    (pinchBase.top + pinchBase.height / 2f) * h,
+                                )
+                                val center = baseCenter + (centroid - pinchCentroid)
+                                val width = (pinchBase.width * zoom)
+                                    .coerceIn(minWidthFrac, 1f)
+                                val height = (pinchBase.height * zoom)
+                                    .coerceIn(minHeightFrac, 1f)
+                                val left = (center.x / w - width / 2f)
+                                    .coerceIn(0f, 1f - width)
+                                val top = (center.y / h - height / 2f)
+                                    .coerceIn(0f, 1f - height)
+                                val rotation = if (rotationEnabled) {
+                                    val delta = Math.toDegrees(
+                                        (angle - pinchAngle).toDouble(),
+                                    ).toFloat()
+                                    normalizeDegrees(pinchBase.rotation + delta)
+                                } else {
+                                    0f
+                                }
+                                currentOnRectChange(
+                                    pinchBase.copy(
+                                        left = left,
+                                        top = top,
+                                        width = width,
+                                        height = height,
+                                        rotation = rotation,
+                                    ),
+                                )
+                                event.changes.forEach { if (it.pressed) it.consume() }
+                                continue
+                            }
+                            if (pinchSeen) break
+                            val point = pressed.first().position
+                            val travelled = hypot(
+                                (point.x - down.position.x).toDouble(),
+                                (point.y - down.position.y).toDouble(),
+                            ).toFloat()
+                            if (!active) {
+                                if (handle != null && travelled <= 1f) continue
+                                if (handle == null && travelled <= BODY_DRAG_SLOP_DP * densityPx) {
+                                    continue
+                                }
+                                active = true
+                                latestStart()
+                            }
+                            val next = when (mode) {
+                                DragMode.MOVE -> {
+                                    val dx = (point.x - down.position.x) / w
+                                    val dy = (point.y - down.position.y) / h
+                                    start.copy(
+                                        left = (start.left + dx)
+                                            .coerceIn(0f, 1f - start.width),
+                                        top = (start.top + dy)
+                                            .coerceIn(0f, 1f - start.height),
                                     )
-                                },
-                            )
-                        },
-                    )
+                                }
+                                DragMode.RESIZE -> {
+                                    val corner = resizeCorner ?: OverlayHandle.BOTTOM_RIGHT
+                                    val result = resizeBox(
+                                        rect = picture,
+                                        box = startBox,
+                                        rotationDeg = start.rotation,
+                                        corner = corner,
+                                        pointer = point,
+                                        minWidthPx = minEdgePx,
+                                        minHeightPx = minEdgePx,
+                                    )
+                                    val width = result.width.coerceIn(minWidthFrac, 1f)
+                                    val height = result.height.coerceIn(minHeightFrac, 1f)
+                                    start.copy(
+                                        left = result.left.coerceIn(0f, 1f - width),
+                                        top = result.top.coerceIn(0f, 1f - height),
+                                        width = width,
+                                        height = height,
+                                    )
+                                }
+                                DragMode.ROTATE -> {
+                                    if (!rotationEnabled) {
+                                        start
+                                    } else {
+                                        val angle = atan2(
+                                            (point.y - centerPx.y).toDouble(),
+                                            (point.x - centerPx.x).toDouble(),
+                                        ).toFloat()
+                                        val degrees = start.rotation + Math.toDegrees(
+                                            (angle - startAngle).toDouble(),
+                                        ).toFloat()
+                                        start.copy(rotation = normalizeDegrees(degrees))
+                                    }
+                                }
+                            }
+                            currentOnRectChange(next)
+                            event.changes.forEach { if (it.pressed) it.consume() }
+                        }
+                        if (active) latestEnd()
+                    }
                 },
         ) {
             val w = size.width
             val h = size.height
             if (w <= 0f || h <= 0f) return@Canvas
-            val left = rect.left.coerceIn(0f, 1f) * w
-            val top = rect.top.coerceIn(0f, 1f) * h
-            val right = ((rect.left + rect.width).coerceIn(0f, 1f)) * w
-            val bottom = ((rect.top + rect.height).coerceIn(0f, 1f)) * h
-            val rectWidth = (right - left).coerceAtLeast(0f)
-            val rectHeight = (bottom - top).coerceAtLeast(0f)
+            val box = Rect(
+                rect.left.coerceIn(0f, 1f),
+                rect.top.coerceIn(0f, 1f),
+                (rect.left + rect.width).coerceIn(0f, 1f),
+                (rect.top + rect.height).coerceIn(0f, 1f),
+            )
+            if (box.width <= 0f || box.height <= 0f) return@Canvas
+            val picture = PictureRect(0f, 0f, w, h)
+            val pivot = toScreen(box.center.x, box.center.y, picture)
+            val corners = boxCorners(picture, box)
+                .map { rotateAround(it, pivot, rect.rotation) }
 
-            // Dim everything except the selected region.
+            // Dim everything except the (possibly rotated) region.
             val dim = Color.Black.copy(alpha = 0.42f)
-            drawRect(dim, topLeft = Offset.Zero, size = Size(w, top))
-            drawRect(dim, topLeft = Offset(0f, bottom), size = Size(w, h - bottom))
-            drawRect(dim, topLeft = Offset(0f, top), size = Size(left, rectHeight))
-            drawRect(
-                dim,
-                topLeft = Offset(right, top),
-                size = Size((w - right).coerceAtLeast(0f), rectHeight),
-            )
-
-            // 2dp border.
-            drawRect(
-                color = Palette.Accent,
-                topLeft = Offset(left, top),
-                size = Size(rectWidth, rectHeight),
-                style = Stroke(width = 2.dp.toPx()),
-            )
-
-            // Four corner ticks.
-            val tick = minOf(18.dp.toPx(), rectWidth * 0.25f, rectHeight * 0.25f)
-            val tickStroke = 3.dp.toPx()
-            fun corner(cx: Float, cy: Float, sx: Float, sy: Float) {
-                drawLine(
-                    color = Palette.Accent,
-                    start = Offset(cx, cy),
-                    end = Offset(cx + sx * tick, cy),
-                    strokeWidth = tickStroke,
-                )
-                drawLine(
-                    color = Palette.Accent,
-                    start = Offset(cx, cy),
-                    end = Offset(cx, cy + sy * tick),
-                    strokeWidth = tickStroke,
-                )
+            val hole = androidx.compose.ui.graphics.Path().apply {
+                fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                addRect(Rect(0f, 0f, w, h))
+                moveTo(corners[0].x, corners[0].y)
+                lineTo(corners[1].x, corners[1].y)
+                lineTo(corners[2].x, corners[2].y)
+                lineTo(corners[3].x, corners[3].y)
+                close()
             }
-            corner(left, top, 1f, 1f)
-            corner(right, top, -1f, 1f)
-            corner(left, bottom, 1f, -1f)
-            corner(right, bottom, -1f, -1f)
+            drawPath(hole, dim)
 
-            // Bottom-right resize handle.
-            val handleSize = 14.dp.toPx()
-            val inset = 3.dp.toPx()
-            drawRoundRect(
-                color = Palette.Accent,
-                topLeft = Offset(
-                    (right - handleSize - inset).coerceAtLeast(left),
-                    (bottom - handleSize - inset).coerceAtLeast(top),
-                ),
-                size = Size(handleSize, handleSize),
-                cornerRadius = CornerRadius(4.dp.toPx()),
+            drawOverlaySelection(
+                picture = picture,
+                box = box,
+                rotationDeg = rect.rotation,
+                accent = Palette.Accent,
+                densityPx = densityPx,
+                selectedHandle = selectedHandle,
+                showRotation = rotationEnabled,
             )
         }
     }
@@ -1016,7 +1151,7 @@ private fun editorBlocking(
         val spec = if (bitmap != null) {
             stickerFile = prepareStickerFile(bitmap, System.currentTimeMillis())
                 ?: return MosaicResult.Failure(MOSAIC_GENERIC_ERROR)
-            val side = (min(width, height) * 0.28f * sticker.scale.coerceIn(0.15f, 3f))
+            val side = stickerSidePx(width.toFloat(), sticker.scale)
                 .roundToInt().coerceAtLeast(1)
             val cx = sticker.centerX.coerceIn(0f, 1f) * width
             val cy = sticker.centerY.coerceIn(0f, 1f) * height
@@ -1033,6 +1168,7 @@ private fun editorBlocking(
                 startMs = start,
                 endMs = end,
                 alpha = sticker.alpha,
+                rotation = sticker.rotation,
             )
         } else {
             null
@@ -1058,6 +1194,7 @@ private fun editorBlocking(
                 startMs = 0L,
                 endMs = expected,
                 textFile = textFile!!.absolutePath,
+                frameWidth = width,
             )
         } else {
             null

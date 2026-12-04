@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -197,9 +198,9 @@ fun PipGestureLayer(
 ) {
     if (clip == null || frameSize.width <= 0 || frameSize.height <= 0) return
     val density = LocalDensity.current
-    val slopPx = with(density) { 10.dp.toPx() }
-    val handleRadiusPx = with(density) { 22.dp.toPx() }
-    val rotateOffsetPx = with(density) { 28.dp.toPx() }
+    val slopPx = with(density) { BODY_DRAG_SLOP_DP.dp.toPx() }
+    val handleRadiusPx = with(density) { HANDLE_HIT_DP.dp.toPx() / 2f }
+    val rotateOffsetPx = with(density) { ROTATE_OFFSET_DP.dp.toPx() }
     val marginPx = rotateOffsetPx + handleRadiusPx
     val clipState by rememberUpdatedState(clip)
     val selectedState by rememberUpdatedState(selected)
@@ -218,7 +219,7 @@ fun PipGestureLayer(
             .offset {
                 IntOffset(origin.x.roundToInt(), origin.y.roundToInt())
             }
-            .size(
+            .requiredSize(
                 with(density) { (layout.widthPx + marginPx * 2f).toDp() },
                 with(density) { (layout.heightPx + marginPx * 2f).toDp() },
             )
@@ -231,52 +232,49 @@ fun PipGestureLayer(
                     pipScreenYFraction(start.y) * frameHeight,
                 )
 
-                fun inside(point: Offset, start: Transform): Boolean {
-                    val center = centerAt(start)
-                    // Geometry below is in screen pixels, so use the screen
-                    // sign of the rotation (see PipLayout.of).
-                    val rotation = pipScreenRotation(start.rotation)
-                    val local = rotatePoint(point, center, -rotation)
-                    val halfWidth = frameWidth * clampPipScale(start.scale) / 2f
-                    val halfHeight = frameHeight * clampPipScale(start.scale) / 2f
-                    return local.x in center.x - halfWidth..center.x + halfWidth &&
-                        local.y in center.y - halfHeight..center.y + halfHeight
-                }
-
-                fun cornerPoints(start: Transform): List<Offset> {
+                /**
+                 * The box in normalised picture coordinates. PIP shares the
+                 * text/sticker/mosaic mapping, so its handles and hit test use
+                 * the same [hitTest] (issue #35).
+                 */
+                fun normalizedBox(start: Transform): androidx.compose.ui.geometry.Rect {
                     val center = centerAt(start)
                     val rotation = pipScreenRotation(start.rotation)
                     val halfWidth = frameWidth * clampPipScale(start.scale) / 2f
                     val halfHeight = frameHeight * clampPipScale(start.scale) / 2f
-                    return listOf(
-                        Offset(center.x - halfWidth, center.y - halfHeight),
-                        Offset(center.x + halfWidth, center.y - halfHeight),
-                        Offset(center.x - halfWidth, center.y + halfHeight),
-                        Offset(center.x + halfWidth, center.y + halfHeight),
-                    ).map { rotatePoint(it, center, rotation) }
-                }
-
-                fun rotateHandle(start: Transform): Offset {
-                    val center = centerAt(start)
-                    val rotation = pipScreenRotation(start.rotation)
-                    val halfHeight = frameHeight * clampPipScale(start.scale) / 2f
-                    return rotatePoint(
-                        Offset(center.x, center.y - halfHeight - rotateOffsetPx),
-                        center,
-                        rotation,
+                    return androidx.compose.ui.geometry.Rect(
+                        (center.x - halfWidth) / frameWidth,
+                        (center.y - halfHeight) / frameHeight,
+                        (center.x + halfWidth) / frameWidth,
+                        (center.y + halfHeight) / frameHeight,
                     )
                 }
 
+                fun picture(): PictureRect = PictureRect(0f, 0f, frameWidth, frameHeight)
+
+                fun inside(point: Offset, start: Transform): Boolean = boxContains(
+                    point,
+                    picture(),
+                    normalizedBox(start),
+                    pipScreenRotation(start.rotation),
+                )
+
                 fun modeAt(point: Offset, start: Transform): PipDragMode? {
-                    fun near(target: Offset) = hypot(
-                        (point.x - target.x).toDouble(),
-                        (point.y - target.y).toDouble(),
-                    ) <= handleRadiusPx
-                    return when {
-                        near(rotateHandle(start)) -> PipDragMode.ROTATE
-                        cornerPoints(start).any { near(it) } -> PipDragMode.SCALE
-                        inside(point, start) -> PipDragMode.MOVE
-                        else -> null
+                    val hit = hitTest(
+                        point = point,
+                        rect = picture(),
+                        box = normalizedBox(start),
+                        rotationDeg = pipScreenRotation(start.rotation),
+                        densityPx = density.density,
+                    )
+                    return when (hit) {
+                        is OverlayHit.Handle -> if (hit.handle == OverlayHandle.ROTATION) {
+                            PipDragMode.ROTATE
+                        } else {
+                            PipDragMode.SCALE
+                        }
+                        OverlayHit.Body -> PipDragMode.MOVE
+                        OverlayHit.None -> null
                     }
                 }
 

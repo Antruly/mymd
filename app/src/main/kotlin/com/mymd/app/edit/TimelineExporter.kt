@@ -629,9 +629,14 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         onProgress: (Float) -> Unit = {},
         outputDir: File = AppDirs.videos,
     ): TimelineExportResult {
-        if (project.videoClips().isEmpty()) {
+        // A missing source is dropped before planning so the other clips still
+        // export (EDITOR-SPEC §15, issue #23b).
+        val exportable = project.withoutMissingSources { File(it).isFile }
+        if (exportable.videoClips().isEmpty()) {
             return TimelineExportResult(false, null, "先添加至少一个视频片段")
         }
+        @Suppress("NAME_SHADOWING")
+        val project = exportable
         if (!outputDir.isDirectory && !outputDir.mkdirs()) {
             return TimelineExportResult(false, null, "导出失败，请重试")
         }

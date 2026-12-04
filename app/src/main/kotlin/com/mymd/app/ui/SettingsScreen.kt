@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -70,6 +71,7 @@ import com.mymd.app.data.AppDirs
 import com.mymd.app.data.VaultStore
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.theme.ThemeMode
+import com.mymd.app.ui.editor.EditorPrefs
 import com.mymd.app.ui.theme.ThemePrefs
 import com.mymd.app.ui.theme.label
 import kotlinx.coroutines.Dispatchers
@@ -194,6 +196,21 @@ fun SettingsScreen(
                     title = "外观",
                     value = themeMode.label,
                     onClick = { themeDialog = true },
+                )
+                // 大触控模式 applies to the timeline strip (EDITOR-SPEC §16).
+                var largeTouch by remember { mutableStateOf(EditorPrefs.largeTouch(context)) }
+                SettingRow(
+                    icon = Icons.Filled.TouchApp,
+                    title = "大触控模式",
+                    value = if (largeTouch) {
+                        "已开启 · 片段更宽、手柄更大、轨道更高"
+                    } else {
+                        "时间轴片段与手柄更容易点中"
+                    },
+                    onClick = {
+                        largeTouch = !largeTouch
+                        EditorPrefs.setLargeTouch(context, largeTouch)
+                    },
                 )
                 // Storage path: long-press copies it.
                 SettingRow(

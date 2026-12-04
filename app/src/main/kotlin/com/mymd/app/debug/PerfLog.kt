@@ -1,0 +1,132 @@
+package com.mymd.app.debug
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+import kotlin.math.roundToInt
+
+/** One local performance sample (issue #23b §4). Never uploaded. */
+data class PerfEntry(
+    /** Epoch millis when the sample was written. */
+    val ts: Long,
+    /** Project name, truncated so one line cannot bloat the file. */
+    val project: String,
+    /** `GL` or `ExoPlayer`. */
+    val previewBackend: String,
+    /** Average preview frame rate over the session, 0 when unknown. */
+    val fpsAvg: Int,
+    /**
+     * Frames the preview clock skipped. GL previews do not expose this yet,
+     * so it stays 0 there; the field exists so the log shape is stable.
+     */
+    val droppedFrames: Long,
+    /** Wall-clock export duration, 0 when this sample is preview-only. */
+    val exportMs: Long,
+    /** `GL` / `FFMPEG`, empty when this sample is preview-only. */
+    val exportEncoder: String,
+    /** JVM heap in use, MB. */
+    val memoryMb: Int,
+) {
+    fun toJsonLine(): String = JSONObject().apply {
+        put("ts", ts)
+        put("project", project.take(MAX_PROJECT_CHARS))
+        put("previewBackend", previewBackend)
+        put("fps_avg", fpsAvg)
+        put("dropped_frames", droppedFrames)
+        put("export_ms", exportMs)
+        put("export_encoder", exportEncoder)
+        put("memory_mb", memoryMb)
+    }.toString()
+
+    companion object {
+        const val MAX_PROJECT_CHARS = 80
+
+        /** Parses one line; null for anything malformed or non-object. */
+        fun fromJsonLine(line: String): PerfEntry? = runCatching {
+            val json = JSONObject(line)
+            PerfEntry(
+                ts = json.optLong("ts", 0L),
+                project = json.optString("project", ""),
+                previewBackend = json.optString("previewBackend", ""),
+                fpsAvg = json.optInt("fps_avg", 0),
+                droppedFrames = json.optLong("dropped_frames", 0L),
+                exportMs = json.optLong("export_ms", 0L),
+                exportEncoder = json.optString("export_encoder", ""),
+                memoryMb = json.optInt("memory_mb", 0),
+            )
+        }.getOrNull()
+    }
+}
+
+/**
+ * Append-only `filesDir/perf.log`, rotated at [MAX_BYTES] by renaming the old
+ * file to `perf.log.1`. The file is private to the app and nothing here ever
+ * touches the network. Writes are synchronous; call from a background thread.
+ */
+class PerfLog(
+    private val file: File,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val maxBytes: Long = MAX_BYTES,
+) {
+
+    /** Appends [entry], rotating first when the current file is full. */
+    @Synchronized
+    fun append(entry: PerfEntry) {
+        val line = entry.copy(ts = if (entry.ts > 0L) entry.ts else now()).toJsonLine()
+        runCatching {
+            file.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
+            rotateIfNeeded(line.length.toLong() + 1L)
+            file.appendText(line + "\n", Charsets.UTF_8)
+        }
+    }
+
+    /**
+     * The newest [limit] parseable entries, oldest first. Reading only the
+     * file's tail keeps a rotated log cheap to show in 诊断信息.
+     */
+    fun tail(limit: Int = DEFAULT_TAIL): List<PerfEntry> {
+        if (!file.isFile) return emptyList()
+        val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+        return lines.asSequence()
+            .mapNotNull(PerfEntry::fromJsonLine)
+            .toList()
+            .takeLast(limit)
+    }
+
+    /** Deletes both the live and the rotated file. */
+    @Synchronized
+    fun clear() {
+        runCatching { file.delete() }
+        runCatching { rotated().delete() }
+    }
+
+    private fun rotateIfNeeded(incomingBytes: Long) {
+        if (!file.isFile) return
+        if (file.length() + incomingBytes <= maxBytes) return
+        val rotated = rotated()
+        runCatching { if (rotated.exists()) rotated.delete() }
+        runCatching { file.renameTo(rotated) }
+        // If the rename failed the live file would keep growing; truncate it
+        // rather than lose the ability to rotate next time.
+        if (file.isFile && file.length() > maxBytes) runCatching { file.delete() }
+    }
+
+    private fun rotated(): File = File(file.parentFile, file.name + ".1")
+
+    companion object {
+        const val FILE_NAME = "perf.log"
+        const val MAX_BYTES = 256L * 1024L
+        const val DEFAULT_TAIL = 20
+
+        /** `filesDir/perf.log` for [context]. */
+        fun forContext(context: Context): PerfLog =
+            PerfLog(File(context.applicationContext.filesDir, FILE_NAME))
+
+        /** JVM heap currently in use, MB. */
+        fun memoryMb(): Int {
+            val runtime = Runtime.getRuntime()
+            val used = runtime.totalMemory() - runtime.freeMemory()
+            return (used / (1024.0 * 1024.0)).roundToInt()
+        }
+    }
+}

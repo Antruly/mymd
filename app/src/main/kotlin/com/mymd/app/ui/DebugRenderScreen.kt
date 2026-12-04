@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -52,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.debug.PerfLog
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MediaItem
@@ -159,6 +161,13 @@ fun DebugRenderScreen() {
     var selectedTestProjectId by remember { mutableStateOf<String?>(null) }
     var consistencyRunning by remember { mutableStateOf(false) }
     var consistencyText by remember { mutableStateOf("") }
+    // Local performance log (issue #23b §4): the last 20 entries and a copy
+    // action. File lives in filesDir and is never uploaded.
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var perfEntries by remember { mutableStateOf<List<com.mymd.app.debug.PerfEntry>>(emptyList()) }
+    val clipboardManager = remember {
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    }
 
     LaunchedEffect(Unit) {
         library = withContext(Dispatchers.IO) {
@@ -344,6 +353,66 @@ fun DebugRenderScreen() {
                 ),
                 color = Palette.Accent2,
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+            )
+        }
+
+        // 诊断信息 (issue #23b): last 20 perf samples, expandable with a copy.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "诊断信息",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            ActionChip(
+                label = if (showDiagnostics) "收起" else "查看",
+                enabled = true,
+                onClick = {
+                    showDiagnostics = !showDiagnostics
+                    if (showDiagnostics) {
+                        scope.launch {
+                            perfEntries = withContext(Dispatchers.IO) {
+                                PerfLog.forContext(context).tail(20)
+                            }
+                        }
+                    }
+                },
+            )
+            ActionChip(
+                label = "复制",
+                enabled = perfEntries.isNotEmpty(),
+                onClick = {
+                    val text = perfEntries.joinToString("\n") { entry ->
+                        formatPerfEntry(entry)
+                    }
+                    clipboardManager.setPrimaryClip(
+                        android.content.ClipData.newPlainText("perf.log", text),
+                    )
+                    status = "已复制 ${perfEntries.size} 条诊断信息"
+                },
+            )
+        }
+        if (showDiagnostics) {
+            Text(
+                text = if (perfEntries.isEmpty()) {
+                    "还没有性能记录，打开编辑器或导出一次后再来看。"
+                } else {
+                    perfEntries.joinToString("\n") { formatPerfEntry(it) }
+                },
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Ink.copy(alpha = 0.8f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .heightIn(max = 220.dp),
             )
         }
 
@@ -750,6 +819,19 @@ private fun ActionChip(
 private fun formatMs(ms: Long): String {
     val safe = ms.coerceAtLeast(0L)
     return String.format(Locale.US, "%d:%02d.%d", safe / 60_000L, (safe / 1_000L) % 60L, (safe % 1_000L) / 100L)
+}
+
+/** One diagnostics line: `时间 · 工程 · 后端 · fps · 掉帧 · 导出 · 内存`. */
+private fun formatPerfEntry(entry: com.mymd.app.debug.PerfEntry): String {
+    val time = java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+        .format(java.util.Date(entry.ts))
+    val export = if (entry.exportMs > 0L) {
+        "${entry.exportEncoder} ${entry.exportMs} ms"
+    } else {
+        "—"
+    }
+    return "$time · ${entry.project} · ${entry.previewBackend} · " +
+        "${entry.fpsAvg} fps · 掉帧 ${entry.droppedFrames} · $export · ${entry.memoryMb} MB"
 }
 
 /**

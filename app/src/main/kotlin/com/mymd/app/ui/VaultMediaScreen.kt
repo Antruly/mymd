@@ -199,6 +199,15 @@ private fun MediaPage(
             onPositionChanged = onPositionChanged,
         )
         entry.isVideo -> VideoPlaceholder(entry = entry, index = index, total = total)
+        entry.isAudio && current -> VaultAudioPage(
+            entry = entry,
+            index = index,
+            total = total,
+            store = store,
+            startPositionMs = startPositionMs,
+            onPositionChanged = onPositionChanged,
+        )
+        entry.isAudio -> AudioPlaceholder(entry = entry, index = index, total = total)
         else -> VaultPhotoPage(
             entry = entry,
             index = index,
@@ -247,6 +256,51 @@ private fun VaultVideoPage(
 /** Neighbor video pages: no player, just a locked tile naming the entry. */
 @Composable
 private fun VideoPlaceholder(entry: VaultEntry, index: Int, total: Int) {
+    LockedMediaPage(alias = entry.alias, tint = Palette.Video, index = index, total = total)
+}
+
+/** Encrypted audio plays through the vault DataSource, same as video. */
+@OptIn(UnstableApi::class)
+@Composable
+private fun VaultAudioPage(
+    entry: VaultEntry,
+    index: Int,
+    total: Int,
+    store: VaultStore,
+    startPositionMs: Long,
+    onPositionChanged: (Long) -> Unit,
+) {
+    PlaybackScreen(
+        title = entry.alias,
+        subtitleBytes = entry.sizeBytes,
+        isAudio = true,
+        durationHintMs = entry.durationMs,
+        extractItem = null,
+        createPlayer = { context ->
+            val blob = store.blobFor(entry)
+            val factory = VaultDataSourceFactory(blob) { store.session?.kek }
+            val source = ProgressiveMediaSource.Factory(factory)
+                .createMediaSource(ExoMediaItem.fromUri(Uri.fromFile(blob)))
+            ExoPlayer.Builder(context).build().apply {
+                setMediaSource(source)
+                prepare()
+                playWhenReady = true
+            }
+        },
+        counter = "${index + 1} / $total",
+        startPositionMs = startPositionMs,
+        onPositionChanged = onPositionChanged,
+    )
+}
+
+/** Neighbor audio pages: no player, just a locked tile naming the entry. */
+@Composable
+private fun AudioPlaceholder(entry: VaultEntry, index: Int, total: Int) {
+    LockedMediaPage(alias = entry.alias, tint = Palette.Audio, index = index, total = total)
+}
+
+@Composable
+private fun LockedMediaPage(alias: String, tint: Color, index: Int, total: Int) {
     Box(
         Modifier
             .fillMaxSize()
@@ -259,12 +313,12 @@ private fun VideoPlaceholder(entry: VaultEntry, index: Int, total: Int) {
             Icon(
                 imageVector = Icons.Filled.Lock,
                 contentDescription = null,
-                tint = Palette.Video.copy(alpha = 0.7f),
+                tint = tint.copy(alpha = 0.7f),
                 modifier = Modifier.size(40.dp),
             )
             Spacer(Modifier.height(10.dp))
             Text(
-                text = entry.alias,
+                text = alias,
                 color = Color.White.copy(alpha = 0.85f),
                 style = MaterialTheme.typography.bodyLarge,
                 maxLines = 1,
@@ -273,7 +327,7 @@ private fun VideoPlaceholder(entry: VaultEntry, index: Int, total: Int) {
             )
         }
         MediaTopBar(
-            alias = entry.alias,
+            alias = alias,
             counter = "${index + 1} / $total",
             modifier = Modifier.align(Alignment.TopCenter),
         )

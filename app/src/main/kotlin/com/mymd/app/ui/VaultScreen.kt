@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -122,6 +123,10 @@ import com.mymd.app.crypto.WrongCredentialsException
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.VaultBackup
+import com.mymd.app.data.VaultImportItem
+import com.mymd.app.data.VaultImportProgress
+import com.mymd.app.data.VaultImportRules
+import com.mymd.app.data.VaultImportStatus
 import com.mymd.app.data.VaultStore
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.VaultEntry
@@ -157,6 +162,14 @@ private const val FAIL_LOCK_MILLIS = 5_000L
 private const val THUMB_MAX_PX = 256
 private const val THUMB_CACHE_SIZE = 24
 private const val THUMB_MAX_BYTES = 64L * 1024L * 1024L
+
+/** Photo picker cap for one 加密导入 batch (issue #34). */
+private const val MAX_ALBUM_PICKS = 10
+private const val COPY_BUFFER_SIZE = 64 * 1024
+
+/** SAF filter for 从文件. */
+private val VAULT_FILE_MIME_TYPES =
+    arrayOf("video/*", "image/*", "audio/*")
 
 /** `MyMD-密钥-<yyyyMMdd-HHmmss>.mymdkey`; never includes key material. */
 internal fun keyExportFileName(): String {
@@ -347,6 +360,12 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     var pendingBackup by remember { mutableStateOf<File?>(null) }
     var progressState by remember { mutableStateOf<VaultProgress?>(null) }
     var progressJob by remember { mutableStateOf<Job?>(null) }
+    // Per-file queue shown by the 加密导入 progress sheet (issue #34).
+    var importQueue by remember { mutableStateOf<List<VaultImportItem>>(emptyList()) }
+    var importStartedAt by remember { mutableStateOf(0L) }
+    var importProgress by remember { mutableStateOf<VaultImportProgress?>(null) }
+    // Set by the sheet's cancel, polled between files so the current one finishes.
+    var importCancel by remember { mutableStateOf(false) }
 
     // A SAF picker or share chooser pauses our activity; do not treat that as
     // "left the page" while it is in front.
@@ -495,26 +514,93 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
         }
     }
 
+    // Photo-picker originals can only be deleted after a system consent dialog,
+    // so the batch outcome is parked here for the denial toast.
+    val deleteConsentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        awaitingPicker = false
+        val batch = pendingConsentOutcome
+        val granted = result.resultCode == android.app.Activity.RESULT_OK
+        pendingConsentOutcome = null
+        if (granted) {
+            // The system deletes the approved items itself.
+            scope.launch { snackbarHostState.showSnackbar("已删除原文件") }
+        } else if (batch != null && VaultImportRules.originalsKept(batch.deleteRequested, false)) {
+            scope.launch { snackbarHostState.showSnackbar(VaultImportRules.ORIGINAL_KEPT) }
+        }
+    }
+
+    fun startImportPicked(uris: List<Uri>, fromPhotoPicker: Boolean) {
+        if (uris.isEmpty()) return
+        val folderId = currentFolderId
+        val removeSources = deleteOriginal
+        importCancel = false
+        importQueue = uris.map { uri -> describeImportUri(context, uri, fromPhotoPicker) }
+        importStartedAt = System.currentTimeMillis()
+        importProgress = VaultImportRules.progress(importQueue, 0L)
+        scope.launch {
+            // runVaultImport hops to IO for each file; UI state updates here.
+            val outcome = runVaultImport(
+                context = context,
+                uris = uris,
+                fromPhotoPicker = fromPhotoPicker,
+                store = store,
+                folderId = folderId,
+                deleteOriginal = removeSources,
+                isCancelled = { importCancel },
+                onState = { index, item ->
+                    importQueue = importQueue.toMutableList().also { it[index] = item }
+                    importProgress = VaultImportRules.progress(
+                        importQueue,
+                        System.currentTimeMillis() - importStartedAt,
+                    )
+                },
+                onFileProgress = { value ->
+                    val index = importQueue.indexOfFirst {
+                        it.status == VaultImportStatus.ENCRYPTING
+                    }
+                    if (index >= 0) {
+                        importQueue = importQueue.toMutableList().also {
+                            it[index] = it[index].copy(progress = value)
+                        }
+                        importProgress = VaultImportRules.progress(
+                            importQueue,
+                            System.currentTimeMillis() - importStartedAt,
+                        )
+                    }
+                },
+            )
+            applyImportOutcome(outcome)
+            importProgress = null
+            importQueue = emptyList()
+            // Photo-picker originals need one MediaStore consent prompt.
+            val consent = outcome.consentUris.mapNotNull { mediaStoreUriOf(context, it) }
+            if (consent.isNotEmpty()) {
+                awaitingPicker = true
+                requestDeleteConsent(context, deleteConsentLauncher, consent, outcome) {
+                    awaitingPicker = false
+                    scope.launch { snackbarHostState.showSnackbar(VaultImportRules.ORIGINAL_KEPT) }
+                }
+            } else if (outcome.consentUris.isNotEmpty()) {
+                // Picker URIs on a platform without consent support: keep them.
+                snackbarHostState.showSnackbar(VaultImportRules.ORIGINAL_KEPT)
+            }
+        }
+    }
+
+    val albumLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(MAX_ALBUM_PICKS),
+    ) { uris ->
+        awaitingPicker = false
+        startImportPicked(uris, fromPhotoPicker = true)
+    }
+
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         awaitingPicker = false
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val folderId = currentFolderId
-        val removeSources = deleteOriginal
-        launchProgress("正在加密 0/${uris.size}", "正在加密") {
-            val outcome = importFromUris(
-                context = context,
-                uris = uris,
-                store = store,
-                folderId = folderId,
-                deleteOriginal = removeSources,
-                onProgress = { done, total, fraction ->
-                    progressState = VaultProgress("正在加密", fraction, "正在加密 $done/$total")
-                },
-            )
-            withContext(Dispatchers.Main) { applyImportOutcome(outcome) }
-        }
+        startImportPicked(uris, fromPhotoPicker = false)
     }
 
     val backupSaveLauncher = rememberLauncherForActivityResult(
@@ -701,8 +787,16 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
         exportToChosen(entry, uri)
     }
 
-    fun openLibraryPicker() {
-        librarySelection = emptySet()
+    fun openAlbumPicker() {
+        awaitingPicker = true
+        albumLauncher.launch(
+            androidx.activity.result.PickVisualMediaRequest(
+                ActivityResultContracts.PickVisualMedia.ImageAndVideo,
+            ),
+        )
+    }
+
+    fun openLibraryPicker() {        librarySelection = emptySet()
         libraryPickerOpen = true
         if (libraryLoading) return
         scope.launch {
@@ -1166,10 +1260,14 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
         ImportSourceSheet(
             deleteOriginal = deleteOriginal,
             onToggleDeleteOriginal = { deleteOriginal = it },
+            onAlbum = {
+                importSourceOpen = false
+                openAlbumPicker()
+            },
             onFiles = {
                 importSourceOpen = false
                 awaitingPicker = true
-                importLauncher.launch(arrayOf("video/*", "image/*"))
+                importLauncher.launch(VAULT_FILE_MIME_TYPES)
             },
             onLibrary = {
                 importSourceOpen = false
@@ -1237,6 +1335,14 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                 progressJob = null
                 progressState = null
             },
+        )
+    }
+
+    importProgress?.let { progress ->
+        VaultImportProgressDialog(
+            items = importQueue,
+            progress = progress,
+            onCancel = { importCancel = true },
         )
     }
 }
@@ -1911,7 +2017,11 @@ private fun VaultCard(
     onExtractAudio: (() -> Unit)? = null,
     onExtractSilentVideo: (() -> Unit)? = null,
 ) {
-    val tint = if (entry.isVideo) Palette.Video else Palette.Photo
+    val tint = when {
+        entry.isVideo -> Palette.Video
+        entry.isAudio -> Palette.Audio
+        else -> Palette.Photo
+    }
     var menuOpen by remember(entry.blobName) { mutableStateOf(false) }
     var thumbnail by remember(entry.blobName) {
         mutableStateOf(thumbnails.get(entry.blobName))
@@ -2183,6 +2293,7 @@ private fun VaultEditSheet(
 private fun ImportSourceSheet(
     deleteOriginal: Boolean,
     onToggleDeleteOriginal: (Boolean) -> Unit,
+    onAlbum: () -> Unit,
     onFiles: () -> Unit,
     onLibrary: () -> Unit,
     onDismiss: () -> Unit,
@@ -2203,9 +2314,16 @@ private fun ImportSourceSheet(
                 )
                 Spacer(Modifier.height(14.dp))
                 SourceOption(
+                    icon = Icons.Filled.PhotoLibrary,
+                    title = "从相册",
+                    subtitle = "系统照片选择器 · 最多 10 项图片与视频",
+                    onClick = onAlbum,
+                )
+                Spacer(Modifier.height(10.dp))
+                SourceOption(
                     icon = Icons.Filled.FolderOpen,
-                    title = "从手机文件选择",
-                    subtitle = "系统文件选择器，可多选视频与图片",
+                    title = "从文件",
+                    subtitle = "系统文件选择器，视频 / 图片 / 音频",
                     onClick = onFiles,
                 )
                 Spacer(Modifier.height(10.dp))
@@ -2801,6 +2919,132 @@ private fun VaultProgressDialog(state: VaultProgress, onCancel: () -> Unit) {
     }
 }
 
+/**
+ * Queued 加密导入 progress (issue #34): overall bar plus `正在加密 2/5 · 3.4 MB/s`
+ * and one row per file. Cancel lets the current file finish.
+ */
+@Composable
+private fun VaultImportProgressDialog(
+    items: List<VaultImportItem>,
+    progress: VaultImportProgress,
+    onCancel: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = { },
+        properties = DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = Palette.Surface,
+            border = BorderStroke(1.dp, Palette.Line),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+            ) {
+                Text(
+                    text = "正在加密",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Palette.Ink,
+                )
+                Spacer(Modifier.height(12.dp))
+                LinearProgressIndicator(
+                    progress = { progress.fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = Palette.Accent,
+                    trackColor = Palette.Line,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = progress.label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(items.size) { index ->
+                        ImportQueueRow(item = items[index])
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onCancel) {
+                        Text("取消", color = Palette.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportQueueRow(item: VaultImportItem) {
+    val tint = when {
+        item.isVideo -> Palette.Video
+        item.isAudio -> Palette.Audio
+        else -> Palette.Photo
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(30.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(tint.copy(alpha = 0.7f)),
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = importRowStatus(item),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (item.status == VaultImportStatus.FAILED) Palette.Danger else Palette.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "${(item.progress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+    }
+}
+
+private fun importRowStatus(item: VaultImportItem): String = when (item.status) {
+    VaultImportStatus.QUEUED -> "排队中"
+    VaultImportStatus.ENCRYPTING -> "正在加密 · ${formatSize(item.sizeBytes)}"
+    VaultImportStatus.DONE -> "已完成 · ${formatSize(item.sizeBytes)}"
+    VaultImportStatus.SKIPPED -> item.reason ?: "已跳过"
+    VaultImportStatus.FAILED -> item.reason ?: "失败"
+}
+
 @Composable
 private fun CreateKeyDialog(exported: Boolean, onExport: () -> Unit, onDismiss: () -> Unit) {
     Dialog(
@@ -2993,7 +3237,8 @@ private class VaultThumbnailCache {
  */
 private suspend fun loadVaultThumbnail(store: VaultStore, entry: VaultEntry): Bitmap? =
     withContext(Dispatchers.IO) {
-        if (entry.sizeBytes > THUMB_MAX_BYTES || store.session == null) {
+        // Audio has no frame: the card keeps its lock glyph.
+        if (entry.isAudio || entry.sizeBytes > THUMB_MAX_BYTES || store.session == null) {
             return@withContext null
         }
         val temp = File(
@@ -3061,14 +3306,52 @@ private class ImportOutcome(
     val added: Int,
     val error: String?,
     val notDeleted: Int = 0,
+    val cancelled: Boolean = false,
+    /** Photo-picker rows that still need a consent request before deletion. */
+    val consentUris: List<Uri> = emptyList(),
+    /** Delete was requested, so a denied consent must toast 原文件已保留. */
+    val deleteRequested: Boolean = false,
 )
 
 private fun importMessage(outcome: ImportOutcome): String = when {
+    outcome.cancelled && outcome.added > 0 -> "已停止，已加密 ${outcome.added} 个文件"
+    outcome.cancelled -> "已停止，没有加密文件"
     outcome.added > 0 && outcome.notDeleted > 0 ->
         "已加密 ${outcome.added} 个文件，${outcome.notDeleted} 个原文件未能删除"
     outcome.added > 0 -> "已加密 ${outcome.added} 个文件"
     outcome.error != null -> outcome.error
     else -> "没有可加密的文件"
+}
+
+/**
+ * One picker batch awaiting its MediaStore consent answer. Only the import
+ * coroutine (main thread) and the consent callback touch it.
+ */
+private var pendingConsentOutcome: ImportOutcome? = null
+
+/** Asks the system to delete [ids]; a denial means the originals stay. */
+private fun requestDeleteConsent(
+    context: Context,
+    launcher: androidx.activity.result.ActivityResultLauncher<
+        androidx.activity.result.IntentSenderRequest,
+    >,
+    uris: List<Uri>,
+    outcome: ImportOutcome,
+    onUnavailable: () -> Unit,
+) {
+    pendingConsentOutcome = outcome
+    val request = runCatching {
+        MediaStore.createDeleteRequest(context.contentResolver, uris)
+    }.getOrNull()
+    if (request == null) {
+        // No consent UI available: keep the originals and say so.
+        pendingConsentOutcome = null
+        onUnavailable()
+        return
+    }
+    launcher.launch(
+        androidx.activity.result.IntentSenderRequest.Builder(request.intentSender).build(),
+    )
 }
 
 /** Reads a SAF document as UTF-8 text, or null if it cannot be read. */
@@ -3091,85 +3374,198 @@ private fun displayNameOf(context: Context, uri: Uri): String? = runCatching {
         }
 }.getOrNull()?.takeIf { it.isNotBlank() }
 
-/** Best-effort delete of the picked document after a successful encrypt. */
+/** Reported size for an import URI; -1 when the provider does not say. */
+private fun sizeOf(context: Context, uri: Uri): Long = runCatching {
+    context.contentResolver
+        .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+        ?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val column = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (column >= 0 && !cursor.isNull(column)) cursor.getLong(column) else -1L
+            } else {
+                -1L
+            }
+        } ?: -1L
+}.getOrDefault(-1L)
+
+/** MediaStore URI behind a photo-picker URI; null when it cannot be resolved. */
+private fun mediaStoreUriOf(context: Context, uri: Uri): Uri? {
+    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return null
+    return runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
+}
+
+/** Best-effort delete of a SAF document after a successful encrypt. */
 private fun deleteSafDocument(context: Context, uri: Uri): Boolean = runCatching {
     DocumentsContract.deleteDocument(context.contentResolver, uri)
 }.getOrDefault(false)
 
-private val VIDEO_EXTENSIONS = setOf(
-    "mp4", "mkv", "mov", "webm", "m4v", "avi", "3gp", "ts",
-)
-
-private fun isVideoName(name: String?): Boolean =
-    name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) in VIDEO_EXTENSIONS
+/** Queue row for one picked URI; the name is only used in memory. */
+private fun describeImportUri(
+    context: Context,
+    uri: Uri,
+    fromPhotoPicker: Boolean,
+): VaultImportItem {
+    val mime = context.contentResolver.getType(uri)
+    val name = displayNameOf(context, uri)
+    return VaultImportItem(
+        name = name ?: uri.lastPathSegment ?: "文件",
+        sizeBytes = sizeOf(context, uri),
+        isVideo = VaultImportRules.isVideo(mime, name),
+        isAudio = VaultImportRules.isAudio(mime, name),
+        // Only picker URIs need (and can obtain) a system delete consent.
+        needsDeleteConsent = fromPhotoPicker,
+    )
+}
 
 /**
- * Copies each SAF URI into a scratch file under [AppDirs.work], encrypts it,
- * then deletes the scratch and — only after the entry is committed — the
- * source document when requested. Runs on IO. Source names reach only the
- * encrypted metadata, never the index or logs.
+ * Queued import shared by the photo picker and SAF files (issue #34). Each URI
+ * is copied into a scratch file under [AppDirs.work], encrypted through the one
+ * [VaultStore.add] path, then the scratch — and, once the entry is committed,
+ * the source document — are removed. Runs on IO; [onUpdate] reports each row.
+ *
+ * Cancellation is cooperative: after [isCancelled] flips, the current file
+ * still completes, finished entries stay, untouched ones are never read. A
+ * photo-picker delete needs MediaStore consent; that is asked once after the
+ * batch (see the caller) so a denied request means the originals are kept.
  */
-private suspend fun importFromUris(
+private suspend fun runVaultImport(
     context: Context,
     uris: List<Uri>,
+    fromPhotoPicker: Boolean,
     store: VaultStore,
     folderId: String?,
     deleteOriginal: Boolean,
-    onProgress: (done: Int, total: Int, fraction: Float) -> Unit,
+    isCancelled: () -> Boolean,
+    onState: (index: Int, item: VaultImportItem) -> Unit,
+    onFileProgress: (Float) -> Unit,
 ): ImportOutcome {
     AppDirs.ensure()
     var added = 0
     var lastError: String? = null
     var notDeleted = 0
+    var cancelled = false
+    // Photo-picker deletions are deferred into one consent request at the end.
+    val toRequestDelete = ArrayList<Uri>()
     for ((index, uri) in uris.withIndex()) {
-        currentCoroutineContext().ensureActive()
-        val mime = context.contentResolver.getType(uri).orEmpty()
-        val originalName = displayNameOf(context, uri)
-        val isVideo = mime.startsWith("video/") ||
-            (mime.isEmpty() && isVideoName(originalName))
-        val extension = originalName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)
-            ?.takeIf { it.isNotEmpty() && it.length <= 8 }
-            ?: if (isVideo) "mp4" else "jpg"
+        if (isCancelled()) {
+            cancelled = true
+            break
+        }
+        var item = withContext(Dispatchers.IO) { describeImportUri(context, uri, fromPhotoPicker) }
+        val rejection = VaultImportRules.rejection(
+            mime = context.contentResolver.getType(uri),
+            name = item.name,
+            sizeBytes = item.sizeBytes,
+        )
+        if (rejection != null) {
+            item = item.copy(status = VaultImportStatus.SKIPPED, reason = rejection)
+            lastError = rejection
+            onState(index, item)
+            continue
+        }
+        item = item.copy(status = VaultImportStatus.ENCRYPTING, progress = 0f)
+        onState(index, item)
+        val extension = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            .takeIf { it.isNotEmpty() && it.length <= 8 && it.all { c -> c.isLetterOrDigit() } }
+            ?: when {
+                item.isVideo -> "mp4"
+                item.isAudio -> "m4a"
+                else -> "jpg"
+            }
         val scratch = File(
             AppDirs.work,
             "vault_import_${UUID.randomUUID().toString().replace("-", "")}.$extension",
         )
-        try {
-            val input = context.contentResolver.openInputStream(uri)
-            if (input == null) {
-                lastError = "有文件无法读取"
-            } else {
-                input.use { source ->
-                    scratch.outputStream().use { output -> source.copyTo(output) }
-                }
-                store.add(
-                    source = scratch,
-                    isVideo = isVideo,
-                    folderId = folderId,
-                    displayName = originalName,
-                    originDir = AppDirs.originDirOf(scratch),
-                    onProgress = { value ->
-                        val fraction =
-                            (index + value.coerceIn(0f, 1f)) / uris.size.toFloat()
-                        onProgress(index + 1, uris.size, fraction)
-                    },
-                )
-                added += 1
-                if (deleteOriginal && !deleteSafDocument(context, uri)) {
-                    notDeleted += 1
+        val failure = try {
+            withContext(Dispatchers.IO) {
+                try {
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: throw java.io.IOException(VaultImportRules.REASON_UNREADABLE)
+                    input.use { source ->
+                        scratch.outputStream().use { output ->
+                            copyWithProgress(source, output, item.sizeBytes, item.isAudio) { fraction ->
+                                onFileProgress(fraction)
+                            }
+                        }
+                    }
+                    store.add(
+                        source = scratch,
+                        isVideo = item.isVideo,
+                        isAudio = item.isAudio,
+                        folderId = folderId,
+                        displayName = item.name,
+                        originDir = AppDirs.originDirOf(scratch),
+                        onProgress = { value -> onFileProgress(value.coerceIn(0f, 1f)) },
+                    )
+                    null
+                } catch (t: Throwable) {
+                    t
+                } finally {
+                    scratch.delete()
                 }
             }
         } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            lastError = "加密失败，请重试"
-        } finally {
             scratch.delete()
+            throw e
         }
-        onProgress(index + 1, uris.size, (index + 1f) / uris.size.toFloat())
+        if (failure == null) {
+            added += 1
+            item = item.copy(status = VaultImportStatus.DONE, progress = 1f)
+            onState(index, item)
+            if (deleteOriginal) {
+                if (fromPhotoPicker) {
+                    if (item.needsDeleteConsent) toRequestDelete += uri
+                } else if (!deleteSafDocument(context, uri)) {
+                    notDeleted += 1
+                }
+            }
+        } else {
+            val reason = when (failure) {
+                is IllegalArgumentException -> failure.message ?: VaultImportRules.REASON_ENCRYPT
+                is java.io.IOException -> VaultImportRules.REASON_UNREADABLE
+                else -> VaultImportRules.REASON_ENCRYPT
+            }
+            item = item.copy(status = VaultImportStatus.FAILED, reason = reason)
+            lastError = reason
+            onState(index, item)
+        }
     }
-    return ImportOutcome(added, lastError, notDeleted)
+    return ImportOutcome(
+        added = added,
+        error = lastError.takeIf { added == 0 && !cancelled },
+        notDeleted = notDeleted,
+        cancelled = cancelled,
+        consentUris = toRequestDelete.toList(),
+        deleteRequested = deleteOriginal && added > 0,
+    )
 }
+
+/**
+ * Copies [source] into [output] with progress. [sizeBytes] is the provider's
+ * reported size (-1 when unknown) for the progress fraction; the audio cap is
+ * enforced on the bytes actually streamed either way.
+ */
+private fun copyWithProgress(
+    source: java.io.InputStream,
+    output: java.io.OutputStream,
+    sizeBytes: Long,
+    isAudio: Boolean,
+    onProgress: (Float) -> Unit,
+) {
+    val buffer = ByteArray(COPY_BUFFER_SIZE)
+    var total = 0L
+    while (true) {
+        val read = source.read(buffer)
+        if (read < 0) break
+        total += read
+        if (isAudio && total > VaultImportRules.AUDIO_MAX_BYTES) {
+            throw IllegalArgumentException(VaultImportRules.REASON_AUDIO_SIZE)
+        }
+        output.write(buffer, 0, read)
+        if (sizeBytes > 0L) onProgress((total.toFloat() / sizeBytes).coerceIn(0f, 1f))
+    }
+}
+
 
 /**
  * Encrypts items that already live in the app's media dirs, then deletes the
@@ -3192,6 +3588,7 @@ private suspend fun importFromLibrary(
             store.add(
                 source = item.file,
                 isVideo = item.isVideo,
+                isAudio = item.kind == com.mymd.app.model.MediaKind.AUDIO,
                 folderId = folderId,
                 displayName = item.name,
                 originDir = AppDirs.originDirOf(item.file),

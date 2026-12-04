@@ -95,9 +95,10 @@ private enum class MaterialSort(val label: String) {
     SIZE("大小"),
 }
 
-private enum class VaultFilter(val label: String, val video: Boolean) {
+private enum class VaultFilter(val label: String, val video: Boolean, val audio: Boolean = false) {
     VIDEO("视频", true),
     PHOTO("照片", false),
+    AUDIO("音频", false, audio = true),
 }
 
 /**
@@ -240,7 +241,7 @@ fun MaterialSheet(
     }
 
     val vaultFiltered = remember(vaultEntries, vaultFilter) {
-        vaultEntries.filter { it.isVideo == vaultFilter.video }
+        vaultEntries.filter { it.isVideo == vaultFilter.video && it.isAudio == vaultFilter.audio }
     }
     val chosenVault = remember(vaultEntries, vaultSelected) {
         vaultEntries.filter { it.blobName in vaultSelected }
@@ -422,10 +423,10 @@ fun MaterialSheet(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (vaultFilter == VaultFilter.VIDEO) {
-                                    "保险箱里没有视频素材"
-                                } else {
-                                    "保险箱里没有照片素材"
+                                text = when (vaultFilter) {
+                                    VaultFilter.VIDEO -> "保险箱里没有视频素材"
+                                    VaultFilter.AUDIO -> "保险箱里没有音频素材"
+                                    VaultFilter.PHOTO -> "保险箱里没有照片素材"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Palette.Muted,

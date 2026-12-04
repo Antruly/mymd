@@ -136,6 +136,7 @@ class VaultStore(private val context: Context) {
                         put("size", entry.sizeBytes)
                         put("durationMs", entry.durationMs)
                         put("isVideo", entry.isVideo)
+                        put("isAudio", entry.isAudio)
                         put("addedAt", entry.addedAt)
                         put("trashedAt", entry.trashedAt ?: JSONObject.NULL)
                         // Only written when known, so older indexes and
@@ -175,6 +176,7 @@ class VaultStore(private val context: Context) {
                     sizeBytes = objectValue.optLong("size", 0L),
                     durationMs = objectValue.optLong("durationMs", 0L),
                     isVideo = objectValue.optBoolean("isVideo", false),
+                    isAudio = objectValue.optBoolean("isAudio", false),
                     addedAt = objectValue.optLong("addedAt", 0L),
                     folderId = folderId,
                     trashedAt = objectValue.optLong("trashedAt", 0L).takeIf { it > 0L },
@@ -460,13 +462,22 @@ class VaultStore(private val context: Context) {
                         if (mime.startsWith("application/octet-stream")) null
                         else {
                             val video = mime.startsWith("video/")
-                            val count = index.entries.count { it.isVideo == video } + recovered.count { it.isVideo == video } + 1
+                            val audio = mime.startsWith("audio/")
+                            val kindLabel = when {
+                                video -> "保险箱视频"
+                                audio -> "保险箱音频"
+                                else -> "保险箱照片"
+                            }
+                            val count = index.entries.count {
+                                it.isVideo == video && it.isAudio == audio
+                            } + recovered.count { it.isVideo == video && it.isAudio == audio } + 1
                             VaultEntry(
                                 blobName = name,
-                                alias = "%s %02d".format(if (video) "保险箱视频" else "保险箱照片", count),
+                                alias = "%s %02d".format(kindLabel, count),
                                 sizeBytes = r.plainSize,
                                 durationMs = 0L,
                                 isVideo = video,
+                                isAudio = audio,
                                 addedAt = System.currentTimeMillis(),
                                 folderId = null,
                             )
@@ -501,6 +512,7 @@ class VaultStore(private val context: Context) {
         folderId: String? = null,
         displayName: String? = null,
         originDir: String? = null,
+        isAudio: Boolean = false,
         onProgress: (Float) -> Unit,
     ): VaultEntry = withContext(Dispatchers.IO) {
         val currentSession = sessionState ?: throw IllegalStateException("vault is locked")
@@ -516,7 +528,7 @@ class VaultStore(private val context: Context) {
             val blob = newBlobFile(master)
             val meta = Meta(
                 name = displayName?.takeIf { it.isNotBlank() } ?: source.name,
-                mime = mimeFor(source.name, isVideo),
+                mime = mimeFor(source.name, isVideo, isAudio),
                 addedAt = addedAt,
             )
             try {
@@ -541,10 +553,11 @@ class VaultStore(private val context: Context) {
 
             val candidate = VaultEntry(
                 blobName = blob.name,
-                alias = nextAlias(index.entries, isVideo),
+                alias = nextAlias(index.entries, isVideo, isAudio),
                 sizeBytes = total,
-                durationMs = if (isVideo) mediaRepository.durationMs(source) else 0L,
+                durationMs = if (isVideo || isAudio) mediaRepository.durationMs(source) else 0L,
                 isVideo = isVideo,
+                isAudio = isAudio,
                 addedAt = addedAt,
                 folderId = folder,
                 originDir = normalizeOriginDir(originDir),
@@ -627,7 +640,7 @@ class VaultStore(private val context: Context) {
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
             throw java.io.IOException("could not create ${dir.absolutePath}")
         }
-        val target = uniqueFile(dir, safeExportName(entry.alias.ifBlank { meta }, entry.isVideo))
+        val target = uniqueFile(dir, safeExportName(entry.alias.ifBlank { meta }, entry.isVideo, entry.isAudio))
         try {
             decryptTo(entry, target)
             // Out of the vault for good: unlike the delete action, move-out
@@ -647,8 +660,8 @@ class VaultStore(private val context: Context) {
      */
     suspend fun exportTo(entry: VaultEntry, treeUri: Uri): Uri = withContext(Dispatchers.IO) {
         AppDirs.ensure()
-        val name = safeExportName(entry.alias.ifBlank { readMeta(entry).name }, entry.isVideo)
-        val mime = mimeFor(name, entry.isVideo)
+        val name = safeExportName(entry.alias.ifBlank { readMeta(entry).name }, entry.isVideo, entry.isAudio)
+        val mime = mimeFor(name, entry.isVideo, entry.isAudio)
         val temp = File(AppDirs.work, "export-${UUID.randomUUID()}.tmp")
         try {
             decryptTo(entry, temp)
@@ -824,9 +837,13 @@ class VaultStore(private val context: Context) {
      */
     suspend fun moveOut(entry: VaultEntry): File = withContext(Dispatchers.IO) {
         val meta = readMeta(entry)
-        val dir = if (entry.isVideo) AppDirs.videos else AppDirs.photos
+        val dir = when {
+            entry.isVideo -> AppDirs.videos
+            entry.isAudio -> AppDirs.audio
+            else -> AppDirs.photos
+        }
         AppDirs.ensure()
-        val target = uniqueFile(dir, safeExportName(meta.name, entry.isVideo))
+        val target = uniqueFile(dir, safeExportName(meta.name, entry.isVideo, entry.isAudio))
         try {
             decryptTo(entry, target)
             deleteEntry(entry)
@@ -1497,14 +1514,21 @@ class VaultStore(private val context: Context) {
      * directory. Falls back to a generic name when the metadata is empty or
      * has no usable extension.
      */
-    private fun safeExportName(rawName: String, isVideo: Boolean): String {
-        val fallbackExt = if (isVideo) "mp4" else "jpg"
+    private fun safeExportName(rawName: String, isVideo: Boolean, isAudio: Boolean = false): String {
+        val fallbackExt = when {
+            isVideo -> "mp4"
+            isAudio -> "m4a"
+            else -> "jpg"
+        }
         val cleaned = rawName
             .substringAfterLast('/')
             .substringAfterLast('\\')
             .replace(Regex("""[\u0000-\u001F<>:"/\\|?*]"""), "_")
             .trim()
             .trimStart('.')
+        // Audio aliases come from nextAlias ("保险箱音频 01") and have no
+        // extension; give them the fallback rather than inventing ".jpg".
+        if (isAudio && cleaned.lastIndexOf('.') <= 0) return "$cleaned.$fallbackExt"
         val base = cleaned.ifEmpty { "MyMD-${System.currentTimeMillis()}.$fallbackExt" }
         val dot = base.lastIndexOf('.')
         val extension = if (dot > 0) base.substring(dot + 1) else ""
@@ -1540,14 +1564,20 @@ class VaultStore(private val context: Context) {
         return sb.toString()
     }
 
-    /** `保险箱视频 01` / `保险箱照片 02`: count of that kind + 1, bumped if taken. */
-    private fun nextAlias(index: List<VaultEntry>, isVideo: Boolean): String {
-        val prefix = if (isVideo) "保险箱视频 " else "保险箱照片 "
+    /** `保险箱视频 01` / `保险箱照片 02` / `保险箱音频 03`: count of that kind + 1. */
+    private fun nextAlias(index: List<VaultEntry>, isVideo: Boolean, isAudio: Boolean = false): String {
+        val prefix = when {
+            isVideo -> "保险箱视频 "
+            isAudio -> "保险箱音频 "
+            else -> "保险箱照片 "
+        }
+        fun sameKind(entry: VaultEntry) =
+            entry.isVideo == isVideo && entry.isAudio == isAudio
         val taken = index.asSequence()
-            .filter { it.isVideo == isVideo }
+            .filter(::sameKind)
             .map { it.alias }
             .toSet()
-        var number = index.count { it.isVideo == isVideo } + 1
+        var number = index.count(::sameKind) + 1
         while (true) {
             val alias = prefix + String.format(Locale.ROOT, "%02d", number)
             if (alias !in taken) return alias
@@ -1555,12 +1585,16 @@ class VaultStore(private val context: Context) {
         }
     }
 
-    private fun mimeFor(name: String, isVideo: Boolean): String {
+    private fun mimeFor(name: String, isVideo: Boolean, isAudio: Boolean = false): String {
         val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (extension.isNotEmpty()) {
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)?.let { return it }
         }
-        return if (isVideo) "video/*" else "image/*"
+        return when {
+            isVideo -> "video/*"
+            isAudio -> "audio/*"
+            else -> "image/*"
+        }
     }
 
     /** Reports bytes consumed as a fraction of [total]. */

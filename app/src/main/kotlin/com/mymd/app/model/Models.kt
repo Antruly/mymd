@@ -13,6 +13,8 @@ data class VaultFolder(val id: String, val name: String)
 data class VaultEntry(
     val blobName: String, val alias: String, val sizeBytes: Long,
     val durationMs: Long, val isVideo: Boolean, val addedAt: Long,
+    /** Encrypted audio plays in the audio player and has no thumbnail. */
+    val isAudio: Boolean = false,
     val folderId: String? = null,
     val trashedAt: Long? = null,
     /**

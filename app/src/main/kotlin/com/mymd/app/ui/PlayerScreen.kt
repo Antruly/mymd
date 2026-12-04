@@ -190,7 +190,7 @@ fun VaultPlayerScreen(entry: VaultEntry, vaultStore: VaultStore) {
     PlaybackScreen(
         title = entry.alias,
         subtitleBytes = entry.sizeBytes,
-        isAudio = !entry.isVideo,
+        isAudio = entry.isAudio || !entry.isVideo,
         durationHintMs = entry.durationMs,
         extractItem = null,
         createPlayer = { context ->

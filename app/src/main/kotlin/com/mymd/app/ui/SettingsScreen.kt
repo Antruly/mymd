@@ -261,7 +261,9 @@ fun SettingsScreen(
 
     if (hiddenMenu) {
         HiddenMenuDialog(
-            showVault = !vaultHidden,
+            // The 7-tap menu exists precisely so a hidden vault stays reachable;
+            // hiding the entry must not hide it from this dialog too.
+            showVault = true,
             onVault = {
                 hiddenMenu = false
                 state.go(Screen.Vault)

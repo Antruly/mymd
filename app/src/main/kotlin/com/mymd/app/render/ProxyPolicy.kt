@@ -7,14 +7,23 @@ import kotlin.math.roundToInt
 /**
  * Pure rules for 540p preview proxies (issue #22, EDITOR-SPEC §1.3).
  *
- * A source gets a proxy when it is longer than [LONG_SOURCE_MS] or its picture
- * is above 1080p on either edge. The rules stay free of Android imports so they
- * run in `testDebugUnitTest`.
+ * A source gets a proxy when it is longer than [LONG_SOURCE_MS], its picture
+ * is above 1080p on either edge, or the project itself is long enough to need
+ * one ([LONG_PROJECT_MS], issue #22b). The rules stay free of Android imports
+ * so they run in `testDebugUnitTest`.
  */
 object ProxyPolicy {
 
     /** Sources longer than one minute are proxied for scrubbing. */
     const val LONG_SOURCE_MS = 60_000L
+
+    /**
+     * A project at or above the editor's 20-minute warning threshold previews
+     * through proxies even when each individual source is short: 60 back-to-
+     * back 30 s 1080p clips are a 30-minute project, and decoding them at full
+     * resolution drops preview fps and raises strip jank (issue #22b).
+     */
+    const val LONG_PROJECT_MS = 20L * 60L * 1000L
 
     /** 1080p is 1920×1080; anything wider/taller on either axis is "above". */
     const val MAX_LONG_EDGE = 1920
@@ -25,6 +34,20 @@ object ProxyPolicy {
 
     /** ~1.5 Mbps, as specified for the preview proxy. */
     const val PROXY_BITRATE = 1_500_000
+
+    /** True when a long project should preview through proxies (issue #22b). */
+    fun needsProxyForProject(projectDurationMs: Long): Boolean =
+        projectDurationMs >= LONG_PROJECT_MS
+
+    /**
+     * True when a proxy would actually lower the decoded picture: the short
+     * edge is above [PROXY_SHORT_EDGE]. Used for the long-project force rule so
+     * a 540p source is not transcoded into an identical 540p proxy (#22b).
+     */
+    fun proxyWouldShrink(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        return minOf(width, height) > PROXY_SHORT_EDGE
+    }
 
     /** True when [durationMs] or the [width]×[height] picture needs a proxy. */
     fun needsProxy(durationMs: Long, width: Int, height: Int): Boolean {

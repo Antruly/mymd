@@ -1,6 +1,7 @@
 package com.mymd.app.debug
 
 import android.content.Context
+import android.os.Debug
 import org.json.JSONObject
 import java.io.File
 import kotlin.math.roundToInt
@@ -26,6 +27,8 @@ data class PerfEntry(
     val exportEncoder: String,
     /** JVM heap in use, MB. */
     val memoryMb: Int,
+    /** Whole-process PSS (`dumpsys meminfo` total PSS equivalent), MB. */
+    val pssMb: Int = 0,
 ) {
     fun toJsonLine(): String = JSONObject().apply {
         put("ts", ts)
@@ -36,6 +39,7 @@ data class PerfEntry(
         put("export_ms", exportMs)
         put("export_encoder", exportEncoder)
         put("memory_mb", memoryMb)
+        put("pss_mb", pssMb)
     }.toString()
 
     companion object {
@@ -53,6 +57,7 @@ data class PerfEntry(
                 exportMs = json.optLong("export_ms", 0L),
                 exportEncoder = json.optString("export_encoder", ""),
                 memoryMb = json.optInt("memory_mb", 0),
+                pssMb = json.optInt("pss_mb", 0),
             )
         }.getOrNull()
     }
@@ -128,5 +133,16 @@ class PerfLog(
             val used = runtime.totalMemory() - runtime.freeMemory()
             return (used / (1024.0 * 1024.0)).roundToInt()
         }
+
+        /**
+         * Whole-process PSS, MB, using the same figure `dumpsys meminfo`
+         * reports as "TOTAL PSS". Falls back to JVM heap if the platform
+         * refuses the query (issue #22 measurement).
+         */
+        fun processPssMb(): Int = runCatching {
+            val info = Debug.MemoryInfo()
+            Debug.getMemoryInfo(info)
+            (info.totalPss / 1024.0).roundToInt()
+        }.getOrDefault(memoryMb())
     }
 }

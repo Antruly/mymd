@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -66,6 +67,7 @@ import com.mymd.app.model.MediaKind
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.components.GlassCard
+import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
@@ -491,10 +493,16 @@ fun MaterialSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                TextButton(onClick = onAddText) {
+                TextButton(
+                    onClick = onAddText,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("添加文字", color = Palette.Muted)
                 }
-                TextButton(onClick = onAddSticker) {
+                TextButton(
+                    onClick = onAddSticker,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("贴纸", color = Palette.Muted)
                 }
                 Spacer(Modifier.weight(1f))
@@ -529,15 +537,19 @@ private fun MaterialChip(label: String, active: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
+            // 48 dp hit target; chips stay visually compact (SPEC §16).
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.Surface.copy(alpha = 0.6f))
             .border(
-                width = 1.dp,
+                width = if (active) 2.dp else 1.dp,
                 color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
                 shape = shape,
             )
             .clickable(onClick = onClick)
+            .a11yButton(label, selected = active, onTap = onClick)
             .padding(horizontal = 11.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -552,9 +564,11 @@ private fun AddButton(enabled: Boolean, label: String, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(if (enabled) Palette.AccentBrush else androidx.compose.ui.graphics.SolidColor(Palette.Surface))
             .clickable(enabled = enabled, onClick = onClick)
+            .a11yButton(label, enabled = enabled, onTap = onClick)
             .padding(horizontal = 22.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -660,9 +674,21 @@ private fun VaultRow(entry: VaultEntry, selected: Boolean, onClick: () -> Unit) 
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) Palette.Accent.copy(alpha = 0.10f) else androidx.compose.ui.graphics.Color.Transparent)
+            // Selection adds a 2 dp outline (SPEC §16), and TalkBack hears it.
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) Palette.Accent else androidx.compose.ui.graphics.Color.Transparent,
+                shape = RoundedCornerShape(12.dp),
+            )
             .clickable(onClick = onClick)
+            .a11yButton(
+                "保险箱素材 " + entry.alias + (if (selected) "，已选择" else ""),
+                selected = selected,
+                onTap = onClick,
+            )
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -733,9 +759,20 @@ private fun MaterialRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) Palette.Accent.copy(alpha = 0.10f) else androidx.compose.ui.graphics.Color.Transparent)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) Palette.Accent else androidx.compose.ui.graphics.Color.Transparent,
+                shape = RoundedCornerShape(12.dp),
+            )
             .clickable(onClick = onClick)
+            .a11yButton(
+                item.name + (if (selected) "，已选择" else ""),
+                selected = selected,
+                onTap = onClick,
+            )
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

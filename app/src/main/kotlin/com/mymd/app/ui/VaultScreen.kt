@@ -128,6 +128,8 @@ import com.mymd.app.model.VaultEntry
 import com.mymd.app.model.VaultFolder
 import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.GlassCard
+import com.mymd.app.ui.components.a11yButton
+import com.mymd.app.ui.components.a11yLabel
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
@@ -1821,7 +1823,8 @@ private fun FolderCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(18.dp))
-                .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true }),
+                .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
+                .a11yButton("文件夹 " + folder.name + "，$count 个", onTap = onClick),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 16.dp),
@@ -1858,11 +1861,12 @@ private fun FolderCard(
                 }
                 IconButton(
                     onClick = { menuOpen = true },
-                    modifier = Modifier.size(32.dp),
+                    // 48 dp hit area for the small glyph (SPEC §16).
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "文件夹菜单",
+                        contentDescription = "文件夹菜单 · " + folder.name,
                         tint = Palette.Muted,
                         modifier = Modifier.size(18.dp),
                     )
@@ -1929,7 +1933,8 @@ private fun VaultCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(18.dp))
-                .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true }),
+                .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
+                .a11yLabel("保险箱条目 " + entry.alias, onTap = onClick),
         ) {
             Box(
                 modifier = Modifier
@@ -1972,18 +1977,30 @@ private fun VaultCard(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(4.dp)
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.Black.copy(alpha = 0.42f))
-                        .clickable { menuOpen = true },
+                        // 48 dp hit area (SPEC §16); the chip still draws 30 dp.
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .a11yButton(
+                            "条目菜单 · " + entry.alias,
+                            onTap = { menuOpen = true },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = 0.42f))
+                            .clickable { menuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
                     Icon(
                         imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "条目菜单",
+                        contentDescription = null,
                         tint = Palette.Ink,
                         modifier = Modifier.size(17.dp),
                     )
+                    }
                 }
                 Icon(
                     imageVector = Icons.Filled.Lock,

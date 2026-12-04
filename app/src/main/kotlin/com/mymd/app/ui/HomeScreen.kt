@@ -117,6 +117,9 @@ import com.mymd.app.ui.components.FadeRise
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
 import com.mymd.app.ui.components.PressableScale
+import com.mymd.app.ui.components.a11yButton
+import com.mymd.app.ui.components.a11yLabel
+import com.mymd.app.ui.components.minTouchTarget
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatRelative
@@ -1084,6 +1087,7 @@ private fun HeroCard(onClick: () -> Unit) {
                     shape = shape,
                 )
                 .clickable(onClick = onClick)
+                .a11yButton("创作工作台，打开多轨编辑器", onTap = onClick)
                 .padding(18.dp),
         ) {
             Column(
@@ -1192,7 +1196,8 @@ private fun ToolTile(
         GlassCard(
             modifier = press
                 .fillMaxWidth()
-                .clickable(onClick = onClick),
+                .clickable(onClick = onClick)
+                .a11yButton(title + "，" + subtitle, onTap = onClick),
             corner = 18.dp,
         ) {
             Row(
@@ -1340,8 +1345,10 @@ private fun SectionHeader(title: String, action: String, onAction: () -> Unit) {
             style = MaterialTheme.typography.labelMedium,
             color = Palette.Accent.copy(alpha = 0.85f),
             modifier = Modifier
+                .minTouchTarget()
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(onClick = onAction)
+                .a11yButton("全部，查看" + title, onTap = onAction)
                 .padding(horizontal = 4.dp, vertical = 4.dp),
         )
     }
@@ -1395,7 +1402,8 @@ private fun RecentCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .a11yLabel("最近素材 " + item.name, onTap = onClick),
     ) {
         Box(
             modifier = Modifier
@@ -1457,19 +1465,31 @@ private fun RecentCard(
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(Color.Black.copy(alpha = 0.32f))
-                    .clickable(onClick = onMore),
+                    .padding(2.dp)
+                    // 48 dp hit target; the chip still draws 26 dp (SPEC §16).
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .a11yButton(
+                        "更多操作 · " + item.name,
+                        onTap = onMore,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Filled.MoreVert,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.88f),
-                    modifier = Modifier.size(16.dp),
-                )
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color.Black.copy(alpha = 0.32f))
+                        .clickable(onClick = onMore),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.88f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
         Text(
@@ -1607,8 +1627,10 @@ private fun SheetActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
+            .a11yButton(title + (subtitle?.let { "，$it" } ?: ""), onTap = onClick)
             .padding(vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1702,6 +1724,12 @@ private fun ProjectSheet(
                                     onClick = { onOpen(project) },
                                     onLongClick = { menuFor = project },
                                 )
+                                .a11yLabel(
+                                    "工程 " + project.name + "，" +
+                                        "${formatDuration(project.durationMs())}，" +
+                                        formatRelative(project.updatedAt),
+                                    onTap = { onOpen(project) },
+                                )
                                 .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1722,9 +1750,13 @@ private fun ProjectSheet(
                             }
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { menuFor = project },
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { menuFor = project }
+                                    .a11yButton(
+                                        "工程菜单 · " + project.name,
+                                        onTap = { menuFor = project },
+                                    ),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -194,18 +195,20 @@ private fun CategoryTab(label: String, active: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(50)
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(
                 if (active) Palette.Accent.copy(alpha = 0.16f)
                 else Palette.SurfaceHi.copy(alpha = 0.7f),
             )
             .border(
-                width = if (active) 1.5.dp else 1.dp,
+                width = if (active) 2.dp else 1.dp,
                 color = if (active) Palette.Accent else Palette.Line,
                 shape = shape,
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .a11yButton(label, selected = active, onTap = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -250,6 +253,11 @@ private fun LibraryCell(
                     shape = shape,
                 )
                 .clickable(onClickLabel = label, onClick = onPick)
+                .a11yButton(
+                    "贴纸 " + label + (if (active) "，已选择" else ""),
+                    selected = active,
+                    onTap = onPick,
+                )
                 .padding(8.dp),
         ) {
             Thumbnail(
@@ -264,12 +272,17 @@ private fun LibraryCell(
                     .align(Alignment.TopEnd)
                     .size(48.dp)
                     .clip(RoundedCornerShape(24.dp))
-                    .clickable(onClickLabel = if (starred) "取消收藏" else "收藏", onClick = onStar),
+                    .clickable(onClickLabel = if (starred) "取消收藏" else "收藏", onClick = onStar)
+                    .a11yButton(
+                        (if (starred) "取消收藏 " else "收藏 ") + label,
+                        selected = starred,
+                        onTap = onStar,
+                    ),
                 contentAlignment = Alignment.TopEnd,
             ) {
                 Icon(
                     imageVector = if (starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                    contentDescription = if (starred) "取消收藏" else "收藏",
+                    contentDescription = null,
                     tint = if (starred) Palette.Accent else Palette.Muted,
                     modifier = Modifier
                         .padding(5.dp)
@@ -304,6 +317,7 @@ private fun ImportCell(onClick: () -> Unit) {
                 .background(Palette.SurfaceHi.copy(alpha = 0.7f))
                 .border(1.dp, Palette.Line, shape)
                 .clickable(onClick = onClick)
+                .a11yButton("导入图片", onTap = onClick)
                 .padding(8.dp),
             contentAlignment = Alignment.Center,
         ) {

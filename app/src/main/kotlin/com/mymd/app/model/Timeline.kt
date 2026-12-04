@@ -123,6 +123,14 @@ data class Clip(
      * (EDITOR-SPEC §9, issue #16). Null means a hard cut.
      */
     val transitionIn: Transition? = null,
+    /**
+     * Vault blob this clip's private copy came from (issue #24). Non-null
+     * marks the clip as a decrypted vault import so the UI can badge it and
+     * `清理保险箱素材` can remove it; the vault entry itself stays untouched.
+     */
+    val vaultOrigin: String? = null,
+    /** Alias shown in `来自保险箱 · 别名`; only meaningful with [vaultOrigin]. */
+    val vaultAlias: String? = null,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -960,6 +968,8 @@ object TimelineJson {
         clip.stickerPath?.let { put("stickerPath", it) }
         clip.stickerAsset?.let { put("stickerAsset", it) }
         if (clip.stickerAnimated) put("stickerAnimated", true)
+        clip.vaultOrigin?.let { put("vaultOrigin", it) }
+        clip.vaultAlias?.let { put("vaultAlias", it) }
         clip.transitionIn?.let { transition ->
             put("transitionIn", JSONObject().apply {
                 put("kind", transition.kind)
@@ -1034,6 +1044,8 @@ object TimelineJson {
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
             stickerAsset = json.optString("stickerAsset").takeIf { it.isNotBlank() },
             stickerAnimated = json.optBoolean("stickerAnimated", false),
+            vaultOrigin = json.optString("vaultOrigin").takeIf { it.isNotBlank() },
+            vaultAlias = json.optString("vaultAlias").takeIf { it.isNotBlank() },
             transitionIn = json.optJSONObject("transitionIn")?.let { transition ->
                 Transition(
                     kind = transition.optString("kind", TransitionKind.DISSOLVE)

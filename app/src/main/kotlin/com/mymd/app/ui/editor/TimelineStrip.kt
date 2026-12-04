@@ -511,6 +511,12 @@ private fun DrawScope.drawStrip(
         color = 0xFFECF4FF.toInt()
         textSize = 10.sp.toPx()
     }
+    // Dark glyph on the vault lock badge, sized to the badge square.
+    val lockPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF101018.toInt()
+        textSize = 8.sp.toPx()
+        isFakeBoldText = true
+    }
     project.tracks.forEachIndexed { index, track ->
         val top = rulerPx + index * (lanePx + gapPx)
         val laneColor = laneColor(track.kind)
@@ -601,6 +607,24 @@ private fun DrawScope.drawStrip(
                     x + clipWidth - 12f * densityPx,
                     clipTop + 12f * densityPx,
                     soundPaint,
+                )
+            }
+            // Vault-origin clips carry a lock badge (issue #24) so a decrypted
+            // copy can be told apart from ordinary footage on the strip.
+            if (clip.vaultOrigin != null && clipWidth > 16f * densityPx) {
+                val badge = 11f * densityPx
+                val badgeLeft = x + clipWidth - badge - 2f * densityPx
+                drawRoundRect(
+                    color = Palette.Vault.copy(alpha = 0.85f * trackAlpha),
+                    topLeft = Offset(badgeLeft, clipTop + 2f * densityPx),
+                    size = Size(badge, badge),
+                    cornerRadius = CornerRadius(3f * densityPx),
+                )
+                drawContext.canvas.nativeCanvas.drawText(
+                    "密",
+                    badgeLeft + 2.4f * densityPx,
+                    clipTop + 2f * densityPx + badge * 0.80f,
+                    lockPaint,
                 )
             }
             // Trim handles only on wide enough clips (spec §4.1 / issue #2).
@@ -914,6 +938,8 @@ private fun isImagePath(path: String): Boolean =
 
 private fun clipLabel(clip: Clip): String = when {
     clip.text != null -> clip.text.text.ifBlank { "文字" }
+    clip.vaultAlias != null -> clip.vaultAlias
+    clip.vaultOrigin != null -> "保险箱素材"
     clip.stickerAsset != null -> builtinStickerLabel(clip.stickerAsset) ?: "贴纸"
     clip.stickerPath != null -> "贴纸"
     else -> clip.sourcePath.substringAfterLast('/')

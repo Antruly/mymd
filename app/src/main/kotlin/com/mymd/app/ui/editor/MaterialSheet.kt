@@ -39,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,9 +53,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.VaultStore
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
@@ -70,10 +73,13 @@ const val MATERIAL_SELECT_LIMIT = 10
 /** Search debounce in milliseconds, per issue #6. */
 private const val SEARCH_DEBOUNCE_MS = 200L
 
-private enum class MaterialTab(val label: String, val kind: MediaKind, val track: TrackKind) {
+private enum class MaterialTab(val label: String, val kind: MediaKind?, val track: TrackKind) {
     VIDEO("视频", MediaKind.VIDEO, TrackKind.VIDEO),
     PHOTO("照片", MediaKind.PHOTO, TrackKind.VIDEO),
     AUDIO("音频", MediaKind.AUDIO, TrackKind.AUDIO),
+
+    /** Decrypted-on-import vault entries (issue #24); videos feed video tracks. */
+    VAULT("保险箱", null, TrackKind.VIDEO),
 }
 
 private enum class MaterialSort(val label: String) {
@@ -108,10 +114,13 @@ class MaterialThumbnailCache(maxBytes: Int = 12 * 1024 * 1024) {
 @Composable
 fun MaterialSheet(
     repository: MediaRepository,
+    vaultStore: VaultStore,
     onDismiss: () -> Unit,
     onAdd: (TrackKind, List<MediaItem>) -> Unit,
+    onAddVault: (List<VaultEntry>) -> Unit,
     onAddText: () -> Unit,
     onAddSticker: () -> Unit,
+    onPickVaultPhoto: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(MaterialTab.VIDEO) }
     var loaded by remember { mutableStateOf<Map<MaterialTab, List<MediaItem>>>(emptyMap()) }
@@ -123,9 +132,18 @@ fun MaterialSheet(
     var limitHit by remember { mutableIntStateOf(0) }
     val thumbnailCache = remember { MaterialThumbnailCache() }
 
+    val vaultUnlocked by vaultStore.unlocked.collectAsState()
+    var vaultEntries by remember { mutableStateOf<List<VaultEntry>?>(null) }
+    var vaultLoading by remember { mutableStateOf(false) }
+    var vaultSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
+
     LaunchedEffect(tab) {
         selected = emptySet()
         limitHit = 0
+        if (tab == MaterialTab.VAULT) {
+            loading = false
+            return@LaunchedEffect
+        }
         if (loaded.containsKey(tab)) {
             loading = false
             return@LaunchedEffect
@@ -136,10 +154,29 @@ fun MaterialSheet(
                 MaterialTab.VIDEO -> repository.listVideos()
                 MaterialTab.PHOTO -> repository.listPhotos()
                 MaterialTab.AUDIO -> repository.listAudio()
+                MaterialTab.VAULT -> emptyList()
             }
         }
         loaded = loaded + (tab to items)
         loading = false
+    }
+
+    // Vault videos are read only while the session is unlocked; locking the
+    // vault (including ON_STOP in the editor) drops them from the sheet.
+    LaunchedEffect(tab, vaultUnlocked) {
+        if (tab != MaterialTab.VAULT) return@LaunchedEffect
+        vaultSelected = emptySet()
+        if (!vaultUnlocked) {
+            vaultEntries = null
+            vaultLoading = false
+            return@LaunchedEffect
+        }
+        vaultLoading = true
+        vaultEntries = withContext(Dispatchers.IO) {
+            runCatching { vaultStore.entries() }.getOrDefault(emptyList())
+                .filter { it.isVideo && it.trashedAt == null }
+        }
+        vaultLoading = false
     }
 
     LaunchedEffect(query) {
@@ -160,9 +197,25 @@ fun MaterialSheet(
             MaterialSort.SIZE -> filtered.sortedByDescending { it.sizeBytes }
         }
     }
+    val visibleVault = remember(vaultEntries, debouncedQuery, sort) {
+        val filtered = vaultEntries.orEmpty().filter { entry ->
+            debouncedQuery.isEmpty() ||
+                entry.alias.contains(debouncedQuery, ignoreCase = true) ||
+                entry.blobName.contains(debouncedQuery, ignoreCase = true)
+        }
+        when (sort) {
+            MaterialSort.TIME -> filtered.sortedByDescending { it.addedAt }
+            MaterialSort.NAME -> filtered.sortedBy { it.alias.lowercase(Locale.getDefault()) }
+            MaterialSort.SIZE -> filtered.sortedByDescending { it.sizeBytes }
+        }
+    }
     val selectedItems = remember(selected, source) {
         source.filter { it.file.absolutePath in selected }
     }
+    val selectedVault = remember(vaultSelected, vaultEntries) {
+        vaultEntries.orEmpty().filter { it.blobName in vaultSelected }
+    }
+    val selectedCount = if (tab == MaterialTab.VAULT) selectedVault.size else selectedItems.size
 
     fun toggle(item: MediaItem) {
         val key = item.file.absolutePath
@@ -173,6 +226,18 @@ fun MaterialSheet(
                 selected
             }
             else -> selected + key
+        }
+    }
+
+    fun toggleVault(entry: VaultEntry) {
+        val key = entry.blobName
+        vaultSelected = when {
+            key in vaultSelected -> vaultSelected - key
+            vaultSelected.size >= MATERIAL_SELECT_LIMIT -> {
+                limitHit++
+                vaultSelected
+            }
+            else -> vaultSelected + key
         }
     }
 
@@ -198,15 +263,18 @@ fun MaterialSheet(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "已选 ${selected.size}/$MATERIAL_SELECT_LIMIT",
+                    text = "已选 $selectedCount/$MATERIAL_SELECT_LIMIT",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (selected.size >= MATERIAL_SELECT_LIMIT) Palette.Accent else Palette.Muted,
+                    color = if (selectedCount >= MATERIAL_SELECT_LIMIT) Palette.Accent else Palette.Muted,
                 )
             }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 MaterialTab.entries.forEach { entry ->
-                    val count = loaded[entry]?.size
+                    val count = when (entry) {
+                        MaterialTab.VAULT -> vaultEntries?.size
+                        else -> loaded[entry]?.size
+                    }
                     MaterialChip(
                         label = if (count == null) entry.label else "${entry.label} $count",
                         active = tab == entry,
@@ -271,42 +339,94 @@ fun MaterialSheet(
             }
             Spacer(Modifier.height(8.dp))
             GlassCard(modifier = Modifier.fillMaxWidth(), corner = 14.dp) {
-                when {
-                    loading -> Box(
-                        Modifier.fillMaxWidth().height(120.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("正在读取素材…", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
-                    }
-                    visible.isEmpty() -> Box(
-                        Modifier.fillMaxWidth().height(120.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = when {
-                                source.isEmpty() && tab == MaterialTab.VIDEO -> "视频库还是空的，先在首页导入视频。"
-                                source.isEmpty() && tab == MaterialTab.PHOTO -> "照片库还是空的。"
-                                source.isEmpty() -> "音频库还是空的。"
-                                else -> "没有匹配的素材"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
-                        )
-                    }
-                    else -> LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(340.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        items(visible, key = { it.file.absolutePath }) { item ->
-                            MaterialRow(
-                                item = item,
-                                video = tab != MaterialTab.AUDIO,
-                                selected = item.file.absolutePath in selected,
-                                cache = thumbnailCache,
-                                onClick = { toggle(item) },
+                if (tab == MaterialTab.VAULT) {
+                    when {
+                        !vaultUnlocked -> Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                        ) {
+                            VaultUnlockRow(store = vaultStore)
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "解锁后可选用保险箱视频；选中时会解密到工程私有目录",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Palette.Muted,
                             )
+                        }
+                        vaultLoading -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("正在读取保险箱…", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+                        }
+                        visibleVault.isEmpty() -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (vaultEntries.isNullOrEmpty()) {
+                                    "保险箱里还没有视频"
+                                } else {
+                                    "没有匹配的素材"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Palette.Muted,
+                            )
+                        }
+                        else -> LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(340.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            items(visibleVault, key = { it.blobName }) { entry ->
+                                VaultEntryRow(
+                                    entry = entry,
+                                    selected = entry.blobName in vaultSelected,
+                                    onClick = { toggleVault(entry) },
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    when {
+                        loading -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("正在读取素材…", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+                        }
+                        visible.isEmpty() -> Box(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = when {
+                                    source.isEmpty() && tab == MaterialTab.VIDEO -> "视频库还是空的，先在首页导入视频。"
+                                    source.isEmpty() && tab == MaterialTab.PHOTO -> "照片库还是空的。"
+                                    source.isEmpty() -> "音频库还是空的。"
+                                    else -> "没有匹配的素材"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Palette.Muted,
+                            )
+                        }
+                        else -> LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(340.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            items(visible, key = { it.file.absolutePath }) { item ->
+                                MaterialRow(
+                                    item = item,
+                                    video = tab != MaterialTab.AUDIO,
+                                    selected = item.file.absolutePath in selected,
+                                    cache = thumbnailCache,
+                                    onClick = { toggle(item) },
+                                )
+                            }
                         }
                     }
                 }
@@ -322,11 +442,18 @@ fun MaterialSheet(
                 TextButton(onClick = onAddSticker) {
                     Text("贴纸", color = Palette.Muted)
                 }
+                TextButton(onClick = onPickVaultPhoto) {
+                    Text("保险箱照片", color = Palette.Vault)
+                }
                 Spacer(Modifier.weight(1f))
                 AddButton(
-                    enabled = selectedItems.isNotEmpty(),
+                    enabled = selectedCount > 0,
                     onClick = {
-                        onAdd(tab.track, selectedItems)
+                        if (tab == MaterialTab.VAULT) {
+                            onAddVault(selectedVault)
+                        } else {
+                            onAdd(tab.track, selectedItems)
+                        }
                         onDismiss()
                     },
                 )

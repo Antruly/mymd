@@ -48,11 +48,16 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -99,6 +104,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.data.VaultStore
 import com.mymd.app.audio.AudioAnalyzer
 import com.mymd.app.audio.BeatAnalysis
 import com.mymd.app.audio.BeatDetector
@@ -166,6 +172,10 @@ import com.mymd.app.model.trackOf
 import com.mymd.app.model.updateClip
 import com.mymd.app.model.updateTrack
 import com.mymd.app.model.videoClips
+import com.mymd.app.model.VaultCleanup
+import com.mymd.app.model.VaultEntry
+import com.mymd.app.model.VaultProjectMedia
+import com.mymd.app.model.vaultOriginClips
 import com.mymd.app.media.WaveformCache
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.Screen
@@ -202,12 +212,19 @@ private const val LONG_PROJECT_WARN_MS = 20L * 60L * 1000L
 @androidx.annotation.OptIn(UnstableApi::class)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TimelineScreen(projectId: String, repository: MediaRepository) {
+fun TimelineScreen(
+    projectId: String,
+    repository: MediaRepository,
+    vaultStore: VaultStore? = null,
+) {
     val context = LocalContext.current
     val appState = LocalAppState.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val store = remember { ProjectStore(File(context.filesDir, "projects")) }
+    // Vault bridge for 添加素材 → 保险箱 (issue #24). Optional so previews and
+    // tests can drive the editor without the vault stack.
+    val vault = remember(vaultStore) { vaultStore ?: VaultStore(context) }
     val playback = remember {
         TimelinePlayback(
             ExoPlayer.Builder(context).build().apply { repeatMode = ExoPlayer.REPEAT_MODE_OFF },
@@ -232,6 +249,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var loading by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     var addSheet by remember { mutableStateOf(false) }
+    // 添加素材 → 保险箱: pending decryption count and the unlock-expiry notice
+    // (issue #24). Both live for the editor session only.
+    var vaultImporting by remember { mutableStateOf(false) }
+    var vaultExpiryNotice by remember { mutableStateOf<Int?>(null) }
+    var vaultWasUnlocked by remember { mutableStateOf(false) }
+    var vaultPhotoDialog by remember { mutableStateOf(false) }
+    var cleanupDialog by remember { mutableStateOf<VaultCleanup?>(null) }
     var stickerSheetFor by remember { mutableStateOf<String?>(null) }
     var pendingStickerClipId by remember { mutableStateOf<String?>(null) }
     var longPressClip by remember { mutableStateOf<Clip?>(null) }
@@ -278,6 +302,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     var beatAnalyses by remember { mutableStateOf<Map<String, BeatAnalysis>>(emptyMap()) }
     var beatSheetClipId by remember { mutableStateOf<String?>(null) }
     var analysingBeats by remember { mutableStateOf(false) }
+
+    val vaultUnlocked by vault.unlocked.collectAsState()
 
     suspend fun loadProject() {
         loading = true
@@ -746,6 +772,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 Lifecycle.Event.ON_STOP -> {
                     playback.pause()
                     pipPlayback.pause()
+                    // The editor's vault session never outlives the app being
+                    // in the foreground (issue #24); already-imported clips are
+                    // app-private copies and keep working.
+                    if (vaultWasUnlocked) vault.lock()
                     val snapshot = project
                     if (snapshot != null) {
                         val position = playback.playheadMs
@@ -764,6 +794,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            // Leaving the editor ends the session it started (#24).
+            if (vaultWasUnlocked) vault.lock()
             playback.release()
             pipPlayback.release()
         }
@@ -884,6 +916,159 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         commitEdit { next.reflowTracks() }
         selectedClipId = firstId
         refreshPlayback()
+    }
+
+    /**
+     * 保险箱 → project (issue #24): decrypt each entry once into
+     * `projects/<id>/media/<uuid>.<ext>`, then add it like any other clip and
+     * tag the copy with `vaultOrigin` so it can be cleaned up and badged. The
+     * vault entry itself is never modified or copied.
+     */
+    fun addVaultClips(entries: List<VaultEntry>) {
+        val base = project ?: return
+        if (entries.isEmpty() || vaultImporting) return
+        vaultImporting = true
+        scope.launch {
+            val projectDir = store.projectDir(base.id)
+            val added = ArrayList<Pair<VaultEntry, File>>()
+            var failure: String? = null
+            withContext(Dispatchers.IO) {
+                entries.forEach { entry ->
+                    val mime = runCatching { vault.readMeta(entry).mime }.getOrNull()
+                    val ext = VaultProjectMedia.extensionFor(entry.alias, mime, entry.isVideo)
+                    val target = VaultProjectMedia.targetFile(
+                        projectDir,
+                        UUID.randomUUID().toString().replace("-", ""),
+                        ext,
+                    )
+                    try {
+                        vault.decryptTo(entry, target)
+                        added += entry to target
+                    } catch (t: Throwable) {
+                        target.delete()
+                        failure = t.message ?: "解密失败"
+                    }
+                }
+            }
+            vaultImporting = false
+            if (added.isEmpty()) {
+                snackbarHostState.showSnackbar(failure ?: "解密失败，请重试")
+                return@launch
+            }
+            var cursor = playback.playheadMs.coerceAtLeast(0L)
+            var next = project ?: base
+            var firstId: String? = null
+            added.forEach { (entry, file) ->
+                val duration = entry.durationMs.coerceAtLeast(500L)
+                val clip = Clip(
+                    id = UUID.randomUUID().toString(),
+                    sourcePath = file.absolutePath,
+                    sourceDurationMs = duration,
+                    inMs = 0L,
+                    outMs = duration,
+                    timelineStartMs = cursor,
+                    vaultOrigin = entry.blobName,
+                    vaultAlias = entry.alias.ifBlank { null },
+                )
+                if (firstId == null) firstId = clip.id
+                next = if (entry.isVideo) {
+                    next.addVideoClip(clip, newTrackId = UUID.randomUUID().toString())
+                } else {
+                    next.addClip(TrackKind.STICKER, clip.copy(outMs = 3_000L))
+                }
+                cursor += duration
+            }
+            commitEdit { _ -> next.reflowTracks() }
+            selectedClipId = firstId
+            refreshPlayback()
+            val skipped = entries.size - added.size
+            snackbarHostState.showSnackbar(
+                if (skipped > 0) {
+                    "已导入 ${added.size} 个，$skipped 个失败"
+                } else {
+                    "已从保险箱导入 ${added.size} 个素材"
+                },
+            )
+        }
+    }
+
+    /** Adds one vault photo as a sticker clip, keeping the vault link (issue #24). */
+    fun addVaultPhotoSticker(entry: VaultEntry) {
+        val base = project ?: return
+        val replaceId = pendingStickerClipId
+        pendingStickerClipId = null
+        scope.launch {
+            val projectDir = store.projectDir(base.id)
+            val target = withContext(Dispatchers.IO) {
+                val mime = runCatching { vault.readMeta(entry).mime }.getOrNull()
+                val ext = VaultProjectMedia.extensionFor(entry.alias, mime, false)
+                val file = VaultProjectMedia.targetFile(
+                    projectDir,
+                    UUID.randomUUID().toString().replace("-", ""),
+                    ext,
+                )
+                runCatching {
+                    vault.decryptTo(entry, file)
+                    file
+                }.onFailure { file.delete() }.getOrNull()
+            }
+            if (target == null) {
+                snackbarHostState.showSnackbar("解密失败，请重试")
+                return@launch
+            }
+            val clip = newStickerClip(base, playback.playheadMs).copy(
+                stickerPath = target.absolutePath,
+                vaultOrigin = entry.blobName,
+                vaultAlias = entry.alias.ifBlank { null },
+            )
+            if (replaceId != null) {
+                commitEdit { p ->
+                    p.updateClip(replaceId) {
+                        it.copy(
+                            stickerPath = target.absolutePath,
+                            stickerAsset = null,
+                            stickerAnimated = false,
+                            vaultOrigin = entry.blobName,
+                            vaultAlias = entry.alias.ifBlank { null },
+                        )
+                    }
+                }
+                selectedClipId = replaceId
+            } else {
+                commitEdit { p -> p.addClip(TrackKind.STICKER, clip) }
+                selectedClipId = clip.id
+            }
+            refreshPlayback()
+            showToast("已加入保险箱照片")
+        }
+    }
+
+    /**
+     * 清理保险箱素材: removes every clip tagged with `vaultOrigin`, deletes
+     * their private copies under `media/`, and drops the notice state.
+     */
+    fun runVaultCleanup() {
+        val base = project ?: return
+        val plan = VaultProjectMedia.cleanupVaultMedia(base, store.projectDir(base.id))
+        cleanupDialog = null
+        if (plan.clipCount == 0 && plan.files.isEmpty()) {
+            showToast("工程里没有保险箱素材")
+            return
+        }
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                plan.files.forEach { runCatching { it.delete() } }
+            }
+            project = plan.project.reflowTracks()
+            // The private copies are gone, so this cannot be undone: reset the
+            // history rather than let 撤销 resurrect clips with no file.
+            history.reset(project ?: base)
+            historyVersion++
+            selectedClipId = null
+            refreshPlayback()
+            vaultExpiryNotice = null
+            showToast("已清理 ${plan.clipCount} 个保险箱素材")
+        }
     }
 
     val current = project
@@ -1152,6 +1337,66 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         }
     }
 
+    cleanupDialog?.let { plan ->
+        AlertDialog(
+            onDismissRequest = { cleanupDialog = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("清理保险箱素材") },
+            text = {
+                Text(
+                    text = "将从工程中移除 ${plan.clipCount} 个保险箱素材，" +
+                        "并删除应用私有目录里的 ${plan.files.size} 个解密副本。" +
+                        "保险箱中的原始文件不受影响；清理不可撤销，可重新解锁后再添加。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { runVaultCleanup() }) {
+                    Text("清理", color = Palette.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { cleanupDialog = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
+    // One-time notice after the editor's vault session expires (锁定 or
+    // ON_STOP): the decrypted copies are app-private, so the project keeps
+    // working but the user is told how many leftovers exist.
+    LaunchedEffect(vaultUnlocked) {
+        if (vaultUnlocked) {
+            vaultWasUnlocked = true
+            return@LaunchedEffect
+        }
+        if (!vaultWasUnlocked) return@LaunchedEffect
+        val count = project?.let { it.vaultOriginClips().size } ?: 0
+        if (count > 0 && vaultExpiryNotice == null) {
+            vaultExpiryNotice = count
+        }
+    }
+
+    vaultExpiryNotice?.let { count ->
+        AlertDialog(
+            onDismissRequest = { vaultExpiryNotice = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("保险箱已锁定") },
+            text = {
+                Text("工程中已解密 $count 个保险箱素材（仅存在于应用私有目录）。工程可继续编辑与导出；需要更多素材时请重新解锁。")
+            },
+            confirmButton = {
+                TextButton(onClick = { vaultExpiryNotice = null }) {
+                    Text("知道了", color = Palette.Accent)
+                }
+            },
+        )
+    }
+
     if (renameOpen) {
         AlertDialog(
             onDismissRequest = { renameOpen = false },
@@ -1243,6 +1488,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                             onExport = { openExportSheet() },
                             exportEnabled = export?.running != true,
                             onTitleClick = ::beginRename,
+                            onCleanupVault = {
+                                cleanupDialog = VaultProjectMedia.cleanupVaultMedia(
+                                    current,
+                                    store.projectDir(current.id),
+                                )
+                            },
+                            vaultClipCount = current.vaultOriginClips().size,
                         )
                     },
                 )
@@ -1266,6 +1518,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                         onExport = { openExportSheet() },
                         exportEnabled = export?.running != true,
                         onTitleClick = ::beginRename,
+                        onCleanupVault = {
+                            cleanupDialog = VaultProjectMedia.cleanupVaultMedia(
+                                current,
+                                store.projectDir(current.id),
+                            )
+                        },
+                        vaultClipCount = current.vaultOriginClips().size,
                     )
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         val containerHeight = maxHeight
@@ -1484,10 +1743,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
     if (addSheet) {
         MaterialSheet(
             repository = repository,
+            vaultStore = vault,
             onDismiss = { addSheet = false },
             onAdd = { kind, items ->
                 addSheet = false
                 addMediaClips(kind, items)
+            },
+            onAddVault = { entries ->
+                addSheet = false
+                addVaultClips(entries)
             },
             onAddText = {
                 addSheet = false
@@ -1501,7 +1765,33 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 addSheet = false
                 stickerSheetFor = ""
             },
+            onPickVaultPhoto = {
+                addSheet = false
+                vaultPhotoDialog = true
+            },
         )
+    }
+
+    if (vaultPhotoDialog) {
+        VaultPhotoPickerDialog(
+            store = vault,
+            onDismiss = { vaultPhotoDialog = false },
+            onPick = { entry ->
+                vaultPhotoDialog = false
+                addVaultPhotoSticker(entry)
+            },
+        )
+    }
+
+    // One-time notice after the editor's vault session expires (ON_STOP or
+    // 锁定 elsewhere): the decrypted copies are app-private, so the project
+    // keeps playing but the user is told how many leftovers exist.
+    LaunchedEffect(vaultUnlocked) {
+        if (vaultUnlocked) return@LaunchedEffect
+        val count = project?.let { it.vaultOriginClips().size } ?: 0
+        if (count > 0 && vaultExpiryNotice == null) {
+            vaultExpiryNotice = count
+        }
     }
 
     val pickerTarget = stickerSheetFor
@@ -1513,6 +1803,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
         StickerPickerDialog(
             selected = targetClip?.stickerAsset,
             onDismiss = { stickerSheetFor = null },
+            onPickVaultPhoto = {
+                pendingStickerClipId = target
+                stickerSheetFor = null
+                vaultPhotoDialog = true
+            },
             onPickBuiltin = { assetId ->
                 stickerSheetFor = null
                 if (target != null) {
@@ -2302,7 +2597,10 @@ private fun EditorHeader(
     onExport: () -> Unit,
     exportEnabled: Boolean,
     onTitleClick: (() -> Unit)? = null,
+    onCleanupVault: (() -> Unit)? = null,
+    vaultClipCount: Int = 0,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2332,6 +2630,39 @@ private fun EditorHeader(
                 .padding(vertical = 6.dp),
         )
         Spacer(Modifier.width(8.dp))
+        if (onCleanupVault != null) {
+            Box {
+                GlassIconButton(
+                    icon = Icons.Filled.MoreVert,
+                    description = "工程菜单",
+                    onClick = { menuOpen = true },
+                )
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                    containerColor = Palette.SurfaceHi,
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (vaultClipCount > 0) {
+                                    "清理保险箱素材（$vaultClipCount）"
+                                } else {
+                                    "清理保险箱素材"
+                                },
+                                color = if (vaultClipCount > 0) Palette.Vault else Palette.Muted,
+                            )
+                        },
+                        enabled = vaultClipCount > 0,
+                        onClick = {
+                            menuOpen = false
+                            onCleanupVault()
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+        }
         ExportPill(enabled = exportEnabled, onClick = onExport)
     }
 }
@@ -2683,6 +3014,10 @@ private fun ClipInspector(
                 TextButton(onClick = onDelete) {
                     Text("删除", color = Palette.Danger)
                 }
+            }
+            clip.vaultOrigin?.let { blob ->
+                VaultOriginBadge(name = clip.vaultAlias?.takeIf { it.isNotBlank() } ?: blob)
+                Spacer(Modifier.height(6.dp))
             }
             when (kind) {
                 TrackKind.TEXT -> TextInspector(
@@ -3627,12 +3962,42 @@ private fun MissingProject(onCreate: () -> Unit) {
 }
 
 
+/** `来自保险箱 · 别名` pill shown in the clip inspector (issue #24). */
+@Composable
+private fun VaultOriginBadge(name: String) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(Palette.Vault.copy(alpha = 0.14f))
+            .border(1.dp, Palette.Vault.copy(alpha = 0.55f), shape)
+            .padding(horizontal = 9.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Lock,
+            contentDescription = null,
+            tint = Palette.Vault,
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            text = "来自保险箱 · $name",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Vault,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 @Composable
 private fun StickerPickerDialog(
     selected: String?,
     onDismiss: () -> Unit,
     onPickBuiltin: (String) -> Unit,
     onPickImage: () -> Unit,
+    onPickVaultPhoto: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -3648,7 +4013,12 @@ private fun StickerPickerDialog(
             )
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭", color = Palette.Muted) }
+            Row {
+                TextButton(onClick = onPickVaultPhoto) {
+                    Text("保险箱照片", color = Palette.Vault)
+                }
+                TextButton(onClick = onDismiss) { Text("关闭", color = Palette.Muted) }
+            }
         },
     )
 }

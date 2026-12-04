@@ -149,7 +149,10 @@ class ProjectStore(
         return load(targetId)
     }
 
-    /** Permanently removes one trash entry. */
+    /** Permanently removes one trash entry and every file it held — `assets/`
+     * (imported stickers and animated originals), `media/`, `proxy/`,
+     * `waveform/` — so deleting a project leaves no imported sticker behind
+     * once it leaves the recycle bin (issue #18). */
     fun purge(id: String): Boolean {
         if (!isSafeId(id)) return false
         val entry = File(trashDir, id)

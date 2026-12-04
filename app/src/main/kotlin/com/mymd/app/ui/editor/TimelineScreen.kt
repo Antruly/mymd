@@ -679,11 +679,22 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
             }
             if (target != null) {
                 commitEdit { p ->
-                    p.updateClip(target) { it.copy(stickerPath = path, stickerAsset = null) }
+                    p.updateClip(target) {
+                        it.copy(
+                            stickerPath = path,
+                            stickerAsset = null,
+                            stickerAnimated = result.animated,
+                        )
+                    }
                 }
             } else {
                 val base = project ?: return@launch
-                val clip = newStickerClip(base, playback.playheadMs, stickerPath = path)
+                val clip = newStickerClip(
+                    base,
+                    playback.playheadMs,
+                    stickerPath = path,
+                    animated = result.animated,
+                )
                 commitEdit { p -> p.addClip(TrackKind.STICKER, clip) }
                 selectedClipId = clip.id
                 refreshPlayback()
@@ -1507,7 +1518,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository) {
                 if (target != null) {
                     commitEdit { p ->
                         p.updateClip(target) {
-                            it.copy(stickerAsset = assetId, stickerPath = null)
+                            it.copy(
+                                stickerAsset = assetId,
+                                stickerPath = null,
+                                stickerAnimated = false,
+                            )
                         }
                     }
                 } else {
@@ -3046,17 +3061,26 @@ private fun StickerInspector(
 ) {
     val assetLabel = builtinStickerLabel(clip.stickerAsset)
     Column {
-        Text(
-            text = when {
-                assetLabel != null -> "内置贴纸 · $assetLabel"
-                clip.stickerPath != null -> clip.stickerPath.substringAfterLast('/')
-                else -> "还没有贴纸"
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = Palette.Muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = when {
+                    assetLabel != null -> "内置贴纸 · $assetLabel"
+                    clip.stickerPath != null -> clip.stickerPath.substringAfterLast('/')
+                    else -> "还没有贴纸"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (clip.stickerAnimated) {
+                AnimatedStickerBadge()
+            }
+        }
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PillButton("选择贴纸", onClick = onPickSticker)
@@ -3635,6 +3659,7 @@ private fun newStickerClip(
     startMs: Long,
     stickerAsset: String? = null,
     stickerPath: String? = null,
+    animated: Boolean = false,
 ): Clip = Clip(
     id = UUID.randomUUID().toString(),
     sourcePath = "",
@@ -3644,8 +3669,29 @@ private fun newStickerClip(
     timelineStartMs = startMs.coerceAtLeast(0L),
     stickerAsset = stickerAsset,
     stickerPath = stickerPath,
+    stickerAnimated = animated,
     transform = defaultStickerTransform(project.width, project.height),
 )
+
+/** `动图·首帧` pill on an imported animated sticker (issue #18). */
+@Composable
+private fun AnimatedStickerBadge() {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(Palette.Accent.copy(alpha = 0.16f))
+            .border(1.dp, Palette.Accent.copy(alpha = 0.55f), shape)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = StickerImportRules.ANIMATED_BADGE,
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Accent,
+            maxLines = 1,
+        )
+    }
+}
 
 private fun newTextClip(project: Project, startMs: Long): Clip {
     val start = startMs.coerceAtLeast(project.videoClips().firstOrNull()?.timelineStartMs ?: 0L)

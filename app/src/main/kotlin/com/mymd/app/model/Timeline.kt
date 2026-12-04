@@ -110,6 +110,12 @@ data class Clip(
     val stickerPath: String? = null,
     /** Bundled sticker id such as `builtin:arrow` (issue #6). */
     val stickerAsset: String? = null,
+    /**
+     * The imported source (GIF/WebP) was animated; only its first frame is
+     * drawn today. Kept on the clip so a later version can play the stored
+     * original without re-importing or a schema migration (issue #18).
+     */
+    val stickerAnimated: Boolean = false,
     /** Animation keys, positioned relative to the clip's timeline start. */
     val keyframes: List<Keyframe> = emptyList(),
     /**
@@ -953,6 +959,7 @@ object TimelineJson {
         }
         clip.stickerPath?.let { put("stickerPath", it) }
         clip.stickerAsset?.let { put("stickerAsset", it) }
+        if (clip.stickerAnimated) put("stickerAnimated", true)
         clip.transitionIn?.let { transition ->
             put("transitionIn", JSONObject().apply {
                 put("kind", transition.kind)
@@ -1026,6 +1033,7 @@ object TimelineJson {
             },
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
             stickerAsset = json.optString("stickerAsset").takeIf { it.isNotBlank() },
+            stickerAnimated = json.optBoolean("stickerAnimated", false),
             transitionIn = json.optJSONObject("transitionIn")?.let { transition ->
                 Transition(
                     kind = transition.optString("kind", TransitionKind.DISSOLVE)

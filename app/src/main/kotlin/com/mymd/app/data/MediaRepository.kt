@@ -23,8 +23,13 @@ import java.util.UUID
 data class StickerImportResult(
     val path: String?,
     val reason: String? = null,
-    /** The source was animated; only its first frame was kept. */
+    /** The source was animated; [path] is its first-frame PNG. */
     val animated: Boolean = false,
+    /**
+     * The original animated GIF/WebP kept in `assets/` next to the first-frame
+     * PNG, so a later version can play it without re-importing (issue #18).
+     */
+    val originalPath: String? = null,
 ) {
     val ok: Boolean get() = path != null
 }
@@ -145,7 +150,8 @@ class MediaRepository(private val context: Context) {
             if (!animated) {
                 return@withContext StickerImportResult(target.absolutePath)
             }
-            // Animated: rasterise the first frame only.
+            // Animated: rasterise the first frame but keep the original file,
+            // so the clip can play its frames in a later version (issue #18).
             val bitmap = decodeFirstFrame(target, targetWidth = 512)
             if (bitmap == null) {
                 target.delete()
@@ -158,12 +164,16 @@ class MediaRepository(private val context: Context) {
                 }
             }.getOrDefault(false)
             bitmap.recycle()
-            target.delete()
             if (!written || !png.isFile) {
                 png.delete()
+                target.delete()
                 StickerImportResult(null, StickerImportRules.REASON_READ)
             } else {
-                StickerImportResult(png.absolutePath, animated = true)
+                StickerImportResult(
+                    png.absolutePath,
+                    animated = true,
+                    originalPath = target.absolutePath,
+                )
             }
         }
 
@@ -371,7 +381,12 @@ class MediaRepository(private val context: Context) {
         return info ?: (displayName(uri) to -1L)
     }
 
-    /** True when an animated GIF/WebP would otherwise lose its extra frames. */
+    /**
+     * True when an animated GIF/WebP would otherwise lose its extra frames.
+     * API 28+ asks [ImageDecoder] directly; older devices have no frame API,
+     * so the container is walked (GIF image descriptors, WebP `ANMF` chunks)
+     * after [BitmapFactory] has already confirmed the first frame decodes.
+     */
     private fun isAnimatedImage(file: File, extension: String): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             return runCatching {
@@ -381,25 +396,10 @@ class MediaRepository(private val context: Context) {
                 } is AnimatedImageDrawable
             }.getOrDefault(false)
         }
-        // Pre-P has no ImageDecoder; only WebP exposes animation markers we
-        // can cheaply check, so a static GIF simply imports unchanged.
-        if (extension != "webp") return false
+        // Pre-P fallback: count frames from the container (pure helper).
         return runCatching {
-            val bytes = file.readBytes()
-            containsAscii(bytes, "ANMF") || containsAscii(bytes, "ANIM")
+            StickerImportRules.frameCount(file.readBytes(), extension) > 1
         }.getOrDefault(false)
-    }
-
-    private fun containsAscii(bytes: ByteArray, text: String): Boolean {
-        if (bytes.size < text.length) return false
-        val needle = text.toByteArray(Charsets.US_ASCII)
-        outer@ for (start in 0..bytes.size - needle.size) {
-            for (i in needle.indices) {
-                if (bytes[start + i] != needle[i]) continue@outer
-            }
-            return true
-        }
-        return false
     }
 
     /** Decodes an image file scaled to at most [targetWidth] px wide. */

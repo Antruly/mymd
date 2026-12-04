@@ -201,6 +201,23 @@ class ProjectStoreTest {
     }
 
     @Test
+    fun purgingAProjectAlsoDiscardsItsImportedStickerFiles() {
+        val store = store()
+        val created = store.create("带贴纸")
+        val assets = store.assetsDir(created.id)
+        val firstFrame = File(assets, "sticker.png").apply { writeText("png") }
+        val animated = File(assets, "sticker.gif").apply { writeText("gif") }
+        assertTrue(firstFrame.isFile && animated.isFile)
+        assertTrue(store.delete(created.id))
+        // Still restorable from the trash, assets included.
+        assertTrue(File(temp.root, "projects/.trash/${created.id}/assets/sticker.png").isFile)
+        assertTrue(store.purge(created.id))
+        assertFalse(File(temp.root, "projects/.trash/${created.id}").exists())
+        assertFalse(firstFrame.exists())
+        assertFalse(animated.exists())
+    }
+
+    @Test
     fun openingTheStorePurgesExpiredTrash() {
         var clock = 1_000L
         val dir = File(temp.root, "projects")

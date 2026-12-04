@@ -193,6 +193,9 @@ import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
 import com.mymd.app.ui.components.GlassSlider
 import com.mymd.app.ui.components.TextControls
+import com.mymd.app.ui.components.a11yButton
+import com.mymd.app.ui.components.a11yNode
+import com.mymd.app.ui.components.minTouchTarget
 import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
@@ -1176,6 +1179,17 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
 
     val previewSlot: @Composable (Modifier) -> Unit = { slotModifier ->
         if (current != null) {
+            // Named preview surface: the picture itself has no text for TalkBack
+            // (SPEC §16, issue #23c).
+            Box(
+                modifier = slotModifier.a11yNode(
+                    description = if (current.tracks.all { it.clips.isEmpty() }) {
+                        "预览区，时间轴为空"
+                    } else {
+                        "预览区，播放头 " + formatTimelineTime(playback.playheadMs)
+                    },
+                ),
+            ) {
             // Direct manipulation from the picture: drags edit live and open a
             // single undo step, inline edits commit as one text change.
             fun commitInlineText(clip: Clip, raw: String) {
@@ -1230,8 +1244,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 proxyEnabled = current.proxyPreview,
                 onUsingProxy = { proxyActive = it },
                 onSlowFrameRate = { slowPreviewWarned = true },
-                modifier = slotModifier,
+                modifier = Modifier.fillMaxSize(),
             )
+            }
         }
     }
     val transportSlot: @Composable () -> Unit = {
@@ -2236,8 +2251,19 @@ private fun ToolbarChip(
                     else -> Palette.SurfaceHi
                 },
             )
+            // Selection/active state carries a 2 dp outline (SPEC §16).
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = shape,
+            )
             .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
+            .a11yButton(
+                label,
+                selected = active,
+                enabled = enabled,
+                onTap = onClick,
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -2519,14 +2545,20 @@ private fun TransitionPickerSheet(
                     val shape = RoundedCornerShape(999.dp)
                     Box(
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(shape)
                             .background(if (active) Palette.Accent else Palette.Surface)
                             .border(
-                                width = 1.dp,
+                                width = if (active) 2.dp else 1.dp,
                                 color = if (active) Palette.Accent else Palette.Line,
                                 shape = shape,
                             )
                             .clickable { kind = candidate }
+                            .a11yButton(
+                                TransitionKind.label(candidate),
+                                selected = active,
+                                onTap = { kind = candidate },
+                            )
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                     ) {
                         Text(
@@ -2561,6 +2593,7 @@ private fun TransitionPickerSheet(
                 onValueChangeFinished = {},
                 valueRange = MIN_TRANSITION_MS.toFloat()..maxMs.toFloat(),
                 modifier = Modifier.fillMaxWidth(),
+                description = "转场时长",
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
@@ -2682,10 +2715,16 @@ private fun EditorHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
+                .minTouchTarget()
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(
                     enabled = onTitleClick != null,
                     onClick = { onTitleClick?.invoke() },
+                )
+                .a11yButton(
+                    "工程名称 " + title + "，点按重命名",
+                    enabled = onTitleClick != null,
+                    onTap = { onTitleClick?.invoke() },
                 )
                 .padding(vertical = 6.dp),
         )
@@ -2730,7 +2769,7 @@ private fun ExportPill(enabled: Boolean, onClick: () -> Unit) {
                 ),
             )
             .clickable(enabled = enabled, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
+            .a11yButton("导出", enabled = enabled, onTap = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2781,12 +2820,16 @@ private fun Transport(
                     onClickLabel = if (playing) "暂停" else "播放",
                     onClick = onToggle,
                 )
-                .semantics(mergeDescendants = true) {},
+                .a11yButton(
+                    if (playing) "暂停" else "播放",
+                    selected = playing,
+                    onTap = onToggle,
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            androidx.compose.material3.Icon(
+            Icon(
                 imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                contentDescription = if (playing) "暂停" else "播放",
+                contentDescription = null,
                 tint = Palette.Accent,
                 modifier = Modifier.size(22.dp),
             )
@@ -2798,9 +2841,18 @@ private fun Transport(
                 fontFeatureSettings = "tnum",
             ),
             color = Palette.Ink,
-            modifier = Modifier.pointerInput(Unit) {
-                detectTapGestures(onLongPress = { onLongPressTime() })
-            },
+            modifier = Modifier
+                .minTouchTarget()
+                .padding(horizontal = 4.dp)
+                // TalkBack reads the playhead; it updates only when the value
+                // changes, so scrubbing does not flood announcements.
+                .a11yNode(
+                    description = "播放头 " + formatTimelineTime(playheadMs) +
+                        "，共 " + formatTimelineTime(totalMs),
+                )
+                .pointerInput(Unit) {
+                    detectTapGestures(onLongPress = { onLongPressTime() })
+                },
         )
         StepButton(label = "+1 帧", description = "前进一帧") { onStep(frameMs) }
         StepButton(
@@ -2855,8 +2907,14 @@ private fun StepButton(
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(percent = 50))
             .background(if (active) Palette.Accent.copy(alpha = 0.20f) else Palette.SurfaceHi)
+            // 2 dp outline marks the active loop state (SPEC §16).
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = RoundedCornerShape(percent = 50),
+            )
             .clickable(onClickLabel = description, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
+            .a11yButton(description, selected = active, onTap = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -2874,7 +2932,12 @@ private fun PreviewRatioDivider(onDrag: (fractionDelta: Float) -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(14.dp)
+            // 48 dp drag target; the visual grabber stays thin (SPEC §16).
+            .heightIn(min = 48.dp)
+            .a11yNode(
+                description = "调整预览与时间轴的比例",
+                onTap = null,
+            )
             .pointerInput(Unit) {
                 detectDragGestures { change, dragAmount ->
                     change.consume()
@@ -3208,11 +3271,23 @@ private fun ClipInspector(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(RoundedCornerShape(6.dp))
+                                .border(
+                                    width = if (selected) 2.dp else 1.dp,
+                                    color = if (selected) Palette.Accent else Palette.Line,
+                                    shape = RoundedCornerShape(6.dp),
+                                )
                                 .clickable(
                                     onClickLabel = "跳到关键帧",
                                 ) {
                                     onSeekTo(KeyframeEval.timelineMsAt(clip, atMs))
                                 }
+                                .a11yButton(
+                                    "关键帧 " + formatTimelineTime(
+                                        KeyframeEval.timelineMsAt(clip, atMs),
+                                    ),
+                                    selected = selected,
+                                    onTap = { onSeekTo(KeyframeEval.timelineMsAt(clip, atMs)) },
+                                )
                                 .padding(vertical = 15.dp),
                         )
                     }
@@ -3386,7 +3461,12 @@ private fun KeyframeToggle(
             .clickable(
                 onClickLabel = if (onKey) "删除关键帧" else "添加关键帧",
             ) { onToggle(property) }
-            .semantics(mergeDescendants = true) {},
+            .a11yButton(
+                keyframePropertyLabel(property) +
+                    if (onKey) "，删除关键帧" else if (animated) "，跳转到关键帧" else "，添加关键帧",
+                selected = onKey,
+                onTap = { onToggle(property) },
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -3601,6 +3681,7 @@ private fun VideoInspector(
             valueRange = MIN_CLIP_SPEED..MAX_CLIP_SPEED,
             steps = SPEED_SLIDER_STEPS,
             modifier = Modifier.fillMaxWidth(),
+            description = "变速",
         )
         Text(
             text = formatSpeedSummary(clip),
@@ -3917,6 +3998,7 @@ private fun AudioClipInspector(
             )
         }
         AudioSlider(
+            description = "音量",
             value = clip.volume.coerceIn(0f, 2f),
             range = 0f..2f,
             onValueChange = { onClipChange(clip.copy(volume = it)) },
@@ -3929,6 +4011,7 @@ private fun AudioClipInspector(
             color = Palette.Muted,
         )
         AudioSlider(
+            description = "淡入",
             value = (clip.fadeInMs / 1000f).coerceIn(0f, 5f),
             range = 0f..5f,
             onValueChange = {
@@ -3943,6 +4026,7 @@ private fun AudioClipInspector(
             color = Palette.Muted,
         )
         AudioSlider(
+            description = "淡出",
             value = (clip.fadeOutMs / 1000f).coerceIn(0f, 5f),
             range = 0f..5f,
             onValueChange = {
@@ -3969,6 +4053,7 @@ private fun AudioSlider(
     onValueChange: (Float) -> Unit,
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
+    description: String,
 ) {
     var adjusting by remember { mutableStateOf(false) }
     GlassSlider(
@@ -3988,6 +4073,7 @@ private fun AudioSlider(
         },
         valueRange = range,
         modifier = Modifier.fillMaxWidth(),
+        description = description,
     )
 }
 
@@ -4002,8 +4088,14 @@ private fun TimeChip(label: String, active: Boolean, onClick: () -> Unit) {
             .heightIn(min = 48.dp)
             .clip(shape)
             .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+            // 2 dp outline on the active chip, not colour alone (SPEC §16).
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = shape,
+            )
             .clickable(onClickLabel = label, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
+            .a11yButton(label, selected = active, onTap = onClick)
             .padding(horizontal = 12.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -4024,7 +4116,7 @@ private fun PillButton(label: String, onClick: () -> Unit) {
             .clip(shape)
             .background(Palette.SurfaceHi)
             .clickable(onClickLabel = label, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
+            .a11yButton(label, onTap = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -4433,11 +4525,19 @@ private fun <T> ExportOptionRow(
                         .clip(shape)
                         .background(if (active) Palette.Accent else Palette.Surface)
                         .border(
-                            width = 1.dp,
+                            width = if (active) 2.dp else 1.dp,
                             color = if (active) Palette.Accent else Palette.Line,
                             shape = shape,
                         )
+                        // 48 dp hit area around the short label (SPEC §16).
+                        .heightIn(min = 48.dp)
                         .clickable(enabled = clickable) { onSelect(value) }
+                        .a11yButton(
+                            "$label $text",
+                            selected = active,
+                            enabled = clickable,
+                            onTap = { onSelect(value) },
+                        )
                         .padding(horizontal = 14.dp, vertical = 7.dp),
                 ) {
                     Text(

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,6 +49,8 @@ import androidx.compose.ui.unit.dp
 import com.mymd.app.model.MAX_TEXT_ANIM_MS
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
 import com.mymd.app.model.TextAnim
+import com.mymd.app.ui.components.MIN_TOUCH_DP
+import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.theme.Palette
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -411,6 +414,7 @@ fun TextControls(
                 modifier = Modifier.pointerInput(Unit) {
                     detectTapGestures(onPress = { onEditStart() })
                 },
+                description = "字号",
             )
             Spacer(Modifier.height(2.dp))
             Row(
@@ -423,16 +427,29 @@ fun TextControls(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                // 48 dp target; the swatch is drawn 26 dp (SPEC §16).
+                                .size(MIN_TOUCH_DP.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(textColor(hex))
-                                .border(
-                                    width = if (active) 2.dp else 1.dp,
-                                    color = if (active) Palette.Accent else Palette.Line,
-                                    shape = RoundedCornerShape(50),
-                                )
-                                .clickable { onStateChange(state.copy(colorHex = hex)) },
-                        )
+                                .clickable { onStateChange(state.copy(colorHex = hex)) }
+                                .a11yButton(
+                                    "文字颜色 " + label,
+                                    selected = active,
+                                    onTap = { onStateChange(state.copy(colorHex = hex)) },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(26.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(textColor(hex))
+                                    .border(
+                                        width = if (active) 2.dp else 1.dp,
+                                        color = if (active) Palette.Accent else Palette.Line,
+                                        shape = RoundedCornerShape(50),
+                                    ),
+                            )
+                        }
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = label,
@@ -463,6 +480,7 @@ fun TextControls(
             modifier = Modifier.pointerInput(Unit) {
                 detectTapGestures(onPress = { onEditStart() })
             },
+            description = "不透明度",
         )
         if (overlay != null && onOverlayChange != null) {
             Spacer(Modifier.height(10.dp))
@@ -743,15 +761,17 @@ private fun PillButton(label: String, active: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
             .border(
-                width = 1.dp,
+                width = if (active) 2.dp else 1.dp,
                 color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
                 shape = shape,
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .a11yButton(label, selected = active, onTap = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -766,16 +786,24 @@ private fun PillButton(label: String, active: Boolean, onClick: () -> Unit) {
 private fun SwatchDot(hex: String, active: Boolean, size: Int, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .size(size.dp)
+            .size(MIN_TOUCH_DP.dp)
             .clip(RoundedCornerShape(50))
-            .background(textColor(hex))
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = RoundedCornerShape(50),
-            )
-            .clickable(onClick = onClick),
-    )
+            .clickable(onClick = onClick)
+            .a11yButton("颜色 " + hex, selected = active, onTap = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(size.dp)
+                .clip(RoundedCornerShape(50))
+                .background(textColor(hex))
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = RoundedCornerShape(50),
+                ),
+        )
+    }
 }
 
 /**
@@ -805,6 +833,7 @@ private fun TextSlider(
             modifier = Modifier.pointerInput(Unit) {
                 detectTapGestures(onPress = { onStart() })
             },
+            description = label,
         )
     }
 }

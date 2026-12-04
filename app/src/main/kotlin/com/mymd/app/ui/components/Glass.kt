@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +46,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -104,14 +109,14 @@ fun GlassCard(
     )
 }
 
-/** 40dp glass square for header actions. */
+/** 48dp glass square for header actions (SPEC §16 hit area). */
 @Composable
 fun GlassIconButton(icon: ImageVector, description: String, onClick: () -> Unit) {
     val dark = Palette.dark
     PressableScale {
         Box(
             modifier = it
-                .size(40.dp)
+                .size(MIN_TOUCH_DP.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(
                     Brush.verticalGradient(
@@ -122,12 +127,13 @@ fun GlassIconButton(icon: ImageVector, description: String, onClick: () -> Unit)
                     ),
                 )
                 .border(1.dp, Palette.Line, RoundedCornerShape(14.dp))
-                .clickable(onClick = onClick),
+                .clickable(onClick = onClick)
+                .a11yButton(description, onTap = onClick),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = description,
+                contentDescription = null,
                 tint = Palette.Ink.copy(alpha = 0.82f),
                 modifier = Modifier.size(19.dp),
             )
@@ -184,7 +190,8 @@ fun AccentFab(
             modifier = modifier
                 .then(it)
                 .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-                .clickable(enabled = enabled, onClick = onClick),
+                .clickable(enabled = enabled, onClick = onClick)
+                .a11yButton(text, enabled = enabled, onTap = onClick),
             contentAlignment = Alignment.Center,
         ) {
             Box(
@@ -297,6 +304,7 @@ fun GlassSlider(
     steps: Int = 0,
     enabled: Boolean = true,
     thumbSize: Dp = 18.dp,
+    description: String? = null,
 ) {
     val span = valueRange.endInclusive - valueRange.start
     val fraction = ((value - valueRange.start) / (if (span > 0f) span else 1f)).coerceIn(0f, 1f)
@@ -306,7 +314,22 @@ fun GlassSlider(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(36.dp)
+            // 48 dp hit area; the drawn track stays 4 dp inside it (SPEC §16).
+            .heightIn(min = MIN_TOUCH_DP.dp)
+            .then(
+                if (description != null) {
+                    Modifier.a11ySlider(
+                        description = description,
+                        value = value,
+                        range = valueRange,
+                        steps = steps,
+                        onChange = latestOnChange,
+                        onFinished = latestOnFinished,
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .pointerInput(enabled, valueRange, steps) {
                 if (!enabled) return@pointerInput
                 val thumbRadius = thumbSize.toPx() / 2f
@@ -350,6 +373,7 @@ fun GlassRangeSlider(
     modifier: Modifier = Modifier,
     steps: Int = 0,
     enabled: Boolean = true,
+    description: String? = null,
 ) {
     val span = (valueRange.endInclusive - valueRange.start).let { if (it > 0f) it else 1f }
     val startFraction = ((startValue - valueRange.start) / span).coerceIn(0f, 1f)
@@ -361,7 +385,21 @@ fun GlassRangeSlider(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(40.dp)
+            .heightIn(min = MIN_TOUCH_DP.dp)
+            .then(
+                if (description != null) {
+                    Modifier.semantics {
+                        contentDescription = description
+                        progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(
+                            startValue,
+                            valueRange,
+                            steps,
+                        )
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .pointerInput(enabled, valueRange, steps) {
                 if (!enabled) return@pointerInput
                 val thumbRadius = 18.dp.toPx() / 2f

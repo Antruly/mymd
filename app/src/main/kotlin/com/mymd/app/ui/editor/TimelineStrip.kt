@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -88,6 +89,8 @@ import com.mymd.app.model.effectiveClips
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.endMs
 import com.mymd.app.model.trackOf
+import com.mymd.app.ui.components.a11yButton
+import com.mymd.app.ui.components.a11yNode
 import com.mymd.app.ui.theme.Palette
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -105,9 +108,9 @@ private const val HEADER_WIDTH_DP = 188f
 private const val MIN_CLIP_WIDTH_DP = 24f
 /** Minimum width that shows trim handles; 64 dp in 大触控模式. */
 private const val LARGE_MIN_CLIP_WIDTH_DP = 64f
-/** Trim handles grow a 12 dp invisible hit area on each side. */
-private const val HANDLE_TOUCH_EXPANSION_DP = 12f
-/** 大触控模式 handle hit area (20 dp each side). */
+/** Trim handles get a 24 dp invisible hit strip on each side (SPEC §16: ≥48 dp). */
+private const val HANDLE_TOUCH_EXPANSION_DP = 24f
+/** 大触控模式 handle hit area (20 dp each side, issue #23c). */
 private const val LARGE_HANDLE_TOUCH_DP = 20f
 private const val SNAP_THRESHOLD_DP = 8f
 private const val TRIM_THUMB_DP = 48f
@@ -118,7 +121,8 @@ private const val THUMB_CACHE_LIMIT = 24
 
 /** Keyframe diamond drawn radius and its (larger) tap target radius, dp. */
 private const val KEYFRAME_RADIUS_DP = 4f
-private const val KEYFRAME_TAP_DP = 12f
+/** 24 dp radius = 48 dp hit circle around each diamond (SPEC §16). */
+private const val KEYFRAME_TAP_DP = 24f
 internal const val MIN_CLIP_DURATION_MS = MIN_CLIP_MS
 
 internal enum class DragMode { PAN, SEEK, MOVE, TRIM_LEFT, TRIM_RIGHT, KEYFRAME }
@@ -308,6 +312,12 @@ fun TimelineStrip(
                             .clip(RoundedCornerShape(8.dp))
                             .background(Palette.SurfaceHi.copy(alpha = 0.45f))
                             .onSizeChanged { stripSize = it }
+                            // TalkBack: the ruler announces the playhead, and
+                            // the whole lane group announces selection/clips.
+                            .a11yNode(
+                                description = "时间轴，播放头 " + formatTimelineTime(playheadMs),
+                                live = true,
+                            )
                             .pointerInput(Unit) {
                                 timelineGestures(
                                     ppsProvider = { pps },
@@ -414,12 +424,31 @@ fun TimelineStrip(
                         onTap = onTransitionTap,
                         onLongPress = onTransitionLongPress,
                     )
+                    // Canvas clips have no semantics of their own: overlay one
+                    // invisible, non-sticky node per clip so TalkBack can walk
+                    // the timeline. Each node announces 片段 <名字>，<时长>，
+                    // 第 <n> 段，共 <m> 段 (SPEC §16, issue #23c).
+                    ClipA11yLayer(
+                        project = project,
+                        pps = pps,
+                        offsetSec = offsetSec,
+                        rulerHeight = rulerHeight,
+                        trackHeight = trackHeight,
+                        trackGap = trackGap,
+                        selectedClipId = selectedClipId,
+                        onSelect = onSelect,
+                    )
                 }
             }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp),
+                    .padding(start = HEADER_WIDTH_DP.dp + 4.dp, top = 4.dp)
+                    // The snap/tick row is an operator bar, not a screen edge:
+                    // Tell TalkBack what it controls (SPEC §16, issue #23c).
+                    .semantics(mergeDescendants = false) {
+                        contentDescription = "时间轴选项"
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -592,8 +621,21 @@ private fun DrawScope.drawStrip(
                 topLeft = Offset(x, clipTop),
                 size = Size(clipWidth, clipHeight),
                 cornerRadius = CornerRadius(6f * densityPx),
+                // Selection is never colour alone (SPEC §16): 2 dp border.
                 style = Stroke(width = (if (selected) 2f else 1f) * densityPx),
             )
+            if (selected) {
+                drawRoundRect(
+                    color = Palette.Ink.copy(alpha = 0.85f * trackAlpha),
+                    topLeft = Offset(x + 1f * densityPx, clipTop + 1f * densityPx),
+                    size = Size(
+                        (clipWidth - 2f * densityPx).coerceAtLeast(1f),
+                        (clipHeight - 2f * densityPx).coerceAtLeast(1f),
+                    ),
+                    cornerRadius = CornerRadius(5f * densityPx),
+                    style = Stroke(width = 2f * densityPx),
+                )
+            }
             if (clipWidth > 26f * densityPx) {
                 drawContext.canvas.nativeCanvas.save()
                 drawContext.canvas.nativeCanvas.clipRect(
@@ -935,16 +977,27 @@ private fun HeaderToggle(label: String, active: Boolean, description: String, on
             .size(48.dp)
             .clip(RoundedCornerShape(50))
             .clickable(onClickLabel = description, onClick = onClick)
-            .semantics(mergeDescendants = true) {
-                contentDescription = description
-            },
+            .a11yButton(description, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (active) Palette.Accent else Palette.Muted,
-        )
+        Box(
+            Modifier
+                .size(24.dp)
+                .clip(RoundedCornerShape(6.dp))
+                // Selection border, not colour alone (SPEC §16).
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Color.Transparent,
+                    shape = RoundedCornerShape(6.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) Palette.Accent else Palette.Muted,
+            )
+        }
     }
 }
 
@@ -955,8 +1008,14 @@ private fun SnapChip(label: String, active: Boolean, onClick: () -> Unit) {
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(percent = 50))
             .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+            // Active state adds a 2 dp outline, not just colour (SPEC §16).
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = RoundedCornerShape(percent = 50),
+            )
             .clickable(onClickLabel = label, onClick = onClick)
-            .semantics(mergeDescendants = true) {}
+            .a11yButton(label, selected = active, onTap = onClick)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1019,7 +1078,7 @@ private fun TrimThumbnail(
         if (frame != null) {
             Image(
                 bitmap = frame.asImageBitmap(),
-                contentDescription = "裁剪帧预览",
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1148,45 +1207,58 @@ private fun TransitionJoinLayer(
                 incoming,
                 incoming.transitionIn,
             )
+            val joinLabel = if (existing != null) {
+                "编辑转场 " + transitionSummary(existing.transition)
+            } else {
+                "添加转场"
+            }
             Box(
                 modifier = Modifier
                     .offset(x = x, y = laneTop + 2.dp)
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(percent = 50))
-                    .background(
-                        when {
-                            existing != null -> Palette.Accent
-                            else -> Palette.SurfaceHi
-                        },
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (existing != null) Palette.Accent else Palette.Line,
-                        shape = RoundedCornerShape(percent = 50),
-                    )
-                    .pointerInput(incoming.id, incoming.transitionIn, pps, offsetSec) {
-                        detectTapGestures(
-                            onTap = { onTap(incoming) },
-                            onLongPress = {
-                                if (existing != null) onLongPress(incoming) else onTap(incoming)
-                            },
-                        )
-                    },
+                    // 48 dp invisible hit area around the 22 dp badge (SPEC §16).
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .a11yButton(joinLabel, onTap = { onTap(incoming) }),
                 contentAlignment = Alignment.Center,
             ) {
-                if (existing != null) {
-                    val kind = incoming.transitionIn?.kind ?: TransitionKind.DISSOLVE
-                    Text(
-                        text = TransitionKind.shortLabel(kind),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Palette.OnAccent,
-                    )
-                } else {
-                    Text(
-                        text = "＋",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Palette.Muted,
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(
+                            when {
+                                existing != null -> Palette.Accent
+                                else -> Palette.SurfaceHi
+                            },
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (existing != null) Palette.Accent else Palette.Line,
+                            shape = RoundedCornerShape(percent = 50),
+                        )
+                        .pointerInput(incoming.id, incoming.transitionIn, pps, offsetSec) {
+                            detectTapGestures(
+                                onTap = { onTap(incoming) },
+                                onLongPress = {
+                                    if (existing != null) onLongPress(incoming) else onTap(incoming)
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (existing != null) {
+                        val kind = incoming.transitionIn?.kind ?: TransitionKind.DISSOLVE
+                        Text(
+                            text = TransitionKind.shortLabel(kind),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.OnAccent,
+                        )
+                    } else {
+                        Text(
+                            text = "＋",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.Muted,
+                        )
+                    }
                 }
             }
         }
@@ -1197,6 +1269,55 @@ private fun TransitionJoinLayer(
 internal fun transitionSummary(transition: Transition): String =
     "${TransitionKind.label(transition.kind)} · " +
         String.format(java.util.Locale.US, "%.1f s", transition.durationMs / 1000f)
+
+/**
+ * TalkBack overlay for the canvas timeline (issue #23c): one transparent node
+ * per clip, laid out where the clip is drawn. Nodes are clickable so TalkBack
+ * can select a clip, but the gesture layer underneath keeps pointer input, so
+ * normal dragging never hits this layer.
+ */
+@Composable
+private fun ClipA11yLayer(
+    project: Project,
+    pps: Float,
+    offsetSec: Float,
+    rulerHeight: androidx.compose.ui.unit.Dp,
+    trackHeight: androidx.compose.ui.unit.Dp,
+    trackGap: androidx.compose.ui.unit.Dp,
+    selectedClipId: String?,
+    onSelect: (Clip?) -> Unit,
+) {
+    val density = LocalDensity.current
+    val laneHeightPx = with(density) { trackHeight.toPx() }
+    project.tracks.forEachIndexed { trackIndex, track ->
+        val placements = track.effectiveClips().sortedBy { it.startMs }
+        val total = placements.size
+        placements.forEachIndexed { clipIndex, placement ->
+            val clip = placement.clip
+            val left = (placement.startMs / 1000f - offsetSec) * pps
+            val right = (placement.startMs / 1000f + placement.durationMs / 1000f - offsetSec) * pps
+            if (right <= 0f) return@forEachIndexed
+            val x = with(density) { left.coerceAtLeast(0f).toDp() }
+            val width = with(density) {
+                (right - left).coerceAtLeast(laneHeightPx).toDp()
+            }
+            val top = rulerHeight + (trackHeight + trackGap) * trackIndex
+            val label = clipLabel(clip)
+            val duration = formatTimelineTime(placement.durationMs)
+            Box(
+                Modifier
+                    .offset(x = x, y = top)
+                    .width(width)
+                    .height(trackHeight)
+                    .a11yNode(
+                        description = "片段 $label，$duration，第 ${clipIndex + 1} 段，共 $total 段",
+                        selected = clip.id == selectedClipId,
+                        onTap = { onSelect(clip) },
+                    ),
+            )
+        }
+    }
+}
 fun Project.mediaClipsInOrder(): List<Clip> =
     tracks.flatMap { track -> track.clips.sortedBy { it.timelineStartMs } }
 

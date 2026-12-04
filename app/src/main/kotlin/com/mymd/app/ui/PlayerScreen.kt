@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -107,6 +108,7 @@ import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.components.GlassIconButton
+import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.GlassSlider
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.util.formatDuration
@@ -430,6 +432,12 @@ internal fun PlaybackScreen(
                 ) {
                     controlsVisible = !controlsVisible
                     if (controlsVisible) interactionTick++
+                }
+                .a11yButton(
+                    if (controlsVisible) "隐藏播放控件" else "显示播放控件",
+                ) {
+                    controlsVisible = !controlsVisible
+                    if (controlsVisible) interactionTick++
                 },
         )
 
@@ -654,12 +662,13 @@ private fun CentrePlayButton(isPlaying: Boolean, onToggle: () -> Unit) {
                 interactionSource = interaction,
                 indication = null,
                 onClick = onToggle,
-            ),
+            )
+            .a11yButton(if (isPlaying) "暂停" else "播放", onTap = onToggle),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-            contentDescription = if (isPlaying) "暂停" else "播放",
+            contentDescription = null,
             tint = Palette.Ink,
             modifier = Modifier.size(34.dp),
         )
@@ -703,6 +712,7 @@ private fun PlayerBottomBar(
             modifier = Modifier
                 .weight(1f)
                 .padding(horizontal = 10.dp),
+            description = "播放进度",
         )
         Text(
             text = formatDuration(durationMs),
@@ -722,6 +732,7 @@ private fun LoopPill(loopMode: LoopMode, onClick: () -> Unit) {
     val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(
                 Brush.verticalGradient(
@@ -731,14 +742,24 @@ private fun LoopPill(loopMode: LoopMode, onClick: () -> Unit) {
                     ),
                 ),
             )
-            .border(1.dp, Palette.Line, shape)
+            // Active loop state gets a 2 dp outline (SPEC §16).
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = shape,
+            )
             .clickable(onClick = onClick)
+            .a11yButton(
+                "循环模式 " + loopMode.label,
+                selected = active,
+                onTap = onClick,
+            )
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = if (loopMode == LoopMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
-            contentDescription = "循环模式",
+            contentDescription = null,
             tint = tint,
             modifier = Modifier.size(15.dp),
         )

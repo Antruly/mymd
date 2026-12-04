@@ -134,6 +134,7 @@ class GlExporter(
         val emitter = ProgressEmitter(onProgress)
         try {
             emitter.emit(0f, "正在混合音频")
+            Log.i(TAG, "export pipeline=GL ${output.name}")
             Log.i(
                 TAG,
                 "export start ${output.name} ${width}x$height@$fps " +
@@ -255,14 +256,14 @@ class GlExporter(
             // explicit preset badly on static content, even though
             // KEY_BIT_RATE was correct. Run the compatibility pipeline instead
             // of handing the user a file at half the requested rate (#12c).
-            // Only single-track projects can fall back: TimelineExportPlan
-            // builds one concat chain and cannot composite a PIP track.
-            val canFallBack = RenderTimeline.visibleTracks(project).size <= 1
-            if (canFallBack && settings.missedBitrate(expectedKbps, actualKbps)) {
+            if (canUseCompatibilityExporter(project) &&
+                settings.missedBitrate(expectedKbps, actualKbps)
+            ) {
                 Log.w(
                     TAG,
                     "falling back to ffmpeg: ${actualKbps}k of ${expectedKbps}k requested",
                 )
+                Log.i(TAG, "export pipeline=ffmpeg (fallback bitrate)")
                 // Give the codecs and GL context back before the compatibility
                 // pass starts; the finally block then sees them already gone.
                 pipeline?.release()
@@ -287,8 +288,10 @@ class GlExporter(
                 )
                 if (fallback.ok) {
                     // The GL attempt is a throwaway; only the fallback file
-                    // should be left behind (and reported).
-                    output.delete()
+                    // should be left behind (and reported). When both passes
+                    // started in the same second the names collide, so never
+                    // delete the file the fallback just returned.
+                    deleteUnlessSame(output, fallback.file)
                     success = true
                     emitter.emit(1f, "导出完成")
                     return fallback
@@ -311,6 +314,47 @@ class GlExporter(
             Log.w(TAG, "export failed: ${t.message}", t)
             if (cancelledNow) {
                 return TimelineExportResult(false, null, "已取消")
+            }
+            // A codec that cannot be created/configured (HEVC on some software
+            // encoders, a >512 px HEVC frame, a missing surface mode) is a
+            // capability gap, not a broken project: the compatibility pipeline
+            // exists exactly for it. Only try it when the failed attempt did
+            // not get far enough to leave its own file behind, and only for
+            // projects the single-chain ffmpeg graph can composite.
+            if (canUseCompatibilityExporter(project)) {
+                Log.w(TAG, "GL export failed before encoding; retrying with ffmpeg", t)
+                Log.i(TAG, "export pipeline=ffmpeg (fallback error)")
+                // Hand the decoders and GL context back before ffmpeg opens its
+                // own; otherwise the four-instance decoder cap can refuse the
+                // compatibility pass its input.
+                runCatching { pipeline?.release() }
+                pipeline = null
+                runCatching { compositor?.stop() }
+                compositor = null
+                runCatching { inputSurface?.release() }
+                inputSurface = null
+                runCatching { encoder?.stop() }
+                runCatching { encoder?.release() }
+                encoder = null
+                runCatching { muxer?.release() }
+                muxer = null
+                emitter.emit(0.99f, "正在改用兼容编码")
+                val fallback = compatibilityExporter.export(
+                    project = project,
+                    settings = settings,
+                    onProgress = { fraction ->
+                        emitter.emit(0.99f + fraction * 0.01f, "正在改用兼容编码")
+                    },
+                    outputDir = outputDir,
+                )
+                deleteUnlessSame(output, fallback.file)
+                if (fallback.ok) {
+                    success = true
+                    emitter.emit(1f, "导出完成")
+                    return fallback
+                }
+                Log.w(TAG, "ffmpeg fallback failed: ${fallback.error}")
+                return TimelineExportResult(false, null, fallback.error ?: failureMessage(t))
             }
             return TimelineExportResult(false, null, failureMessage(t))
         } finally {
@@ -462,6 +506,21 @@ class GlExporter(
             else -> "导出失败，请重试"
         }
     }
+
+    /** Deletes the failed GL attempt, unless the fallback reused its path. */
+    private fun deleteUnlessSame(failed: File, fallback: File?) {
+        if (fallback == null || failed.absolutePath != fallback.absolutePath) {
+            failed.delete()
+        }
+    }
+
+    /**
+     * Whether [TimelineExportPlan] can composite [project] in one concat
+     * chain. Multiple visible video tracks (PIP) need the GL compositor, so
+     * the compatibility pipeline can only stand in for single-track projects.
+     */
+    private fun canUseCompatibilityExporter(project: Project): Boolean =
+        RenderTimeline.visibleTracks(project).size <= 1
 
     private fun uniqueOutput(
         dir: File,

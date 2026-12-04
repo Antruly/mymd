@@ -257,11 +257,18 @@ object TimelineExportPlan {
         // the pad is normally zero; it is there for odd/rounded dimensions.
         // This stays inside the same filter_complex because ffmpeg refuses a
         // -vf on a stream that already comes from a complex filtergraph.
+        //
+        // A frame-rate change is resampled here rather than left to `-r`: for
+        // an output slower than the project (30 -> 24) the output option pads
+        // one extra frame past the timeline end, so a 5.033 s project came out
+        // 5.083 s. The fps filter drops duplicates on the exact grid instead.
         val (outWidth, outHeight) = settings.targetSize(project.width, project.height)
+        val outFps = settings.effectiveFps(project)
+        val fpsStage = if (outFps != project.fps.coerceIn(1, 120)) ",fps=$outFps" else ""
         graph.append(
             "[$current]scale=$outWidth:$outHeight:force_original_aspect_ratio=decrease," +
                 "pad=$outWidth:$outHeight:(ow-iw)/2:(oh-ih)/2:color=black," +
-                "setsar=1,format=yuv420p[vout];",
+                "setsar=1$fpsStage,format=yuv420p[vout];",
         )
 
         val filter = graph.toString().trimEnd(';')

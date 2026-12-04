@@ -755,5 +755,30 @@ class TimelineExportPlanTest {
         assertTrue(args.containsAll(listOf("-r", project.fps.toString())))
         // The concat chain still runs at the project frame rate.
         assertTrue(filterOf(args).contains("fps=30"))
+        // The output stage has no extra resample: -r already matches it.
+        assertTrue(filterOf(args).contains("setsar=1,format=yuv420p[vout]"))
+    }
+
+    /**
+     * A slower output must be resampled inside the graph, not left to `-r`:
+     * x264/h264 pads one frame past the timeline when the output rate is
+     * lower than the source, turning a 5 s project at 30 fps into 5.083 s at
+     * 24 fps (issue #7).
+     */
+    @Test
+    fun explicitFpsIsResampledInTheOutputStage() {
+        val project = project(
+            listOf(Track("v", TrackKind.VIDEO, listOf(video("a", 0, 0, 2_000)))),
+        )
+        val args = TimelineExportPlan.build(
+            project,
+            "/out.mp4",
+            emptyMap(),
+            "",
+            settings = ExportSettings(fps = 24),
+        )
+
+        assertTrue(filterOf(args).contains("setsar=1,fps=24,format=yuv420p[vout]"))
+        assertTrue(args.containsAll(listOf("-r", "24")))
     }
 }

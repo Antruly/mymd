@@ -52,6 +52,18 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     /** Called once per second while playing with the measured frame rate. */
     var onFps: ((Int) -> Unit)? = null
 
+    /**
+     * The letterboxed picture inside the surface, in surface pixels (issue
+     * #49), whenever it changes. The Compose overlay layer maps the same
+     * normalised coordinates through this rect, so the selection handles wrap
+     * the rendered pixels.
+     */
+    var onGeometry: ((GlGeometry) -> Unit)? = null
+
+    /** Latest published picture rect; read once the surface exists. */
+    fun currentPictureRect(): PictureViewport =
+        compositor?.currentPictureRect() ?: PictureViewport.EMPTY
+
     /** Called with the running count of missed display callbacks while playing. */
     var onDroppedFrames: ((Long) -> Unit)? = null
 
@@ -165,6 +177,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private var blackTextureId = 0
 
+    /** Last geometry handed to [onGeometry], to dedupe callbacks. */
+    private var lastGeometry: GlGeometry = GlGeometry.EMPTY
+
     /** Source keys (`trackId|path`) whose codec could not be opened. */
     private val unavailable = HashSet<String>()
     private var fallbackTriggered = false
@@ -222,6 +237,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     override fun surfaceCreated(holder: SurfaceHolder) {
         val compositor = GlCompositor(holder.surface)
         this.compositor = compositor
+        compositor.setGeometryListener(::deliverGeometry)
         project?.let { compositor.setContentSize(it.width, it.height) }
         resize(holder)
         fallbackTriggered = false
@@ -308,6 +324,18 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         forceDraw = true
         pipelineReleased = false
         lastActivityNs = System.nanoTime()
+    }
+
+    /**
+     * Runs on the GL thread when the viewport or content size changes; hops to
+     * the main thread so Compose can read the new geometry (issue #49).
+     */
+    private fun deliverGeometry(geometry: GlGeometry) {
+        post {
+            if (geometry == lastGeometry) return@post
+            lastGeometry = geometry
+            onGeometry?.invoke(geometry)
+        }
     }
 
     // ---- frame loop ----------------------------------------------------------

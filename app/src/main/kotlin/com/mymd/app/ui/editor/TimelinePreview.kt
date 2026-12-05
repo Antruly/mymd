@@ -74,7 +74,9 @@ import com.mymd.app.model.pipClipAt
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.model.videoTransitionAt
+import com.mymd.app.render.GlGeometry
 import com.mymd.app.render.GlPreviewView
+import com.mymd.app.render.GlViewport
 import com.mymd.app.render.TransitionBlend
 import com.mymd.app.ui.components.TextFrame
 import com.mymd.app.ui.components.drawOverlaySelection
@@ -400,18 +402,43 @@ fun TimelinePreview(
         val containerWidth = maxWidth
         val containerHeight = maxHeight
         val aspect = project.width.toFloat() / project.height.toFloat()
-        val containerAspect = containerWidth.value / containerHeight.value
-        val frameWidth = if (aspect >= containerAspect) containerWidth else containerHeight * aspect
-        val frameHeight = if (aspect >= containerAspect) containerWidth / aspect else containerHeight
-        val frameSizePx = with(density) {
-            IntSize(frameWidth.roundToPx(), frameHeight.roundToPx())
+        val containerSizePx = with(density) {
+            Size(containerWidth.toPx(), containerHeight.toPx())
         }
-        Box(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .size(frameWidth, frameHeight)
-                .onSizeChanged(onPictureSize),
-        ) {
+        // Issue #49: the GL compositor renders the project into a letterboxed
+        // picture inside its surface, so only it knows where the picture
+        // really is. Overlays map through exactly that rect. Before the first
+        // geometry arrives — and for the ExoPlayer backend, which letterboxes
+        // the video inside its own view — the project-aspect fit of the
+        // container is the fallback.
+        var glGeometry by remember { mutableStateOf<GlGeometry?>(null) }
+        LaunchedEffect(useGl) { if (!useGl) glGeometry = null }
+        val fallbackPicture = pictureRect(containerSizePx, aspect)
+        val glPicture = remember(useGl, glGeometry, containerSizePx) {
+            if (!useGl) {
+                null
+            } else {
+                glGeometry
+                    ?.takeIf { it.viewportWidth > 0 && it.viewportHeight > 0 }
+                    ?.let { geometry ->
+                        GlViewport.intoBox(
+                            geometry,
+                            containerSizePx.width,
+                            containerSizePx.height,
+                        ).takeUnless { it.isEmpty }?.toPictureRect()
+                    }
+            }
+        }
+        val pictureBox = glPicture ?: fallbackPicture
+        val pictureSizePx = IntSize(
+            pictureBox.width.roundToInt(),
+            pictureBox.height.roundToInt(),
+        )
+
+        // The rendering surface fills the whole preview; the compositor (GL)
+        // or the player's RESIZE_MODE_FIT (ExoPlayer) puts black bars around
+        // the picture itself.
+        Box(Modifier.fillMaxSize()) {
             if (useGl) {
                 AndroidView(
                     factory = { ctx ->
@@ -424,6 +451,10 @@ fun TimelinePreview(
                             this.onSlowFrameRate = { latestOnSlowFrameRate() }
                             this.proxyProjectDir = latestProxyDir
                             this.proxyEnabled = latestProxyEnabled
+                            // The compositor publishes the letterboxed
+                            // picture rect whenever the surface or the project
+                            // aspect changes (issue #49).
+                            this.onGeometry = { geometry -> glGeometry = geometry }
                             this.onFallback = {
                                 glFailed = true
                                 latestOnGlFallback()
@@ -453,13 +484,14 @@ fun TimelinePreview(
                         view.proxyEnabled = latestProxyEnabled
                     },
                     onRelease = { view ->
+                        view.onGeometry = null
                         view.project = null
                         view.playing = false
                     },
                     // No Compose clip on this view: a graphics layer around a
                     // SurfaceView stops it punching a hole in the window and
-                    // the picture would never reach the screen. The parent Box
-                    // already clips to the picture bounds.
+                    // the picture would never reach the screen. The picture
+                    // layer below clips its own content.
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -477,11 +509,32 @@ fun TimelinePreview(
                     },
                     update = { view -> view.player = player },
                     onRelease = { view -> view.player = null },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(2.dp)),
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
+        }
+
+        // Everything below is authored in picture coordinates and placed on
+        // the picture rect, so Compose overlays and GL pixels share one frame.
+        Box(
+            modifier = Modifier
+                // Fractional offset, not IntOffset: the compositor's picture edge (and its
+                // half-pixel nudge) is on a fractional pixel, and in landscape one
+                // overlay pixel is ~4.5 project pixels, so rounding the origin
+                // would shift every overlay by up to 2 px (issue #49).
+                .offset(
+                    with(density) { pictureBox.left.toDp() },
+                    with(density) { pictureBox.top.toDp() },
+                )
+                .requiredSize(
+                    with(density) { pictureBox.width.toDp() },
+                    with(density) { pictureBox.height.toDp() },
+                )
+                .onSizeChanged {
+                    canvasSize = it
+                    onPictureSize(it)
+                },
+        ) {
             val image = bitmaps[playback.activeImagePath.orEmpty()]
             if (playback.activeImagePath != null) {
                 if (image != null) {
@@ -559,7 +612,7 @@ fun TimelinePreview(
                     clip = pipClip,
                     player = if (useGl) null else pipPlayback?.player,
                     image = pipImage,
-                    frameSize = frameSizePx,
+                    frameSize = pictureSizePx,
                 )
             }
 
@@ -647,8 +700,8 @@ fun TimelinePreview(
                 Modifier
                     .offset(0.dp - handleMarginDp, 0.dp - handleMarginDp)
                     .requiredSize(
-                        frameWidth + handleMarginDp * 2,
-                        frameHeight + handleMarginDp * 2,
+                        with(density) { pictureBox.width.toDp() } + handleMarginDp * 2,
+                        with(density) { pictureBox.height.toDp() } + handleMarginDp * 2,
                     )
                     .pointerInput(Unit) {
                         detectTapGestures(
@@ -906,7 +959,7 @@ fun TimelinePreview(
             // handles and two-finger pinch/rotate, one undo step per gesture.
             PipGestureLayer(
                 clip = pipClip,
-                frameSize = frameSizePx,
+                frameSize = pictureSizePx,
                 selected = pipSelected,
                 snapThresholdPx = overlaySnapPx,
                 onSelect = { id -> latestOnSelect(id) },

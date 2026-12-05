@@ -121,17 +121,39 @@ class RenderTimelineTest {
 
     @Test
     fun decoderCapIsTwoAndThirdTrackOverflows() {
+        // Tracks are listed top first; V1 is the base and is decoded so the
+        // background never disappears, then the topmost overlay (#52).
         val tracks = (1..3).map { i -> videoTrack("v$i", clip("c$i", 0L)) }
         val project = project(*tracks.toTypedArray())
         assertEquals(
-            listOf("v1", "v2"),
+            listOf("v3", "v1"),
             RenderTimeline.decoderTracks(project).map { it.id },
         )
         assertEquals(
-            listOf("v3"),
+            listOf("v2"),
             RenderTimeline.overflowTracks(project).map { it.id },
         )
         assertEquals(2, RenderTimeline.MAX_VIDEO_DECODERS)
+        // The badge only appears while the skipped track has a picture.
+        assertEquals(
+            listOf("v2"),
+            RenderTimeline.overflowTracksAt(project, 500L).map { it.id },
+        )
+        assertTrue(RenderTimeline.overflowTracksAt(project, 2_500L).isEmpty())
+    }
+
+    @Test
+    fun layersAtCompositesEveryVisibleVideoTrack() {
+        val project = project(
+            videoTrack("v3", clip("c", 0L, transform = Transform(scale = 0.3f))),
+            videoTrack("v2", clip("b", 0L, transform = Transform(scale = 0.6f, x = -0.5f))),
+            videoTrack("v1", clip("a", 0L)),
+        )
+        val textures = mapOf("v1" to 1, "v2" to 2, "v3" to 3)
+        val layers = RenderTimeline.layersAt(project, 500L, textures)
+        // Bottom track first; the compositor draws in list order.
+        assertEquals(listOf(1, 2, 3), layers.map { it.textureId })
+        assertTrue(layers[0].z < layers[1].z && layers[1].z < layers[2].z)
     }
 
     @Test

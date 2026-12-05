@@ -208,7 +208,10 @@ class TimelineFramePipeline(
     }
 
     private fun syncSlots(timelineMs: Long) {
-        val desired = RenderTimeline.decoderTracks(project)
+        // Export owns the whole decoder budget (`RenderArbiter`), so unlike the
+        // preview it opens every visible video track, not just the first two.
+        // The output therefore composites all of them in z-order (issue #52).
+        val desired = RenderTimeline.visibleTracks(project)
         val desiredIds = desired.mapTo(HashSet()) { it.id }
         slots.keys.toList().filter { it !in desiredIds }.forEach { releaseSlot(it) }
 
@@ -233,11 +236,13 @@ class TimelineFramePipeline(
             // late timestamp then costs one seek instead of decoding through.
             decoder.prepare(RenderTimeline.sliceAt(track, map, timelineMs)?.sourceMs ?: 0L)
             if (decoder.failed) {
-                Log.w(TAG, "decoder could not open ${File(source).name}")
-                unavailable += key
+                // Export must not silently drop a visible track: fail the GL
+                // pass so the compatibility exporter composites every track.
                 runCatching { decoder.release() }
                 compositor.releaseExternalTexture(external.handle)
-                return@forEach
+                throw IllegalStateException(
+                    "decoder could not open ${File(source).name} for track ${track.id}",
+                )
             }
             slots[track.id] = Slot(track.id, map, track, source, decoder, external)
         }

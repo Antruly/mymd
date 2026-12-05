@@ -22,9 +22,6 @@ const val PIP_DEFAULT_SCALE = 0.4f
 /** Offset that puts a [PIP_DEFAULT_SCALE] box in the top-right corner. */
 const val PIP_DEFAULT_OFFSET = 0.5f
 
-/** Highest video track count before an import is refused (EDITOR-SPEC §1.3). */
-const val MAX_VIDEO_TRACKS = 2
-
 /** The default PIP placement: 40 % of the frame, top-right with a 5 % margin. */
 fun defaultPipTransform(): Transform = Transform(
     scale = PIP_DEFAULT_SCALE,

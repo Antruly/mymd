@@ -634,12 +634,12 @@ class GlExporter(
     }
 
     /**
-     * Whether [TimelineExportPlan] can composite [project] in one concat
-     * chain. Multiple visible video tracks (PIP) need the GL compositor, so
-     * the compatibility pipeline can only stand in for single-track projects.
+     * Whether [com.mymd.app.edit.TimelineExportPlan] can stand in for the GL
+     * pass. The compatibility graph now overlays every PIP video track on the
+     * base chain in z-order (issue #52), so it is usable for any project. A GL
+     * failure still falls back rather than leaving the user without a file.
      */
-    private fun canUseCompatibilityExporter(project: Project): Boolean =
-        RenderTimeline.visibleTracks(project).size <= 1
+    private fun canUseCompatibilityExporter(project: Project): Boolean = true
 
     private fun uniqueOutput(
         dir: File,

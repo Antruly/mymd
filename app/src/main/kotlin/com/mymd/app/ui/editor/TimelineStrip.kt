@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
@@ -85,6 +86,7 @@ import com.mymd.app.model.Transition
 import com.mymd.app.model.TransitionKind
 import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.builtinStickerLabel
+import com.mymd.app.model.defaultTrackName
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.effectiveClipOf
 import com.mymd.app.model.effectiveClips
@@ -111,7 +113,17 @@ private const val TRACK_HEIGHT_DP = 56f
 /** `大触控模式` adds 8 dp to every lane (EDITOR-SPEC §16, issue #23b). */
 private const val LARGE_TRACK_HEIGHT_DP = 64f
 private const val TRACK_GAP_DP = 4f
-private const val HEADER_WIDTH_DP = 188f
+/**
+ * Header column: icon + `文字 2`-style names + three 48 dp toggles. Wide
+ * enough that the per-kind number stays readable (issue #52).
+ */
+private const val HEADER_WIDTH_DP = 216f
+/**
+ * Rows visible before the strip scrolls vertically (issue #52). The ruler is
+ * pinned above them, so eight tracks stay reachable without the strip growing
+ * past the editor page.
+ */
+private const val MAX_VISIBLE_TRACK_ROWS = 5
 private const val MIN_CLIP_WIDTH_DP = 24f
 /** Minimum width that shows trim handles; 64 dp in 大触控模式. */
 private const val LARGE_MIN_CLIP_WIDTH_DP = 64f
@@ -262,6 +274,8 @@ fun TimelineStrip(
 ) {
     var pps by remember { mutableFloatStateOf(project.zoomPxPerSec) }
     var offsetSec by remember { mutableFloatStateOf(0f) }
+    /** Vertical scroll of the track lanes, in pixels; the ruler stays put. */
+    var scrollYPx by remember { mutableFloatStateOf(0f) }
     var snapGuide by remember { mutableStateOf<SnapResult?>(null) }
     var zoomLabel by remember { mutableStateOf("") }
     var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
@@ -337,7 +351,20 @@ fun TimelineStrip(
     val rulerHeight = RULER_HEIGHT_DP.dp
     val trackHeight = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP).dp
     val trackGap = TRACK_GAP_DP.dp
-    val viewportHeight = rulerHeight + (trackHeight + trackGap) * project.tracks.size + 4.dp
+    val laneHeight = trackHeight + trackGap
+    val fullHeight = rulerHeight + laneHeight * project.tracks.size + 4.dp
+    val cappedHeight = rulerHeight + laneHeight * MAX_VISIBLE_TRACK_ROWS + 4.dp
+    // Past five rows the strip keeps a fixed height and the lanes scroll
+    // under the pinned ruler (issue #52).
+    val viewportHeight = minOf(fullHeight, cappedHeight)
+    val trackViewportPx = with(LocalDensity.current) { (viewportHeight - rulerHeight).toPx() }
+    val trackContentPx = with(LocalDensity.current) { (laneHeight * project.tracks.size).toPx() }
+    val maxScrollPx = (trackContentPx - trackViewportPx).coerceAtLeast(0f)
+    LaunchedEffect(maxScrollPx) { scrollYPx = scrollYPx.coerceIn(0f, maxScrollPx) }
+    fun scrollBy(dyPx: Float) {
+        val next = (scrollYPx - dyPx).coerceIn(0f, maxScrollPx)
+        if (next != scrollYPx) scrollYPx = next
+    }
     // Effective placements are laid out once per project edit, not per draw:
     // drawStrip, the join badges and the a11y nodes all reuse them, so a
     // 30-minute track is not re-sorted on every playhead tick (issue #22b).
@@ -409,6 +436,9 @@ fun TimelineStrip(
                                 thresholdPx = thresholdPx,
                                 originPx = originPx,
                                 centerPlayheadOnPan = centerPlayheadOnPan,
+                                scrollProvider = { scrollYPx },
+                                setScroll = { scrollYPx = it },
+                                maxScrollProvider = { maxScrollPx },
                                 onSelect = { onSelectState(it) },
                                 onSeek = { onSeekState(it) },
                                 onSeekStart = { onSeekStartState() },
@@ -490,6 +520,7 @@ fun TimelineStrip(
                         largeTouch = largeTouch,
                         placementsByTrack = placementsByTrack,
                         dragTargetRow = dragTargetRow,
+                        scrollYPx = scrollYPx,
                     )
                 }
                 trimPreview?.let { preview ->
@@ -516,6 +547,7 @@ fun TimelineStrip(
                     trackGap = trackGap,
                     onTap = onTransitionTap,
                     onLongPress = onTransitionLongPress,
+                    scrollYPx = scrollYPx,
                 )
                 // Canvas clips have no semantics of their own: overlay one
                 // invisible, non-sticky node per clip so TalkBack can walk
@@ -534,6 +566,7 @@ fun TimelineStrip(
                     selectedClipId = selectedClipId,
                     selectedClipIds = selectedClipIds,
                     onSelect = onSelect,
+                    scrollYPx = scrollYPx,
                 )
                 // Labels are part of the same strip: at offset 0 they sit at the
                 // left edge; any pan slides them out with the ruler and clips.
@@ -554,6 +587,7 @@ fun TimelineStrip(
                     onToggleLock = onToggleLock,
                     onReorder = onTrackReorder,
                     onPanBy = ::panBy,
+                    scrollPx = scrollYPx,
                 )
             }
             Row(
@@ -607,6 +641,8 @@ private fun DrawScope.drawStrip(
     placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>> = emptyMap(),
     /** Row highlighted as the drop target during a long-press drag (#51). */
     dragTargetRow: Int? = null,
+    /** Vertical lane scroll; the ruler stays pinned above the lanes (#52). */
+    scrollYPx: Float = 0f,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP) * densityPx
@@ -709,8 +745,11 @@ private fun DrawScope.drawStrip(
         color = Palette.Vault.toArgb()
         textSize = 8.sp.toPx()
     }
+    // Lanes scroll underneath the ruler; clipping keeps a half-row from
+    // painting over the pinned ticks and labels (issue #52).
+    clipRect(left = 0f, top = rulerPx, right = width, bottom = height) {
     project.tracks.forEachIndexed { index, track ->
-        val top = rulerPx + index * (lanePx + gapPx)
+        val top = rulerPx + index * (lanePx + gapPx) - scrollYPx
         val laneColor = laneColor(track.kind)
         val isDropTarget = index == dragTargetRow
         drawRoundRect(
@@ -938,6 +977,7 @@ private fun DrawScope.drawStrip(
             }
         }
     }
+    }
 
     snapGuide?.let { guide ->
         val x = originPx + (guide.timeMs / 1000f - offsetSec) * pps
@@ -1040,17 +1080,32 @@ private fun TrackHeaders(
     onToggleLock: (Track) -> Unit,
     onReorder: (List<String>) -> Unit,
     onPanBy: (Float) -> Unit = {},
+    /** Vertical lane scroll shared with the canvas (#52). */
+    scrollPx: Float = 0f,
 ) {
     val tracksState by rememberUpdatedState(tracks)
     val onPanByState by rememberUpdatedState(onPanBy)
     val cellHeightPx = trackHeight.value * densityPx
     Column(modifier.width(headerWidth).fillMaxHeight()) {
         Spacer(Modifier.height(rulerHeight))
+        // Headers move with the lanes but the ruler row above them does not.
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clipToBounds(),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .offset(y = with(LocalDensity.current) { (-scrollPx).toDp() }),
+            ) {
         tracks.forEachIndexed { index, track ->
             TrackHeaderCell(
                 track = track,
-                // Number tracks within their own kind (V1/V2, 文字 1, …).
-                index = tracks.take(index + 1).count { it.kind == track.kind } - 1,
+                // Number tracks within their own kind from the bottom up, so
+                // the base track is V1 and one added above it is V2 (#52).
+                index = tracks.drop(index).count { it.kind == track.kind } - 1,
                 onToggleMute = { onToggleMute(track) },
                 onToggleVisible = { onToggleVisible(track) },
                 onToggleLock = { onToggleLock(track) },
@@ -1099,6 +1154,8 @@ private fun TrackHeaders(
                         }
                     },
             )
+        }
+            }
         }
     }
 }
@@ -1304,13 +1361,6 @@ internal fun trackIcon(kind: TrackKind): String = when (kind) {
     TrackKind.STICKER -> "S"
 }
 
-internal fun defaultTrackName(kind: TrackKind, index: Int): String = when (kind) {
-    TrackKind.VIDEO -> "V${index + 1}"
-    TrackKind.AUDIO -> "A${index + 1}"
-    TrackKind.TEXT -> "文字 ${index + 1}"
-    TrackKind.STICKER -> "贴纸 ${index + 1}"
-}
-
 internal fun laneColor(kind: TrackKind): Color = when (kind) {
     TrackKind.VIDEO -> Palette.Accent2
     TrackKind.AUDIO -> Palette.Vault
@@ -1377,6 +1427,8 @@ private fun TransitionJoinLayer(
     trackGap: androidx.compose.ui.unit.Dp,
     onTap: (Clip) -> Unit,
     onLongPress: (Clip) -> Unit,
+    /** Vertical lane scroll; badges move with their lanes (#52). */
+    scrollYPx: Float = 0f,
 ) {
     project.tracks.forEachIndexed { index, track ->
         if (track.kind != TrackKind.VIDEO || track.locked) return@forEachIndexed
@@ -1402,7 +1454,11 @@ private fun TransitionJoinLayer(
             // `x` is in strip pixels; convert before offsetting in dp.
             val xPx = originPx + ((joinMs / 1000f - offsetSec) * pps) - 11f
             val x = with(LocalDensity.current) { xPx.toDp() }
-            val laneTop = rulerHeight + (trackHeight + trackGap) * index
+            val laneTop = rulerHeight + (trackHeight + trackGap) * index -
+                with(LocalDensity.current) { scrollYPx.toDp() }
+            // A row scrolled under the pinned ruler keeps its clip pixels but
+            // not its tap targets.
+            if (laneTop + trackHeight <= rulerHeight) return@forEachIndexed
             val existing = TransitionWindow.overlapFor(
                 outgoing,
                 incoming,
@@ -1491,9 +1547,12 @@ private fun ClipA11yLayer(
     selectedClipId: String?,
     selectedClipIds: Set<String> = emptySet(),
     onSelect: (Clip?) -> Unit,
+    /** Vertical lane scroll; nodes follow their lanes (#52). */
+    scrollYPx: Float = 0f,
 ) {
     val density = LocalDensity.current
     val laneHeightPx = with(density) { trackHeight.toPx() }
+    val scrollDp = with(density) { scrollYPx.toDp() }
     project.tracks.forEachIndexed { trackIndex, track ->
         val placements = placementsByTrack[track.id] ?: return@forEachIndexed
         val total = placements.size
@@ -1512,7 +1571,8 @@ private fun ClipA11yLayer(
             val width = with(density) {
                 (right - left).coerceAtLeast(laneHeightPx).toDp()
             }
-            val top = rulerHeight + (trackHeight + trackGap) * trackIndex
+            val top = rulerHeight + (trackHeight + trackGap) * trackIndex - scrollDp
+            if (top + trackHeight <= rulerHeight) return@forEachIndexed
             val label = clipLabel(clip)
             val duration = formatTimelineTime(placement.durationMs)
             Box(
@@ -1554,6 +1614,10 @@ private suspend fun PointerInputScope.timelineGestures(
     thresholdPx: Float,
     /** Screen x where timeline time equals [offsetProvider]. */
     originPx: Float = 0f,
+    /** Vertical lane scroll in pixels, shared with the canvas (#52). */
+    scrollProvider: () -> Float = { 0f },
+    setScroll: (Float) -> Unit = {},
+    maxScrollProvider: () -> Float = { 0f },
     /** Keep the playhead centred while content is dragged (landscape). */
     centerPlayheadOnPan: Boolean = false,
     onSelect: (Clip?) -> Unit,
@@ -1612,18 +1676,24 @@ private suspend fun PointerInputScope.timelineGestures(
         val offsetAtDown = offsetProvider()
         val projectAtDown = projectProvider()
         val ruler = down.position.y < rulerPx
+        // Row hit-testing works in content space; the ruler is not scrolled.
+        val scrollAtDown = scrollProvider()
 
         fun trackAt(y: Float): Track? {
             if (y < rulerPx) return null
-            val laneIndex = ((y - rulerPx) / (trackPx + gapPx)).toInt()
-            val within = (y - rulerPx) - laneIndex * (trackPx + gapPx)
+            val contentY = y - rulerPx + scrollAtDown
+            if (contentY < 0f) return null
+            val laneIndex = (contentY / (trackPx + gapPx)).toInt()
+            val within = contentY - laneIndex * (trackPx + gapPx)
             return projectAtDown.tracks.getOrNull(laneIndex)?.takeIf { within < trackPx }
         }
 
         fun rowAt(y: Float): Int? {
             if (y < rulerPx) return null
-            val laneIndex = ((y - rulerPx) / (trackPx + gapPx)).toInt()
-            val within = (y - rulerPx) - laneIndex * (trackPx + gapPx)
+            val contentY = y - rulerPx + scrollAtDown
+            if (contentY < 0f) return null
+            val laneIndex = (contentY / (trackPx + gapPx)).toInt()
+            val within = contentY - laneIndex * (trackPx + gapPx)
             return laneIndex.takeIf {
                 it in projectAtDown.tracks.indices && within < trackPx
             }
@@ -1668,8 +1738,9 @@ private suspend fun PointerInputScope.timelineGestures(
         val laneTop: Float = when {
             down.position.y < rulerPx -> rulerPx
             else -> {
-                val index = ((down.position.y - rulerPx) / (trackPx + gapPx)).toInt()
-                rulerPx + index * (trackPx + gapPx)
+                val contentY = down.position.y - rulerPx + scrollAtDown
+                val index = (contentY / (trackPx + gapPx)).toInt()
+                rulerPx + index * (trackPx + gapPx) - scrollAtDown
             }
         }
         // Keyframe diamonds are hit before trim edges and clip moves, but only
@@ -1824,7 +1895,9 @@ private suspend fun PointerInputScope.timelineGestures(
             totalDy += delta.y
             // A long-press drag counts vertical motion too, so a pure row
             // change is an edit, not a still finger.
-            val crossedSlop = if (longPressDrag) {
+            val crossedSlop = if (longPressDrag || mode == DragMode.PAN ||
+                mode == DragMode.MOVE
+            ) {
                 totalDx * totalDx + totalDy * totalDy > slop * slop
             } else {
                 abs(totalDx) > slop
@@ -1858,6 +1931,11 @@ private suspend fun PointerInputScope.timelineGestures(
             if (moved) {
                 when (mode) {
                     DragMode.PAN -> {
+                        if (abs(totalDy) > abs(totalDx)) {
+                            // Vertical drags over the lanes scroll the track
+                            // rows under the pinned ruler (issue #52).
+                            setScroll((scrollProvider() - delta.y).coerceIn(0f, maxScrollProvider()))
+                        } else {
                         val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().effectiveDurationMs())
                         val nextOffset = (offsetProvider() - delta.x / ppsProvider())
                             .coerceIn(0f, maxOffset)
@@ -1870,6 +1948,7 @@ private suspend fun PointerInputScope.timelineGestures(
                                 .roundToLong()
                                 .coerceIn(0L, projectProvider().effectiveDurationMs())
                             onSeek(centreMs)
+                        }
                         }
                     }
                     DragMode.SEEK -> onSeek(
@@ -1966,6 +2045,12 @@ private suspend fun PointerInputScope.timelineGestures(
                         }
                     }
                     DragMode.MOVE, DragMode.TRIM_LEFT, DragMode.TRIM_RIGHT -> {
+                        if (mode == DragMode.MOVE && abs(totalDy) > abs(totalDx)) {
+                            // A vertical drag on a clip scrolls the lanes
+                            // instead of sliding it in time (#52), so hidden
+                            // rows stay reachable even when every lane is full.
+                            setScroll((scrollProvider() - delta.y).coerceIn(0f, maxScrollProvider()))
+                        } else {
                         val base = origin
                         if (base != null && projectProvider().trackOf(base.id)?.locked != true) {
                             // Every mode snaps its own leading edge to targets
@@ -2030,6 +2115,7 @@ private suspend fun PointerInputScope.timelineGestures(
                                 if (snap == null) onClearSnap()
                                 lastSnap = snap
                             }
+                        }
                         }
                     }
                     DragMode.MOVE_GROUP -> {

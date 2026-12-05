@@ -193,12 +193,14 @@ import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.VaultClipSupport
 import com.mymd.app.model.VaultEntry
 import com.mymd.app.model.addClip
+import com.mymd.app.model.addTrack
 import com.mymd.app.model.addVideoClip
 import com.mymd.app.model.builtinStickerLabel
 import com.mymd.app.model.clampPipAlpha
 import com.mymd.app.model.clampPipTransform
 import com.mymd.app.model.defaultPipTransform
 import com.mymd.app.model.defaultStickerTransform
+import com.mymd.app.model.defaultTrackName
 import com.mymd.app.model.deleteClip
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.effectiveDurationMs
@@ -1297,6 +1299,19 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     }
 
     /**
+     * `+ 视频轨` / `+ 文字轨` / `+ 贴纸轨` / `+ 音频轨` (issue #52). There is no
+     * per-kind limit; the new track is named within its kind and inserted
+     * above its siblings, so it composites in front of them.
+     */
+    fun addTrackOfKind(kind: TrackKind) {
+        val base = project ?: return
+        val next = base.addTrack(kind, newTrackId = UUID.randomUUID().toString())
+        commitEdit { next }
+        refreshPlayback()
+        showToast("已添加${trackKindLabel(kind)}")
+    }
+
+    /**
      * Material panel `添加`: every selected item becomes a clip on the first
      * track of [kind], starting at the playhead and packed back to back.
      * `reflowTracks` keeps the track non-overlapping if something already sits
@@ -1778,6 +1793,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 onTransitionLongPress = { clip -> transitionActionsFor = clip.id },
                 modifier = slotModifier,
             )
+            Spacer(Modifier.height(6.dp))
+            TrackAddRow(onAdd = ::addTrackOfKind)
         }
     }
     // Icon toolbar (剪辑 / 分割 / 撤销 / 重做 / 文字 / 贴纸 / 导出). Portrait keeps
@@ -2147,6 +2164,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 val trackLabel = selectedTrack?.let { t ->
                                     val kindIndex = current.tracks
                                         .filter { it.kind == t.kind }
+                                        .asReversed()
                                         .indexOfFirst { it.id == t.id }
                                         .coerceAtLeast(0)
                                     defaultTrackName(t.kind, kindIndex)
@@ -2739,6 +2757,58 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 }
             },
         )
+    }
+}
+
+/** Chinese label of a track kind used by the add-track actions (issue #52). */
+private fun trackKindLabel(kind: TrackKind): String = when (kind) {
+    TrackKind.VIDEO -> "视频轨"
+    TrackKind.AUDIO -> "音频轨"
+    TrackKind.TEXT -> "文字轨"
+    TrackKind.STICKER -> "贴纸轨"
+}
+
+/**
+ * `+ 视频轨 / + 文字轨 / + 贴纸轨 / + 音频轨` under the strip (issue #52).
+ * Each action inserts one more track of that kind; horizontal scrolling keeps
+ * all four reachable on narrow screens and at large font scales.
+ */
+@Composable
+private fun TrackAddRow(onAdd: (TrackKind) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        listOf(TrackKind.VIDEO, TrackKind.TEXT, TrackKind.STICKER, TrackKind.AUDIO)
+            .forEach { kind ->
+                val label = "+ " + trackKindLabel(kind)
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable(onClickLabel = label) { onAdd(kind) }
+                        .a11yButton(label, onTap = { onAdd(kind) }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(ControlHeight.sm)
+                            .clip(Radii.controlShape)
+                            .background(Palette.SurfaceHi)
+                            .border(1.dp, Palette.Line, Radii.controlShape)
+                            .padding(horizontal = Spacing.sm),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.Muted,
+                        )
+                    }
+                }
+            }
     }
 }
 

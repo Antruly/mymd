@@ -77,8 +77,10 @@ import com.mymd.app.model.videoTransitionAt
 import com.mymd.app.render.GlGeometry
 import com.mymd.app.render.GlPreviewView
 import com.mymd.app.render.GlViewport
+import com.mymd.app.render.RenderTimeline
 import com.mymd.app.render.TransitionBlend
 import com.mymd.app.ui.components.TextFrame
+import com.mymd.app.ui.components.a11yNode
 import com.mymd.app.ui.components.drawOverlaySelection
 import com.mymd.app.ui.components.drawStickerClip
 import com.mymd.app.ui.components.drawTextOverlay
@@ -222,6 +224,14 @@ fun TimelinePreview(
     }
 
     val overlayClips = project.overlayClipsInDrawOrderAt(playhead)
+    // Visible video tracks beyond the preview's two-decoder budget (issue
+    // #52): the GL compositor skips them and this badge says why. Export has
+    // its own decoder budget and still composites every track.
+    val budgetOverflow = if (useGl) {
+        RenderTimeline.overflowTracksAt(project, playhead)
+    } else {
+        emptyList()
+    }
     // The second video track's clip under the playhead; absent in its gaps,
     // which hides the overlay layer entirely.
     val pipClip = project.pipClipAt(playhead)?.clip
@@ -688,6 +698,32 @@ fun TimelinePreview(
                         start = Offset(0f, y),
                         end = Offset(size.width, y),
                         strokeWidth = 1.5f,
+                    )
+                }
+            }
+
+            // Third and further video tracks stay out of the preview because
+            // the decoder budget is two (`RenderTimeline.MAX_VIDEO_DECODERS`).
+            // The badge documents the rule instead of silently dropping a
+            // picture; export composites all of them (issue #52).
+            if (budgetOverflow.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Palette.Surface.copy(alpha = 0.88f))
+                        .border(1.dp, Palette.Line, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .a11yNode(
+                            description = "超出解码预算，${budgetOverflow.size} 条视频轨未在预览中显示",
+                            live = true,
+                        ),
+                ) {
+                    Text(
+                        text = "超出解码预算",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
                     )
                 }
             }

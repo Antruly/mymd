@@ -71,6 +71,18 @@ data class Project(
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
 
 /**
+ * Default name of the [index]-th track of [kind] counted from the bottom of
+ * the list, so the base video track is V1 and a track added above it is V2.
+ * Numbers are per kind, never global (issue #52).
+ */
+fun defaultTrackName(kind: TrackKind, index: Int): String = when (kind) {
+    TrackKind.VIDEO -> "V${index + 1}"
+    TrackKind.AUDIO -> "A${index + 1}"
+    TrackKind.TEXT -> "文字 ${index + 1}"
+    TrackKind.STICKER -> "贴纸 ${index + 1}"
+}
+
+/**
  * One track. [visible] hides its pixels in the preview; [locked] blocks drag
  * and trim but still allows selection. List order is compositing order: the
  * first track is drawn on top.
@@ -756,7 +768,14 @@ fun Project.removeClip(clipId: String): Project = copy(
 fun Project.addClip(kind: TrackKind, clip: Clip): Project {
     val index = tracks.indexOfFirst { it.kind == kind }
     if (index < 0) {
-        return copy(tracks = tracks + Track(id = "track-$kind", kind = kind, clips = listOf(clip)))
+        return copy(
+            tracks = tracks + Track(
+                id = "track-$kind",
+                kind = kind,
+                clips = listOf(clip),
+                name = nextTrackName(kind),
+            ),
+        )
     }
     return copy(
         tracks = tracks.mapIndexed { i, track ->
@@ -765,18 +784,56 @@ fun Project.addClip(kind: TrackKind, clip: Clip): Project {
     )
 }
 
+/**
+ * Inserts an empty track of [kind] (issue #52). There is no per-kind limit:
+ * the new track is named within its kind (V3, 文字 2, …) and placed directly
+ * above the other tracks of the same kind, so it composites in front of them.
+ * An audio track has no pixels, but keeping it next to its siblings means the
+ * `A1/A2` rows stay together in the strip.
+ */
+fun Project.addTrack(kind: TrackKind, newTrackId: String): Project {
+    val track = Track(
+        id = newTrackId,
+        kind = kind,
+        clips = emptyList(),
+        name = nextTrackName(kind),
+    )
+    val firstSame = tracks.indexOfFirst { it.kind == kind }
+    val insertAt = if (firstSame >= 0) firstSame else tracks.size
+    return copy(
+        tracks = tracks.toMutableList().apply { add(insertAt, track) },
+    )
+}
+
+/**
+ * Next unused default name of [kind], counted within the kind only. Explicit
+ * names such as V2 are skipped even when a lower-numbered track was deleted,
+ * so two tracks never share a visible name.
+ */
+internal fun Project.nextTrackName(kind: TrackKind): String {
+    val used = tracks
+        .filter { it.kind == kind }
+        .mapNotNull { track -> track.name?.let { name -> Regex("""(\d+)\s*$""").find(name) } }
+        .mapNotNull { match -> match.groupValues.getOrNull(1)?.toIntOrNull() }
+        .toSet()
+    var number = tracks.count { it.kind == kind } + 1
+    while (number in used) number++
+    return defaultTrackName(kind, number - 1)
+}
+
 /** Appends [clip] to a specific track; unknown ids leave the project unchanged. */
 fun Project.addClipToTrack(trackId: String, clip: Clip): Project = updateTrack(trackId) { track ->
     track.copy(clips = track.clips + clip)
 }
 
 /**
- * Adds a video [clip] where it belongs (issue #11): the base track takes it
- * while that track is empty, otherwise it goes to the second video track
- * `V2`, which is created on first use directly above `V1` in compositing
- * order. Never grows beyond [MAX_VIDEO_TRACKS]; with two tracks present the
- * clip joins `V2`. A clip landing on `V2` without an explicit transform gets
- * [defaultPipTransform] so it appears as a 40 % inset instead of full-frame.
+ * Adds a video [clip] where it belongs (issue #11, issue #52): the base track
+ * takes it while that track is empty, otherwise it goes to the first PIP track
+ * above the base, which is created on first use. This is a placement
+ * preference, not a cap: the user can add any number of video tracks with
+ * [addTrack] and drag clips between them. A clip landing on a PIP track
+ * without an explicit transform gets [defaultPipTransform] so it appears as a
+ * 40 % inset instead of full-frame.
  */
 fun Project.addVideoClip(clip: Clip, newTrackId: String): Project {
     val videoTracks = tracks.filter { it.kind == TrackKind.VIDEO }
@@ -821,6 +878,21 @@ fun Project.addVideoClip(clip: Clip, newTrackId: String): Project {
 fun Project.pipVideoTracks(): List<Track> {
     val baseId = videoTrack()?.id
     return tracks.filter { it.kind == TrackKind.VIDEO && it.id != baseId && it.visible }
+}
+
+/**
+ * Every visible video clip above the base track, bottom-most layer first, so
+ * drawing them in list order gives the same stacking as [Project.tracks]
+ * (first track wins). The ffmpeg compatibility exporter iterates this list
+ * after the base chain; the GL path gets the same order from
+ * [com.mymd.app.render.RenderTimeline.layersAt] (issue #52).
+ */
+fun Project.pipVideoClipsInDrawOrder(): List<Clip> {
+    val baseId = videoTrack()?.id
+    return tracks.asReversed()
+        .filter { it.kind == TrackKind.VIDEO && it.id != baseId && it.visible }
+        .flatMap { it.clips }
+        .sortedBy { it.timelineStartMs }
 }
 
 /** One PIP layer: the track it lives on and the clip under the playhead. */

@@ -18,7 +18,9 @@ import com.mymd.app.ui.editor.TimelineMap
  * once, so every track has its own [TimelineMap]; gaps stay gaps and clips are
  * still resolved with half-open `[start, end)` bounds. At most
  * [MAX_VIDEO_DECODERS] tracks get a hardware decoder; further visible tracks
- * are reported by [overflowTracks] and drawn as a placeholder.
+ * are reported by [overflowTracks]/[overflowTracksAt] and skipped while the
+ * preview shows the `超出解码预算` badge. The exporter is not capped: it
+ * decodes every visible video track (issue #52).
  *
  * [layersAt] turns the tracks visible at one timeline position into [GlLayer]s:
  * keyframed transform, letterbox fit into the project aspect and a `z` derived
@@ -47,13 +49,42 @@ object RenderTimeline {
                 track.clips.any { it.sourcePath.isNotBlank() }
         }
 
-    /** The tracks that get a decoder: the first [MAX_VIDEO_DECODERS] visible ones. */
-    fun decoderTracks(project: Project): List<Track> =
-        visibleTracks(project).take(MAX_VIDEO_DECODERS)
+    /**
+     * The tracks that get a decoder: [MAX_VIDEO_DECODERS] of them, preferring
+     * the base track and then the topmost overlays. The base is decoded first
+     * so the background is never the skipped layer; among PIP layers the
+     * topmost (first in track order) is the one worth showing, since the
+     * layers between it and the base are the least visible (issue #52).
+     */
+    fun decoderTracks(project: Project): List<Track> {
+        val visible = visibleTracks(project)
+        val base = visible.lastOrNull() ?: return emptyList()
+        return (listOf(base) + visible.filter { it.id != base.id })
+            .take(MAX_VIDEO_DECODERS)
+    }
 
-    /** Visible video tracks beyond the decoder cap; drawn as placeholders. */
-    fun overflowTracks(project: Project): List<Track> =
-        visibleTracks(project).drop(MAX_VIDEO_DECODERS)
+    /** Visible video tracks without a decoder; skipped by the preview. */
+    fun overflowTracks(project: Project): List<Track> {
+        val decoded = decoderTracks(project).mapTo(HashSet()) { it.id }
+        return visibleTracks(project).filter { it.id !in decoded }
+    }
+
+    /**
+     * Overflow tracks with a clip under [timelineMs], i.e. the tracks the
+     * preview has to skip on this frame. The editor shows the
+     * `超出解码预算` badge while this list is non-empty (issue #52).
+     *
+     * The rule preview/export share: the preview opens at most
+     * [MAX_VIDEO_DECODERS] hardware decoders because the device advertises
+     * four in total and the export needs its own; a third visible video track
+     * therefore gets no decoder and is skipped rather than drawn stale. The
+     * exporter ([com.mymd.app.render.TimelineFramePipeline]) runs alone and
+     * decodes every visible track, so the output shows all of them.
+     */
+    fun overflowTracksAt(project: Project, timelineMs: Long): List<Track> =
+        overflowTracks(project).filter { track ->
+            sliceAt(track, mapOf(track), timelineMs) != null
+        }
 
     /** Build and cache this once per track; the view keeps the map. */
     fun mapOf(track: Track): TimelineMap = TimelineMap(

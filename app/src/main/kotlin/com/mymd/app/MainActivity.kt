@@ -28,6 +28,7 @@ import com.mymd.app.data.VaultStore
 import com.mymd.app.ui.AppState
 import com.mymd.app.ui.AboutScreen
 import com.mymd.app.ui.FolderScreen
+import com.mymd.app.ui.FileManagerScreen
 import com.mymd.app.ui.HomeScreen
 import com.mymd.app.ui.LocalAppState
 import com.mymd.app.ui.LocalMediaImageLoader
@@ -143,6 +144,7 @@ class MainActivity : FragmentActivity() {
                                 themeMode = themeMode,
                                 onThemeChange = { themeMode = it },
                             )
+                            Screen.FileManager -> FileManagerScreen(repository)
                             Screen.MediaTrash -> MediaTrashScreen(repository)
                             Screen.About -> AboutScreen()
                             Screen.DebugRender -> com.mymd.app.ui.DebugRenderScreen()

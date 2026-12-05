@@ -32,6 +32,8 @@ sealed interface Screen {
     data class ProjectEditor(val projectId: String) : Screen
     data object Vault : Screen
     data object Settings : Screen
+    /** Full plaintext file manager: tabs, list/grid, move/rename/delete (#50). */
+    data object FileManager : Screen
     /** Plaintext media recycle bin (issue #33). */
     data object MediaTrash : Screen
     data object About : Screen

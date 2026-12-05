@@ -43,6 +43,17 @@ fun Screen.keepsVaultUnlocked(): Boolean = when (this) {
     else -> false
 }
 
+/**
+ * Every screen that renders vault content, plus the vault's own create /
+ * unlock page. `MainActivity` holds `FLAG_SECURE` while one of these is
+ * visible (issue #44), so any new `Screen.Vault*` inherits it automatically.
+ *
+ * [Screen.ProjectEditor] is intentionally *not* included even when the
+ * project references vault media: it is an ordinary timeline editor, and that
+ * screen stays unsecured so screenshots keep working there.
+ */
+fun Screen.isVaultScreen(): Boolean = this is Screen.Vault || keepsVaultUnlocked()
+
 /** Minimal hand-rolled back stack; no navigation library needed for this app. */
 class AppState {
     var screen by mutableStateOf<Screen>(Screen.Home)

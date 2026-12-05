@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -271,6 +272,12 @@ internal fun PlaybackScreen(
 
     val player = remember { createPlayer(context) }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // Issue #44: vault playback must not leak its last frame into recents, so
+    // pausing needs to know whether this is a vault screen.
+    val vault = state.screen.isVaultScreen()
+    // The PlayerView owning the SurfaceView, kept so ON_PAUSE can detach it.
+    // Null for audio-only playback.
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
 
     var isPlaying by remember { mutableStateOf(player.playWhenReady) }
     var positionMs by remember { mutableLongStateOf(0L) }
@@ -348,9 +355,22 @@ internal fun PlaybackScreen(
         onDispose { view.keepScreenOn = false }
     }
 
-    DisposableEffect(lifecycleOwner, player) {
+    DisposableEffect(lifecycleOwner, player, vault) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) player.pause()
+            when (event) {
+                // Recents snapshots the app around pause. Hide the video
+                // surface before that happens so an OEM that ignores
+                // FLAG_SECURE still cannot keep the last decrypted frame.
+                Lifecycle.Event.ON_PAUSE -> if (vault) {
+                    player.pause()
+                    playerView?.visibility = View.INVISIBLE
+                }
+                Lifecycle.Event.ON_RESUME -> if (vault) {
+                    playerView?.visibility = View.VISIBLE
+                }
+                Lifecycle.Event.ON_STOP -> player.pause()
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -414,10 +434,14 @@ internal fun PlaybackScreen(
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         setBackgroundColor(android.graphics.Color.BLACK)
                         setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        playerView = this
                     }
                 },
                 update = { viewPlayer -> viewPlayer.player = player },
-                onRelease = { viewPlayer -> viewPlayer.player = null },
+                onRelease = { viewPlayer ->
+                    viewPlayer.player = null
+                    if (playerView === viewPlayer) playerView = null
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }

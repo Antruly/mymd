@@ -3,6 +3,7 @@ package com.mymd.app
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -44,6 +45,7 @@ import com.mymd.app.ui.VaultPhotoScreen
 import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.VaultTrashScreen
 import com.mymd.app.ui.VaultScreen
+import com.mymd.app.ui.isVaultScreen
 import com.mymd.app.ui.theme.MyMDTheme
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.theme.ThemeMode
@@ -81,6 +83,25 @@ class MainActivity : FragmentActivity() {
                     ImageLoader.Builder(context)
                         .components { add(VideoFrameDecoder.Factory()) }
                         .build()
+                }
+
+                // Issue #44: boot the vault from screenshots and from the
+                // recents thumbnail. The flag lives on the activity window and
+                // follows exactly the screens in Screen.isVaultScreen(), so a
+                // new vault screen is covered without touching this file.
+                // Non-vault screens clear it again; the project editor is
+                // deliberately left unsecured (see isVaultScreen).
+                val vaultActive = state.screen.isVaultScreen()
+                LaunchedEffect(vaultActive) {
+                    if (vaultActive) {
+                        this@MainActivity.window.addFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                        )
+                    } else {
+                        this@MainActivity.window.clearFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                        )
+                    }
                 }
 
                 BackHandler { state.back() }

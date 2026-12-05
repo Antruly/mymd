@@ -234,6 +234,27 @@ fun MosaicScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    // Issue #44: this screen is reached from the vault for encrypted video, so
+    // hide the preview surface before recents can snapshot it.
+    val vault = state.screen.isVaultScreen()
+    var previewView by remember { mutableStateOf<PlayerView?>(null) }
+    DisposableEffect(lifecycleOwner, vault) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> if (vault) {
+                    player.pause()
+                    previewView?.visibility = android.view.View.INVISIBLE
+                }
+                Lifecycle.Event.ON_RESUME -> if (vault) {
+                    previewView?.visibility = android.view.View.VISIBLE
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val pickImage = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -346,10 +367,14 @@ fun MosaicScreen(
                             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                             setBackgroundColor(android.graphics.Color.BLACK)
                             setShutterBackgroundColor(android.graphics.Color.BLACK)
+                            previewView = this
                         }
                     },
                     update = { viewPlayer -> viewPlayer.player = player },
-                    onRelease = { viewPlayer -> viewPlayer.player = null },
+                    onRelease = { viewPlayer ->
+                        viewPlayer.player = null
+                        if (previewView === viewPlayer) previewView = null
+                    },
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (tab == EditorTab.MOSAIC) {

@@ -60,6 +60,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -155,9 +158,31 @@ fun TrimScreen(
     }
     var wantPlay by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
+    // Issue #44: this screen is reached from the vault for encrypted video, so
+    // hide the preview surface before recents can snapshot it.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val vault = state.screen.isVaultScreen()
+    var previewView by remember { mutableStateOf<PlayerView?>(null) }
 
     DisposableEffect(player) {
         onDispose { player?.release() }
+    }
+
+    DisposableEffect(lifecycleOwner, player, vault) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> if (vault) {
+                    player?.pause()
+                    previewView?.visibility = android.view.View.INVISIBLE
+                }
+                Lifecycle.Event.ON_RESUME -> if (vault) {
+                    previewView?.visibility = android.view.View.VISIBLE
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(player) {
@@ -273,6 +298,7 @@ fun TrimScreen(
                                     player = player,
                                     isPlaying = isPlaying,
                                     onToggle = { togglePlayback() },
+                                    onPreviewView = { previewView = it },
                                 )
                             }
                             if (durationMs > 0L) {
@@ -314,6 +340,7 @@ fun TrimScreen(
                                 player = player,
                                 isPlaying = isPlaying,
                                 onToggle = { togglePlayback() },
+                                onPreviewView = { previewView = it },
                             )
                         }
                         if (durationMs > 0L) {
@@ -375,6 +402,7 @@ private fun PreviewBox(
     player: ExoPlayer?,
     isPlaying: Boolean,
     onToggle: () -> Unit,
+    onPreviewView: (PlayerView?) -> Unit = {},
 ) {
     Box(
         modifier = Modifier
@@ -392,10 +420,14 @@ private fun PreviewBox(
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         setBackgroundColor(android.graphics.Color.BLACK)
                         setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        onPreviewView(this)
                     }
                 },
                 update = { viewPlayer -> viewPlayer.player = player },
-                onRelease = { viewPlayer -> viewPlayer.player = null },
+                onRelease = { viewPlayer ->
+                    viewPlayer.player = null
+                    onPreviewView(null)
+                },
                 modifier = Modifier.fillMaxSize(),
             )
             Box(

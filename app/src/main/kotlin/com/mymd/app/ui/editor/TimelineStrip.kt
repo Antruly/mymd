@@ -90,6 +90,8 @@ import com.mymd.app.model.effectiveClipOf
 import com.mymd.app.model.effectiveClips
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.endMs
+import com.mymd.app.model.moveClipToTrack
+import com.mymd.app.model.nearestFreeStart
 import com.mymd.app.model.trackOf
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yNode
@@ -119,7 +121,7 @@ private const val HANDLE_WIDTH_DP = 24f
 private const val HANDLE_TOUCH_EXPANSION_DP = 8f
 private const val SNAP_THRESHOLD_DP = 8f
 private const val TRIM_THUMB_DP = 48f
-private const val LONG_PRESS_MS = 480L
+private const val LONG_PRESS_MS = 300L
 private const val THUMB_DEBOUNCE_MS = 80L
 private const val THUMB_CACHE_STEP_MS = 100L
 private const val THUMB_CACHE_LIMIT = 24
@@ -130,7 +132,17 @@ private const val KEYFRAME_RADIUS_DP = 4f
 private const val KEYFRAME_TAP_DP = 24f
 internal const val MIN_CLIP_DURATION_MS = MIN_CLIP_MS
 
-internal enum class DragMode { PAN, SEEK, MOVE, MOVE_GROUP, TRIM_LEFT, TRIM_RIGHT, KEYFRAME }
+internal enum class DragMode {
+    PAN,
+    SEEK,
+    MOVE,
+    MOVE_GROUP,
+    /** Long-press drag: free timing plus a same-kind track switch (issue #51). */
+    LONG_MOVE,
+    TRIM_LEFT,
+    TRIM_RIGHT,
+    KEYFRAME,
+}
 
 /** Which keyframe diamond the curve panel and strip highlight (clip-local time). */
 data class KeyframeSelection(val clipId: String, val atMs: Long)
@@ -179,7 +191,8 @@ internal class TrimFrameCache(private val limit: Int = THUMB_CACHE_LIMIT) {
 /**
  * Canvas timeline: ruler, one header row per track (icon, name, `M`, `👁`,
  * `🔒`), pinch zoom anchored on the centroid, flick pan, clip move/trim with
- * snapping, ruler scrub and long-press/tap gestures.
+ * snapping, ruler scrub and long-press gestures. A long press arms a free
+ * drag that also switches the clip to a same-kind track (issue #51).
  */
 @Composable
 fun TimelineStrip(
@@ -195,10 +208,18 @@ fun TimelineStrip(
     onEditClip: (Clip) -> Unit,
     /** Moves the whole multi-selection by [deltaMs] (clamped in the screen). */
     onMoveSelection: (Long) -> Unit = {},
+    /**
+     * Long-press drag dropped [clip] on another same-kind track at [startMs]
+     * (issue #51). Never fires for an incompatible row.
+     */
+    onMoveClipToTrack: (Clip, String, Long) -> Unit = { _, _, _ -> },
+    /** The long-press drag ended over an incompatible (or locked) row. */
+    onMoveRejected: () -> Unit = {},
     onEditStart: () -> Unit = {},
     onEditEnd: () -> Unit = {},
     onTrimRejected: () -> Unit = {},
     onEdgeDoubleTap: (Clip, TrimHandle) -> Unit = { _, _ -> },
+    /** Long-pressed and released without dragging: enters multi-select (#46). */
     onLongPressClip: (Clip) -> Unit,
     onToggleMute: (Track) -> Unit = {},
     onToggleVisible: (Track) -> Unit = {},
@@ -245,6 +266,8 @@ fun TimelineStrip(
     var zoomLabel by remember { mutableStateOf("") }
     var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
     var trimAnchor by remember { mutableStateOf<TrimAnchor?>(null) }
+    /** Track row highlighted while a long-press drag hovers it (issue #51). */
+    var dragTargetRow by remember { mutableStateOf<Int?>(null) }
     var stripSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     val haptics = LocalHapticFeedback.current
     val densityPx = LocalDensity.current.density
@@ -281,6 +304,8 @@ fun TimelineStrip(
     val playheadState by rememberUpdatedState(playheadMs)
     val onEditClipState by rememberUpdatedState(onEditClip)
     val onMoveSelectionState by rememberUpdatedState(onMoveSelection)
+    val onMoveClipToTrackState by rememberUpdatedState(onMoveClipToTrack)
+    val onMoveRejectedState by rememberUpdatedState(onMoveRejected)
     val onZoomChangeState by rememberUpdatedState(onZoomChange)
     val onSelectState by rememberUpdatedState(onSelect)
     val onSeekStartState by rememberUpdatedState(onSeekStart)
@@ -390,6 +415,11 @@ fun TimelineStrip(
                                 onSeekEnd = { onSeekEndState() },
                                 onEditClip = { onEditClipState(it) },
                                 onMoveSelection = { onMoveSelectionState(it) },
+                                onMoveClipToTrack = { clip, trackId, startMs ->
+                                    onMoveClipToTrackState(clip, trackId, startMs)
+                                },
+                                onMoveRejected = { onMoveRejectedState() },
+                                onDragTargetRow = { dragTargetRow = it },
                                 onTrimPreview = { preview, anchor ->
                                     trimPreview = preview
                                     trimAnchor = anchor?.let { a ->
@@ -408,6 +438,9 @@ fun TimelineStrip(
                                 onTrimRejected = { onTrimRejectedState() },
                                 onEdgeDoubleTap = { clip, handle -> onEdgeDoubleTapState(clip, handle) },
                                 onLongPressClip = { onLongPressState(it) },
+                                onLongPressDragStart = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                },
                                 onPanEnd = { velocityPx ->
                                     // Fling settles with animateScrollBy, bounded to 0..duration+2s.
                                     val pps = pps
@@ -456,6 +489,7 @@ fun TimelineStrip(
                         missingClipIds = missingClipIds,
                         largeTouch = largeTouch,
                         placementsByTrack = placementsByTrack,
+                        dragTargetRow = dragTargetRow,
                     )
                 }
                 trimPreview?.let { preview ->
@@ -571,6 +605,8 @@ private fun DrawScope.drawStrip(
     largeTouch: Boolean = false,
     /** Effective placements per track, laid out once per project edit (#22b). */
     placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>> = emptyMap(),
+    /** Row highlighted as the drop target during a long-press drag (#51). */
+    dragTargetRow: Int? = null,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP) * densityPx
@@ -676,13 +712,32 @@ private fun DrawScope.drawStrip(
     project.tracks.forEachIndexed { index, track ->
         val top = rulerPx + index * (lanePx + gapPx)
         val laneColor = laneColor(track.kind)
+        val isDropTarget = index == dragTargetRow
         drawRoundRect(
-            color = if (Palette.dark) Palette.Surface.copy(alpha = 0.28f)
-            else Palette.SurfaceHi.copy(alpha = 0.55f),
+            color = if (isDropTarget) {
+                laneColor.copy(alpha = 0.22f)
+            } else if (Palette.dark) {
+                Palette.Surface.copy(alpha = 0.28f)
+            } else {
+                Palette.SurfaceHi.copy(alpha = 0.55f)
+            },
             topLeft = Offset(0f, top),
             size = Size(width, lanePx),
             cornerRadius = CornerRadius(6f * densityPx),
         )
+        // The drop row is outlined, not merely tinted (SPEC §16).
+        if (isDropTarget) {
+            drawRoundRect(
+                color = Palette.Accent,
+                topLeft = Offset(1f * densityPx, top + 1f * densityPx),
+                size = Size(
+                    (width - 2f * densityPx).coerceAtLeast(1f),
+                    (lanePx - 2f * densityPx).coerceAtLeast(1f),
+                ),
+                cornerRadius = CornerRadius(6f * densityPx),
+                style = Stroke(width = 2f * densityPx),
+            )
+        }
         val trackAlpha = if (track.visible) 1f else 0.35f
         // VIDEO clips draw at their effective positions so a transition's
         // overlap is visible as two clips meeting inside the window (#16).
@@ -1507,12 +1562,20 @@ private suspend fun PointerInputScope.timelineGestures(
     onSeekEnd: () -> Unit,
     onEditClip: (Clip) -> Unit,
     onMoveSelection: (Long) -> Unit = {},
+    /** Long-press drop on another track (issue #51). */
+    onMoveClipToTrack: (Clip, String, Long) -> Unit = { _, _, _ -> },
+    /** Report the highlighted drop row; null clears it. */
+    onDragTargetRow: (Int?) -> Unit = {},
+    /** Long-press drag dropped over an incompatible row. */
+    onMoveRejected: () -> Unit = {},
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
     onTrimPreview: (TrimPreview?, TrimAnchor?) -> Unit,
     onTrimRejected: () -> Unit,
     onEdgeDoubleTap: (Clip, TrimHandle) -> Unit,
     onLongPressClip: (Clip) -> Unit,
+    /** Haptic acknowledgement when the long-press drag arms. */
+    onLongPressDragStart: () -> Unit = {},
     onSnap: (SnapResult) -> Unit,
     onClearSnap: () -> Unit,
     onZoomLabel: (String) -> Unit,
@@ -1555,6 +1618,15 @@ private suspend fun PointerInputScope.timelineGestures(
             val laneIndex = ((y - rulerPx) / (trackPx + gapPx)).toInt()
             val within = (y - rulerPx) - laneIndex * (trackPx + gapPx)
             return projectAtDown.tracks.getOrNull(laneIndex)?.takeIf { within < trackPx }
+        }
+
+        fun rowAt(y: Float): Int? {
+            if (y < rulerPx) return null
+            val laneIndex = ((y - rulerPx) / (trackPx + gapPx)).toInt()
+            val within = (y - rulerPx) - laneIndex * (trackPx + gapPx)
+            return laneIndex.takeIf {
+                it in projectAtDown.tracks.indices && within < trackPx
+            }
         }
 
         fun timeAt(x: Float): Long =
@@ -1635,7 +1707,7 @@ private suspend fun PointerInputScope.timelineGestures(
         } else {
             null
         }
-        val mode = when {
+        var mode: DragMode = when {
             ruler -> DragMode.SEEK
             keyframeHit != null -> DragMode.KEYFRAME
             zone == Zone.LEFT -> DragMode.TRIM_LEFT
@@ -1655,6 +1727,7 @@ private suspend fun PointerInputScope.timelineGestures(
         var origin = hit
         var last = down.position
         var totalDx = 0f
+        var totalDy = 0f
         var moved = false
         // Timeline ms already applied by an in-flight multi-select drag.
         var groupAppliedMs = 0L
@@ -1662,14 +1735,38 @@ private suspend fun PointerInputScope.timelineGestures(
         var seekNotified = false
         var trimRejected = false
         var editStarted = false
+        // Long-press drag state (#51): the start column and row are frozen when
+        // the drag is armed so the move follows the finger without drift.
+        var longPressDrag = false
+        var dragStartMs = 0L
+        var sourceTrackId = ""
+        var targetTrackId = ""
+        var targetRow: Int? = null
+        var droppedOnIncompatible = false
         val velocityTracker = VelocityTracker()
         velocityTracker.addPosition(down.uptimeMillis, down.position)
 
         // Race the first pointer event against the long-press timeout: a still
-        // finger past the timeout means long-press, anything earlier is a tap
-        // or drag. This keeps the up event for the tap path.
+        // finger past the timeout arms the long-press drag; anything earlier
+        // is a tap or a normal drag. This keeps the up event for the idle path.
         val first = withTimeoutOrNull(LONG_PRESS_MS) { awaitPointerEvent() }
-        if (first == null) {
+        val canArmDrag = hit != null && !locked && !multiMode && keyframeHit == null
+        if (first == null && canArmDrag) {
+            val pressedClip = hit!!
+            val pressedTrack = track!!
+            // Long-press and release without moving still enters multi-select
+            // (#46); moving first switches to the free drag below.
+            mode = DragMode.LONG_MOVE
+            longPressDrag = true
+            dragStartMs = pressedClip.timelineStartMs
+            sourceTrackId = pressedTrack.id
+            targetTrackId = pressedTrack.id
+            targetRow = projectAtDown.tracks.indexOfFirst { it.id == pressedTrack.id }
+                .takeIf { it >= 0 }
+            if (!multiMode) onSelect(pressedClip)
+            onDragTargetRow(targetRow)
+            onLongPressDragStart()
+        } else if (first == null) {
             while (true) {
                 val released = awaitPointerEvent()
                 if (released.changes.none { it.pressed }) break
@@ -1683,7 +1780,7 @@ private suspend fun PointerInputScope.timelineGestures(
             return@awaitEachGesture
         }
 
-        var event: PointerEvent = first
+        var event: PointerEvent = first ?: awaitPointerEvent()
         while (true) {
             val pressed = event.changes.filter { it.pressed }
             if (pressed.isEmpty()) break
@@ -1724,7 +1821,15 @@ private suspend fun PointerInputScope.timelineGestures(
             val delta = change.position - last
             last = change.position
             totalDx += delta.x
-            if (!moved && abs(totalDx) > slop) {
+            totalDy += delta.y
+            // A long-press drag counts vertical motion too, so a pure row
+            // change is an edit, not a still finger.
+            val crossedSlop = if (longPressDrag) {
+                totalDx * totalDx + totalDy * totalDy > slop * slop
+            } else {
+                abs(totalDx) > slop
+            }
+            if (!moved && crossedSlop) {
                 moved = true
                 if (mode == DragMode.SEEK) {
                     onSeekStart()
@@ -1739,7 +1844,8 @@ private suspend fun PointerInputScope.timelineGestures(
                     )
                 }
                 if ((mode == DragMode.MOVE || mode == DragMode.MOVE_GROUP ||
-                        trimHandle != null || mode == DragMode.KEYFRAME) && origin != null
+                        mode == DragMode.LONG_MOVE || trimHandle != null ||
+                        mode == DragMode.KEYFRAME) && origin != null
                 ) {
                     if (mode == DragMode.KEYFRAME) {
                         keyframeDragStart = keyframeHit
@@ -1771,6 +1877,94 @@ private suspend fun PointerInputScope.timelineGestures(
                             ppsProvider()) * 1000f)
                             .roundToLong().coerceIn(0L, projectProvider().effectiveDurationMs()),
                     )
+                    DragMode.LONG_MOVE -> {
+                        // Free drag (issue #51): horizontal time follows the
+                        // frozen start, vertical crossing picks a same-kind
+                        // row. A row that cannot take the clip keeps the clip
+                        // on its source track and reports the rejection on
+                        // drop.
+                        val projectNow = projectProvider()
+                        val movedClip = projectNow.tracks.asSequence()
+                            .flatMap { it.clips.asSequence() }
+                            .firstOrNull { it.id == hit!!.id }
+                        val sourceKind = projectNow.tracks
+                            .firstOrNull { it.id == sourceTrackId }?.kind
+                        val hoveredRow = rowAt(change.position.y)
+                        if (hoveredRow != null) {
+                            val rowTrack = projectAtDown.tracks.getOrNull(hoveredRow)
+                            val compatible = rowTrack != null &&
+                                rowTrack.kind == sourceKind &&
+                                !rowTrack.locked
+                            when {
+                                rowTrack == null -> Unit
+                                compatible -> {
+                                    targetTrackId = rowTrack.id
+                                    targetRow = hoveredRow
+                                    droppedOnIncompatible = false
+                                    onDragTargetRow(targetRow)
+                                }
+                                else -> {
+                                    // Another kind (or a locked row): show the
+                                    // source row as the fallback target and
+                                    // remember that the drop is illegal.
+                                    targetTrackId = sourceTrackId
+                                    targetRow = projectAtDown.tracks
+                                        .indexOfFirst { it.id == sourceTrackId }
+                                        .takeIf { it >= 0 }
+                                    droppedOnIncompatible = true
+                                    onDragTargetRow(targetRow)
+                                }
+                            }
+                        }
+                        if (movedClip != null) {
+                            val requested = (dragStartMs + pxToMs(totalDx, ppsProvider()))
+                                .coerceAtLeast(0L)
+                            val snap = if (snapEnabled()) {
+                                SnapEngine.snap(
+                                    timeMs = requested,
+                                    project = projectNow,
+                                    playheadMs = playheadProvider(),
+                                    thresholdPx = thresholdPx,
+                                    pxPerSec = ppsProvider(),
+                                    enabled = true,
+                                    excludeClipId = movedClip.id,
+                                    beatPoints = beatsProvider(),
+                                )
+                            } else {
+                                null
+                            }
+                            val wanted = snap?.timeMs ?: requested
+                            val targetTrack = projectNow.tracks
+                                .firstOrNull { it.id == targetTrackId }
+                            if (targetTrack != null) {
+                                // Collisions clamp to the nearest free gap in
+                                // the target row instead of overwriting a clip.
+                                val start = targetTrack.nearestFreeStart(
+                                    requestedMs = wanted,
+                                    durationMs = movedClip.durationMs(),
+                                    excludeClipId = movedClip.id,
+                                )
+                                val currentStart = movedClip.timelineStartMs
+                                if (start != currentStart ||
+                                    targetTrack.id != projectNow.trackOf(movedClip.id)?.id
+                                ) {
+                                    val updated = movedClip.copy(timelineStartMs = start)
+                                    if (targetTrack.id == projectNow.trackOf(movedClip.id)?.id) {
+                                        onEditClip(updated)
+                                    } else {
+                                        onMoveClipToTrack(updated, targetTrack.id, start)
+                                    }
+                                    if (snap != null && start == snap.timeMs) {
+                                        if (snap != lastSnap) onSnap(snap)
+                                        lastSnap = snap
+                                    } else {
+                                        onClearSnap()
+                                        lastSnap = null
+                                    }
+                                }
+                            }
+                        }
+                    }
                     DragMode.MOVE, DragMode.TRIM_LEFT, DragMode.TRIM_RIGHT -> {
                         val base = origin
                         if (base != null && projectProvider().trackOf(base.id)?.locked != true) {
@@ -1882,11 +2076,21 @@ private suspend fun PointerInputScope.timelineGestures(
         if (mode == DragMode.PAN && moved) {
             onPanEnd(velocityTracker.calculateVelocity().x)
         }
+        // A rejected long-press drop rolls the whole drag back before the
+        // screen records its undo step, so no undo entry is left behind.
+        if (longPressDrag) {
+            onDragTargetRow(null)
+            if (droppedOnIncompatible) onMoveRejected()
+        }
         if (editStarted) onEditEnd()
         onTrimPreview(null, null)
         onClearSnap()
 
-        if (!moved) {
+        if (longPressDrag) {
+            // A long press that never moved is the multi-select entry gesture
+            // (#46); a real drag already consumed the gesture (issue #51).
+            if (!moved) hit?.let { onLongPressClip(it) }
+        } else if (!moved) {
             when {
                 mode == DragMode.KEYFRAME && keyframeHit != null -> {
                     // A tap opens the diamond's small property list.

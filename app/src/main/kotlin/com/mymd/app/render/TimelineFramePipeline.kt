@@ -133,23 +133,62 @@ class TimelineFramePipeline(
         val desiredClipKeys = transitionClips.mapTo(HashSet()) { keyOfClip(it.first) }
         clipSlots.keys.toList().filter { it !in desiredClipKeys }.forEach { releaseClipSlot(it) }
 
-        val layers = RenderTimeline.layersAt(
-            project = project,
-            timelineMs = ms,
-            textures = textures,
-            sourceSizes = sourceSizes,
-            texMatrices = texMatrices,
-            clipTextures = clipTextures,
-        ).map { layer ->
-            if (layer.textureId == RenderTimeline.BLACK_TEXTURE) {
-                layer.copy(textureId = ensureBlackTexture())
-            } else {
-                layer
+        // Same RenderPlan the preview uses (issue #73): the export only binds
+        // its own textures to the plan's draw ops. Every visible track is
+        // decoded, so no availability filter is needed here.
+        val sizes = HashMap<String, SizePx>(sourceSizes.size)
+        sourceSizes.forEach { (key, size) ->
+            sizes[key] = SizePx(size.width, size.height)
+        }
+        clipTextures.forEach { (clipId, texture) ->
+            texture.size?.let {
+                sizes[RenderPlanBuilder.clipSourceKey(clipId)] = SizePx(it.width, it.height)
             }
-        }.toMutableList()
-
-        overlayLayer(ms)?.let { layers += it }
-        return compositor.drawFrameSync(layers, ms, presentationTimeNs)
+        }
+        val plan = RenderPlanBuilder.from(
+            project = project,
+            atMs = ms,
+            sourceSizes = sizes,
+            includeOverlays = false,
+        )
+        val bindings = HashMap<String, DrawTexture>(sizes.size + 2)
+        textures.forEach { (key, textureId) ->
+            bindings[key] = DrawTexture(
+                textureId = textureId,
+                external = true,
+                texMatrix = texMatrices[key],
+            )
+        }
+        clipTextures.forEach { (clipId, texture) ->
+            bindings[RenderPlanBuilder.clipSourceKey(clipId)] = DrawTexture(
+                textureId = texture.textureId,
+                external = texture.external,
+                texMatrix = texture.texMatrix,
+            )
+        }
+        // Overlays are rasterised onto one top layer; its op is the plan's
+        // full-frame op, bound to the overlay canvas texture (issue #73).
+        val ops = plan.composeAt(ms)
+            .filter { it.needsTexture }
+            .toMutableList()
+        overlayLayer(ms)?.let { layer ->
+            bindings[OVERLAY_SOURCE] = DrawTexture(layer.textureId)
+            ops += DrawOp.fullFrame(
+                sourceKey = OVERLAY_SOURCE,
+                width = project.width,
+                height = project.height,
+                z = OVERLAY_Z,
+            )
+        }
+        bindings[RenderPlanBuilder.BLACK_SOURCE] = DrawTexture(ensureBlackTexture())
+        return compositor.drawOpsSync(
+            ops = ops,
+            frameWidth = project.width,
+            frameHeight = project.height,
+            textures = bindings,
+            timeMs = ms,
+            presentationTimeNs = presentationTimeNs,
+        )
     }
 
     /** Releases decoders and external textures; call before [GlCompositor.stop]. */
@@ -316,6 +355,11 @@ class TimelineFramePipeline(
      * project-sized bitmap and composited as one top layer. Drawing helpers
      * are the same ones the preview calls, keeping geometry in sync.
      */
+    /**
+     * The rasterised canvas holding every text/sticker of the frame, or null
+     * when there is none. The caller binds it at [OVERLAY_SOURCE]; the plan
+     * supplies the full-frame op that draws it on top (issue #73).
+     */
     private fun overlayLayer(timelineMs: Long): GlLayer? {
         val clips = project.overlayClipsInDrawOrderAt(timelineMs)
         if (clips.isEmpty()) return null
@@ -445,7 +489,10 @@ class TimelineFramePipeline(
         const val FRAME_WAIT_NS = 2_000_000_000L
 
         /** Above every track/transition layer (they use small multiples of 4). */
-        const val OVERLAY_Z = 1_000_000
+        const val OVERLAY_Z = RenderPlanBuilder.OVERLAY_Z
+
+        /** Binding key of the rasterised text/sticker canvas. */
+        const val OVERLAY_SOURCE = "overlay-canvas"
 
         val IMAGE_EXTENSIONS =
             setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")

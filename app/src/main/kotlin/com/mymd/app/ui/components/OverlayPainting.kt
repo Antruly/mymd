@@ -20,30 +20,18 @@ import com.mymd.app.model.textAnimAt
 import com.mymd.app.model.wrapTextLines
 import kotlin.math.roundToInt
 
-/** Line advance as a multiple of the font size; shared by frame and drawing. */
-const val TEXT_LINE_HEIGHT_RATIO = 1.17f
+/**
+ * Line advance as a multiple of the font size; shared by frame and drawing.
+ * The value and the layout live in `model/TextLayout.kt`, so the render plan,
+ * the preview and the exporter cannot drift (issue #73).
+ */
+const val TEXT_LINE_HEIGHT_RATIO = com.mymd.app.model.TEXT_LINE_HEIGHT_RATIO
+
+/** The shared text block, exported under its historical name (issue #73). */
+typealias TextFrame = com.mymd.app.model.TextFrame
 
 /** Distance from the top of the text block to the first baseline. */
 private const val TEXT_ASCENT_RATIO = 0.93f
-
-/** One laid-out text block in picture (preview) pixels. */
-data class TextFrame(
-    val left: Float,
-    val top: Float,
-    val right: Float,
-    val bottom: Float,
-    val lines: List<String>,
-    val fontPx: Float,
-    val lineStep: Float,
-    val align: String,
-    val boxPadding: Float,
-) {
-    val width: Float get() = right - left
-    val height: Float get() = bottom - top
-    val centerX: Float get() = (left + right) / 2f
-    val centerY: Float get() = (top + bottom) / 2f
-    val isEmpty: Boolean get() = lines.isEmpty() || width <= 0f || height <= 0f
-}
 
 /** Maps the three model families to the closest platform typeface. */
 fun typefaceFor(fontFamily: String, bold: Boolean, italic: Boolean): Typeface {
@@ -74,34 +62,14 @@ fun textFrameOf(
     frameWidthPx: Float,
     frameHeightPx: Float,
     placeholder: String? = null,
-): TextFrame {
-    val content = text.text.ifBlank { placeholder.orEmpty() }
-    val fontPx = textFontPx(text.sizePx, frameWidthPx)
-    val scale = frameWidthPx / TEXT_REFERENCE_WIDTH_PX
-    val pad = text.boxPaddingPx * scale
-    if (content.isEmpty() || frameWidthPx <= 0f || frameHeightPx <= 0f) {
-        return TextFrame(0f, 0f, 0f, 0f, emptyList(), fontPx, fontPx, text.align, pad)
-    }
-    val maxWidth = (frameWidthPx * text.maxWidthFrac.coerceIn(0.1f, 1f))
-        .coerceAtLeast(fontPx)
-    val lines = wrapTextLines(content, maxWidth) { estimatedTextWidth(it, fontPx) }
-    val step = fontPx * TEXT_LINE_HEIGHT_RATIO * text.lineSpacing.coerceIn(0.8f, 1.6f)
-    val blockHeight = step * (lines.size - 1) + fontPx * TEXT_LINE_HEIGHT_RATIO
-    val width = lines.maxOf { estimatedTextWidth(it, fontPx) }.coerceAtLeast(1f)
-    val cx = centerX.coerceIn(0f, 1f) * frameWidthPx
-    val cy = centerY.coerceIn(0f, 1f) * frameHeightPx
-    return TextFrame(
-        left = cx - width / 2f,
-        top = cy - blockHeight / 2f,
-        right = cx + width / 2f,
-        bottom = cy + blockHeight / 2f,
-        lines = lines,
-        fontPx = fontPx,
-        lineStep = step,
-        align = text.align,
-        boxPadding = pad,
-    )
-}
+): TextFrame = com.mymd.app.model.textFrameOf(
+    text,
+    centerX,
+    centerY,
+    frameWidthPx,
+    frameHeightPx,
+    placeholder,
+)
 
 /**
  * Draws a text overlay onto a picture-sized [canvas]. Shared by the Compose

@@ -598,6 +598,31 @@ object EditPlan {
             "enable='between(t\\,${seconds(startMs)}\\,${seconds(endMs)})'"
     }
 
+    /**
+     * The `x`/`y` overlay expressions that place a destination rect from a
+     * [com.mymd.app.render.DrawOp] (issue #73). Both the text and sticker
+     * chains use this, so the ffmpeg graph and the GL plan agree on where a
+     * layer sits; the overlay filter's own `overlay_w/overlay_h` handles a
+     * rotated PNG's grown bounding box.
+     */
+    /**
+     * The `x`/`y` overlay expressions that place [op]'s destination rect inside
+     * a `frameWidth`×`frameHeight` frame (issue #73). The plan's rect is in
+     * frame pixels and the overlay filter works in frame units, so preview and
+     * ffmpeg share one centre; `overlay_w/overlay_h` handles a rotated PNG's
+     * grown bounding box.
+     */
+    fun overlayPosition(op: com.mymd.app.render.DrawOp, frameWidth: Int, frameHeight: Int): String {
+        val fw = frameWidth.coerceAtLeast(1).toFloat()
+        val fh = frameHeight.coerceAtLeast(1).toFloat()
+        val cx = op.destRect.centerX / fw
+        val cy = op.destRect.centerY / fh
+        // Trailing ':' so callers can append the next overlay option
+        // (`enable=...`) directly, as the graph has always been assembled.
+        return "x=(W*${decimal(cx)})-(overlay_w/2):" +
+            "y=(H*${decimal(cy)})-(overlay_h/2):"
+    }
+
     /** `#RRGGBB` to the `0xRRGGBB` form ffmpeg colours use. */
     fun ffmpegColor(hex: String): String =
         "0x" + requireColor(hex).removePrefix("#").uppercase(Locale.US)

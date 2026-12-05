@@ -335,10 +335,12 @@ class TimelineExportPlanTest {
         val overlayC = filter.indexOf("[vp0][vpx1]overlay=")
         assertTrue(overlayB >= 0)
         assertTrue(overlayC > overlayB)
-        // Geometry follows the preview: y is inverted (-1..1, +y up), scale
-        // multiplies the fitted box and opacity becomes the alpha channel.
-        assertTrue(filter.contains("x=(W*0)-(overlay_w/2)"))
-        assertTrue(filter.contains("x=(W*0.9)-(overlay_w/2)"))
+        // Geometry follows the preview: x/y are half-frame offsets (-1..1, +y
+        // up) and RenderPlan centres at 0.5 + x/2 (issue #73), so x=-0.5 puts
+        // the box at 0.25 of the frame and x=0.4 at 0.7. Scale multiplies the
+        // fitted box and opacity becomes the alpha channel.
+        assertTrue(filter.contains("x=(W*0.25)-(overlay_w/2)"))
+        assertTrue(filter.contains("x=(W*0.7)-(overlay_w/2)"))
         assertTrue(filter.contains("scale=w=iw*0.5"))
         assertTrue(filter.contains("scale=w=iw*0.25"))
         assertTrue(filter.contains("rotate=a=45*PI/180"))
@@ -416,6 +418,10 @@ class TimelineExportPlanTest {
         assertTrue(filter.contains("rotate=a=30*PI/180:ow=rotw(30*PI/180)"))
         assertTrue(filter.contains("x=(W*0.6)-(overlay_w/2)"))
         assertTrue(filter.contains("y=(H*0.3)-(overlay_h/2)"))
+        // The position expression must end with the ':' that separates it
+        // from `enable=`, or ffmpeg reads one malformed expression (the bug a
+        // plan-based helper introduced once; keep this assertion).
+        assertTrue(filter.contains("y=(H*0.3)-(overlay_h/2):enable=between"))
         assertTrue(filter.contains("enable=between(t\\,1.000\\,3.000)"))
     }
 

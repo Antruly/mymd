@@ -49,6 +49,9 @@ object AppDirs {
     val vault: File get() = File(root(), "vault")
     val work: File get() = File(root(), "work")
 
+    /** Last playback positions for the workbench cards (issue #45). */
+    val progressFile: File get() = File(root(), "progress.json")
+
     fun ensure() {
         for (dir in listOf(videos, photos, audio, vault, work)) {
             if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {

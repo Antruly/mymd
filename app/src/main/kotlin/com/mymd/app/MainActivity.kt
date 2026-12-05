@@ -119,7 +119,7 @@ class MainActivity : FragmentActivity() {
                             Screen.Home -> HomeScreen(repository, vaultStore)
                             is Screen.Folder -> FolderScreen(repository, screen.kind)
                             is Screen.PhotoViewer -> PhotoViewer(screen.items, screen.startIndex)
-                            is Screen.Player -> PlayerScreen(screen.item)
+                            is Screen.Player -> PlayerScreen(screen.item, screen.startPositionMs)
                             is Screen.VaultPlayer -> VaultPlayerScreen(screen.entry, vaultStore)
                             is Screen.VaultPhoto -> VaultPhotoScreen(screen.entry, vaultStore)
                             is Screen.VaultMedia ->

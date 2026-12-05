@@ -101,6 +101,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.PlaybackProgressStore
 import com.mymd.app.data.VaultStore
 import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.FfmpegEditor
@@ -158,7 +159,11 @@ private const val GENERIC_ERROR = "导出失败，请重试"
  * Shows the extract actions only for videos.
  */
 @Composable
-fun PlayerScreen(item: MediaItem) {
+fun PlayerScreen(item: MediaItem, startPositionMs: Long = 0L) {
+    val context = LocalContext.current
+    // Issue #45: workbench playback records its position so the card can show
+    // 继续播放. Stored on dispose, keyed by the absolute path.
+    val progressStore = remember(context) { PlaybackProgressStore(AppDirs.progressFile) }
     val isAudio = item.kind == MediaKind.AUDIO
     PlaybackScreen(
         title = item.name,
@@ -166,6 +171,10 @@ fun PlayerScreen(item: MediaItem) {
         isAudio = isAudio,
         durationHintMs = item.durationMs,
         extractItem = if (item.kind == MediaKind.VIDEO) item else null,
+        startPositionMs = startPositionMs,
+        onPlaybackStopped = { position ->
+            progressStore.save(item.file.absolutePath, position, item.durationMs)
+        },
         createPlayer = { context ->
             ExoPlayer.Builder(context).build().apply {
                 setMediaItem(ExoMediaItem.fromUri(Uri.fromFile(item.file)))
@@ -261,6 +270,8 @@ internal fun PlaybackScreen(
     counter: String? = null,
     startPositionMs: Long = 0L,
     onPositionChanged: (Long) -> Unit = {},
+    /** Called with the final position when the screen leaves; used by resume. */
+    onPlaybackStopped: ((Long) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val state = LocalAppState.current
@@ -377,7 +388,12 @@ internal fun PlaybackScreen(
     }
 
     DisposableEffect(player) {
-        onDispose { player.release() }
+        onDispose {
+            // Report the last position before the player is released; workbench
+            // resume (issue #45) persists it here.
+            runCatching { onPlaybackStopped?.invoke(player.currentPosition.coerceAtLeast(0L)) }
+            player.release()
+        }
     }
 
     fun togglePlayback() {

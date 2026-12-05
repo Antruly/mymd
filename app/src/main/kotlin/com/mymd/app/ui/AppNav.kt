@@ -16,7 +16,11 @@ sealed interface Screen {
     data object Home : Screen
     data class Folder(val kind: MediaKind) : Screen
     data class PhotoViewer(val items: List<MediaItem>, val startIndex: Int) : Screen
-    data class Player(val item: MediaItem) : Screen
+    data class Player(
+        val item: MediaItem,
+        /** Resume offset for workbench cards (issue #45); 0 starts over. */
+        val startPositionMs: Long = 0L,
+    ) : Screen
     data class VaultPlayer(val entry: VaultEntry) : Screen
     data class VaultPhoto(val entry: VaultEntry) : Screen
     data class VaultMedia(val entries: List<VaultEntry>, val startIndex: Int) : Screen

@@ -20,6 +20,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -55,8 +58,10 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -74,6 +79,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -89,6 +95,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -107,14 +115,21 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.MediaDateRange
+import com.mymd.app.data.MediaFilter
 import com.mymd.app.data.MediaNaming
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.MediaSearch
+import com.mymd.app.data.MediaSort
+import com.mymd.app.data.PlaybackProgress
+import com.mymd.app.data.PlaybackProgressStore
 import com.mymd.app.data.ProjectBundle
 import com.mymd.app.data.ProjectBundleException
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.data.RenameResult
 import com.mymd.app.data.TrashEntry
 import com.mymd.app.data.VaultStore
+import com.mymd.app.data.WorkbenchPrefs
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
@@ -136,6 +151,7 @@ import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -173,6 +189,8 @@ private val RecentGradients = listOf(
 private enum class Tool { TRIM, MOSAIC, EXTRACT, PHOTO_EDIT }
 
 /** CapCut-style workbench: hero, four tools, library chips and recent media. */
+private const val SEARCH_DEBOUNCE_MS = 200L
+
 @Suppress("UNUSED_PARAMETER")
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -255,8 +273,34 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         loaded = true
     }
 
+    // Issue #45: search, sort and filter state for the workbench library.
+    val workbenchPrefs = remember { WorkbenchPrefs(context) }
+    val progressStore = remember { PlaybackProgressStore(AppDirs.progressFile) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchText by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var sort by remember { mutableStateOf(workbenchPrefs.sort()) }
+    var sortMenu by remember { mutableStateOf(false) }
+    var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
+    var longOnly by remember { mutableStateOf(false) }
+    var dateRange by remember { mutableStateOf(MediaDateRange.ANY) }
+    var progressVersion by remember { mutableStateOf(0) }
+
+    // 200 ms debounce: the filtered grid only recomputes after typing pauses.
+    LaunchedEffect(searchText) {
+        if (searchText.isNotEmpty()) delay(SEARCH_DEBOUNCE_MS)
+        searchQuery = searchText
+    }
+
     LaunchedEffect(Unit) { refresh() }
-    OnResume { scope.launch { refresh() } }
+    // Refresh the resume bars when the player hands control back (issue #45).
+    // The player writes progress.json on dispose and owns its own store, so
+    // this screen must re-read the file rather than trust its cached map.
+    OnResume {
+        progressStore.reload()
+        progressVersion++
+        scope.launch { refresh() }
+    }
 
 
     fun mimeOf(uri: Uri): String? {
@@ -573,6 +617,12 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             val result = withContext(Dispatchers.IO) { repository.rename(item, stem) }
             when (result) {
                 is RenameResult.Success -> {
+                    // Keep a resume bar attached to the file under its new path.
+                    progressStore.rename(
+                        item.file.absolutePath,
+                        result.item.file.absolutePath,
+                    )
+                    progressVersion++
                     refresh()
                     snack("已重命名为「${result.item.name}」")
                 }
@@ -653,7 +703,9 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             val list = photos.ifEmpty { listOf(item) }
             state.go(Screen.PhotoViewer(list, list.indexOf(item).coerceAtLeast(0)))
         } else {
-            state.go(Screen.Player(item))
+            // Issue #45: tapping a card that has progress continues from there.
+            val resume = progressStore.resumePosition(item.file.absolutePath, item.durationMs)
+            state.go(Screen.Player(item, resume))
         }
     }
 
@@ -712,6 +764,39 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     val totalCount = video.count + photo.count + audioStat.count
     val isEmpty = loaded && totalCount == 0
 
+    // Issue #45: the search field filters the recent grid, and a non-empty
+    // query/chip set turns the grid into the full library result list.
+    val filter = MediaFilter(
+        text = searchQuery,
+        kind = kindFilter,
+        minDurationMs = if (longOnly) MediaSearch.ONE_MINUTE_MS else 0L,
+        dateRange = dateRange,
+    )
+    // The 最近素材 shelf stays newest-first; sort only shapes the result list
+    // once a query/chip narrows the library.
+    val filtering = filter.active
+    val libraryResults = remember(videos, photos, audio, filter, sort) {
+        if (!filtering) emptyList()
+        else MediaSearch.filter(videos + photos + audio, filter, sort)
+    }
+    fun clearFilters() {
+        searchText = ""
+        searchQuery = ""
+        kindFilter = null
+        longOnly = false
+        dateRange = MediaDateRange.ANY
+    }
+    // Issue #45: a thinner progress bar at the bottom of each resume-able card.
+    // Read in an effect (not during composition) so the player's dispose-save
+    // has already landed by the time this screen re-composes on return.
+    var progressSnapshot by remember { mutableStateOf<Map<String, PlaybackProgress>>(emptyMap()) }
+    LaunchedEffect(progressVersion) {
+        progressStore.reload()
+        progressSnapshot = progressStore.all()
+    }
+    fun progressOf(item: MediaItem): PlaybackProgress? =
+        progressSnapshot[item.file.absolutePath]?.takeIf { it.resumable() }
+
     Box(Modifier.fillMaxSize()) {
         AuroraBackground {
             LazyColumn(
@@ -750,42 +835,121 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                                     selectedKeys = emptySet()
                                 },
                                 onSettings = { state.go(Screen.Settings) },
+                                onSearch = {
+                                    searchOpen = !searchOpen
+                                    if (!searchOpen) {
+                                        searchText = ""
+                                        searchQuery = ""
+                                    }
+                                },
                             )
                         }
                     }
                 }
-                item(key = "hero") {
-                    FadeRise(visible = true, delayMs = 40) {
-                        HeroCard(
-                            draftCount = projects.count { it.exportedAt == null },
-                            onClick = { openProjects() },
-                        )
-                    }
-                }
-                item(key = "tools") {
-                    FadeRise(visible = true, delayMs = 80) {
-                        ToolsGrid(onTool = { tool = it })
-                    }
-                }
-                item(key = "chips") {
-                    FadeRise(visible = true, delayMs = 120) {
-                        LibraryChips(
-                            video = video.count,
-                            photo = photo.count,
-                            audio = audioStat.count,
-                            onVideo = { state.go(Screen.Folder(MediaKind.VIDEO)) },
-                            onPhoto = { state.go(Screen.Folder(MediaKind.PHOTO)) },
-                            onAudio = { state.go(Screen.Folder(MediaKind.AUDIO)) },
-                            onWorkDirTap = { snack(workDir) },
-                            onWorkDirCopy = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("path", workDir))
-                                snack("已复制路径")
+                if (selectMode) {
+                    // Selection hides the library tools so the whole sheet is
+                    // the recent grid.
+                } else if (searchOpen) {
+                    item(key = "search") {
+                        SearchField(
+                            value = searchText,
+                            onValueChange = { searchText = it },
+                            onClose = {
+                                searchOpen = false
+                                clearFilters()
                             },
                         )
                     }
                 }
-                if (recent.isNotEmpty()) {
+                if (!selectMode && (totalCount > 0 || searchOpen)) {
+                    item(key = "filters") {
+                        FadeRise(visible = true, delayMs = 20) {
+                            FilterBar(
+                                filter = filter,
+                                sort = sort,
+                                sortMenu = sortMenu,
+                                onSortMenu = { sortMenu = it },
+                                onSort = {
+                                    sort = it
+                                    workbenchPrefs.setSort(it)
+                                    sortMenu = false
+                                },
+                                onKind = { kindFilter = if (kindFilter == it) null else it },
+                                onLong = { longOnly = !longOnly },
+                                onDate = { dateRange = if (dateRange == it) MediaDateRange.ANY else it },
+                            )
+                        }
+                    }
+                }
+                if (!filtering) {
+                    item(key = "hero") {
+                        FadeRise(visible = true, delayMs = 40) {
+                            HeroCard(
+                                draftCount = projects.count { it.exportedAt == null },
+                                onClick = { openProjects() },
+                            )
+                        }
+                    }
+                    item(key = "tools") {
+                        FadeRise(visible = true, delayMs = 80) {
+                            ToolsGrid(onTool = { tool = it })
+                        }
+                    }
+                    item(key = "chips") {
+                        FadeRise(visible = true, delayMs = 120) {
+                            LibraryChips(
+                                video = video.count,
+                                photo = photo.count,
+                                audio = audioStat.count,
+                                onVideo = { state.go(Screen.Folder(MediaKind.VIDEO)) },
+                                onPhoto = { state.go(Screen.Folder(MediaKind.PHOTO)) },
+                                onAudio = { state.go(Screen.Folder(MediaKind.AUDIO)) },
+                                onWorkDirTap = { snack(workDir) },
+                                onWorkDirCopy = {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("path", workDir))
+                                    snack("已复制路径")
+                                },
+                            )
+                        }
+                    }
+                }
+                if (filtering) {
+                    // Search / filter results are virtualised as two-column
+                    // rows so a 500-item library still scrolls smoothly.
+                    item(key = "search-header") {
+                        FadeRise(visible = true, delayMs = 160) {
+                            SectionHeader(
+                                title = "结果 · ${libraryResults.size} 项",
+                                action = "清除筛选",
+                                onAction = ::clearFilters,
+                            )
+                        }
+                    }
+                    val resultRows = libraryResults.chunked(2)
+                    items(
+                        items = resultRows,
+                        key = { row -> "result-" + row.joinToString("|") { it.file.absolutePath } },
+                    ) { row ->
+                        ResultRow(
+                            row = row,
+                            repository = repository,
+                            progressFor = ::progressOf,
+                            onOpen = { play(it) },
+                            onMore = { quickItem = it },
+                        )
+                    }
+                    if (libraryResults.isEmpty()) {
+                        item(key = "search-empty") {
+                            FadeRise(visible = true, delayMs = 160) {
+                                SearchEmptyCard(
+                                    query = searchQuery,
+                                    onClear = ::clearFilters,
+                                )
+                            }
+                        }
+                    }
+                } else if (recent.isNotEmpty()) {
                     item(key = "recent-header") {
                         FadeRise(visible = true, delayMs = 160) {
                             SectionHeader(
@@ -802,6 +966,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                                 repository = repository,
                                 selectMode = selectMode,
                                 selectedKeys = selectedKeys,
+                                progressFor = ::progressOf,
                                 onOpen = { play(it) },
                                 onLongPress = { item ->
                                     if (!selectMode) {
@@ -815,7 +980,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                         }
                     }
                 }
-                if (isEmpty) {
+                if (isEmpty && !filtering) {
                     item(key = "empty") {
                         FadeRise(visible = true, delayMs = 160) {
                             EmptyCard(onImport = { sourceSheet = true })
@@ -1405,6 +1570,7 @@ private fun HomeHeader(
     selectable: Boolean,
     onSelect: () -> Unit,
     onSettings: () -> Unit,
+    onSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val titleStyle = if (Palette.dark) {
@@ -1442,6 +1608,12 @@ private fun HomeHeader(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
+        Spacer(Modifier.width(4.dp))
+        GlassIconButton(
+            icon = Icons.Filled.Search,
+            description = "搜索素材",
+            onClick = onSearch,
+        )
         Spacer(Modifier.width(4.dp))
         GlassIconButton(
             icon = Icons.Filled.Settings,
@@ -1827,6 +1999,7 @@ private fun RecentGrid(
     repository: MediaRepository,
     selectMode: Boolean,
     selectedKeys: Set<String>,
+    progressFor: (MediaItem) -> PlaybackProgress?,
     onOpen: (MediaItem) -> Unit,
     onLongPress: (MediaItem) -> Unit,
     onToggleSelect: (MediaItem) -> Unit,
@@ -1847,6 +2020,7 @@ private fun RecentGrid(
                             repository = repository,
                             selectMode = selectMode,
                             selected = item.file.absolutePath in selectedKeys,
+                            progress = progressFor(item),
                             onClick = {
                                 if (selectMode) onToggleSelect(item) else onOpen(item)
                             },
@@ -1862,6 +2036,43 @@ private fun RecentGrid(
     }
 }
 
+/**
+ * One two-column result row of the library search list (issue #45). Reuses
+ * [RecentCard] so search results look exactly like the recent grid but are
+ * virtualised by the parent `LazyColumn`.
+ */
+@Composable
+private fun ResultRow(
+    row: List<MediaItem>,
+    repository: MediaRepository,
+    progressFor: (MediaItem) -> PlaybackProgress?,
+    onOpen: (MediaItem) -> Unit,
+    onMore: (MediaItem) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        row.forEachIndexed { index, item ->
+            Box(Modifier.weight(1f)) {
+                RecentCard(
+                    item = item,
+                    index = index,
+                    repository = repository,
+                    selectMode = false,
+                    selected = false,
+                    progress = progressFor(item),
+                    onClick = { onOpen(item) },
+                    onLongClick = {},
+                    onToggleSelect = {},
+                    onMore = { onMore(item) },
+                )
+            }
+        }
+        if (row.size == 1) Spacer(Modifier.weight(1f))
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentCard(
@@ -1870,18 +2081,28 @@ private fun RecentCard(
     repository: MediaRepository,
     selectMode: Boolean,
     selected: Boolean,
+    progress: PlaybackProgress?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onToggleSelect: () -> Unit,
     onMore: () -> Unit,
 ) {
+    val progressFraction = progress?.fraction(item.durationMs) ?: 0f
     val gradient = RecentGradients[index % RecentGradients.size]
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .a11yLabel(
-                "最近素材 " + item.name + if (selectMode) (if (selected) "，已选择" else "，未选择") else "",
+                buildString {
+                    append("最近素材 ")
+                    append(item.name)
+                    if (progress != null) {
+                        append("，继续播放 ")
+                        append(formatDuration(progress.positionMs))
+                    }
+                    if (selectMode) append(if (selected) "，已选择" else "，未选择")
+                },
                 selected = selectMode && selected,
                 onTap = onClick,
             ),
@@ -1944,6 +2165,34 @@ private fun RecentCard(
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            if (progress != null) {
+                // Issue #45: thin resume bar pinned to the card's bottom edge.
+                LinearProgressIndicator(
+                    progress = { progressFraction },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = Palette.Accent,
+                    trackColor = Color.White.copy(alpha = 0.28f),
+                    drawStopIndicator = {},
+                )
+                Text(
+                    text = "继续播放 ${formatDuration(progress.positionMs)}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 9.5.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Color.White,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -2021,6 +2270,215 @@ private fun RecentCard(
             maxLines = 1,
             modifier = Modifier.padding(top = 2.dp),
         )
+    }
+}
+
+@Composable
+private fun SearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(focusRequester)
+            .a11yLabel("搜索素材"),
+        singleLine = true,
+        placeholder = { Text("搜索名称，或输入日期 20261204 / 12-04") },
+        leadingIcon = {
+            Icon(Icons.Filled.Search, contentDescription = null, tint = Palette.Muted)
+        },
+        trailingIcon = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (value.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onValueChange("") }
+                            .a11yButton("清除搜索内容", onTap = { onValueChange("") }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = null, tint = Palette.Muted)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onClose)
+                        .a11yButton("关闭搜索", onTap = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("取消", style = MaterialTheme.typography.labelMedium, color = Palette.Accent)
+                }
+            }
+        },
+        shape = RoundedCornerShape(14.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = Palette.Accent.copy(alpha = 0.7f),
+            unfocusedBorderColor = Palette.Line,
+            focusedContainerColor = Palette.Surface,
+            unfocusedContainerColor = Palette.Surface,
+            cursorColor = Palette.Accent,
+            focusedTextColor = Palette.Ink,
+            unfocusedTextColor = Palette.Ink,
+        ),
+    )
+}
+
+/** `Mi`-style chip used by the workbench filter row (issue #45). */
+@Composable
+private fun FilterChip(
+    label: String,
+    selected: Boolean,
+    leadingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(shape)
+            .background(if (selected) Palette.Accent.copy(alpha = 0.18f) else Palette.Surface)
+            .border(
+                width = 1.dp,
+                color = if (selected) Palette.Accent.copy(alpha = 0.6f) else Palette.Line,
+                shape = shape,
+            )
+            .clickable(onClick = onClick)
+            .a11yButton(label, selected = selected, onTap = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = if (selected) Palette.Accent else Palette.Muted,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(5.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) Palette.Accent else Palette.Ink.copy(alpha = 0.86f),
+        )
+    }
+}
+
+/**
+ * Sort menu + filter chips (issue #45). A [FlowRow] wraps the chips onto as
+ * few lines as the width allows, so 今天/本周 stay reachable without scrolling;
+ * the sort chip opens the menu.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FilterBar(
+    filter: MediaFilter,
+    sort: MediaSort,
+    sortMenu: Boolean,
+    onSortMenu: (Boolean) -> Unit,
+    onSort: (MediaSort) -> Unit,
+    onKind: (MediaKind) -> Unit,
+    onLong: () -> Unit,
+    onDate: (MediaDateRange) -> Unit,
+) {
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box {
+            FilterChip(
+                label = sort.label,
+                selected = sort != MediaSort.DATE_DESC,
+                leadingIcon = Icons.Filled.Sort,
+                onClick = { onSortMenu(true) },
+            )
+            DropdownMenu(
+                expanded = sortMenu,
+                onDismissRequest = { onSortMenu(false) },
+                containerColor = Palette.SurfaceHi,
+            ) {
+                MediaSort.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = option.label,
+                                color = if (option == sort) Palette.Accent else Palette.Ink,
+                            )
+                        },
+                        onClick = { onSort(option) },
+                    )
+                }
+            }
+        }
+        FilterChip("视频", kindFilterIs(filter.kind, MediaKind.VIDEO)) {
+            onKind(MediaKind.VIDEO)
+        }
+        FilterChip("照片", kindFilterIs(filter.kind, MediaKind.PHOTO)) {
+            onKind(MediaKind.PHOTO)
+        }
+        FilterChip("音频", kindFilterIs(filter.kind, MediaKind.AUDIO)) {
+            onKind(MediaKind.AUDIO)
+        }
+        FilterChip("时长 > 1 分钟", filter.minDurationMs > 0L, onClick = onLong)
+        FilterChip("今天", filter.dateRange == MediaDateRange.TODAY) {
+            onDate(MediaDateRange.TODAY)
+        }
+        FilterChip("本周", filter.dateRange == MediaDateRange.THIS_WEEK) {
+            onDate(MediaDateRange.THIS_WEEK)
+        }
+    }
+}
+
+private fun kindFilterIs(current: MediaKind?, expected: MediaKind): Boolean = current == expected
+
+/** Empty search result with a one-tap reset (issue #45). */
+@Composable
+private fun SearchEmptyCard(query: String, onClear: () -> Unit) {
+    GlassCard(modifier = Modifier.fillMaxWidth(), corner = 18.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 26.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            IconBlock(Icons.Filled.Search, Palette.Accent)
+            Text(
+                text = if (query.isBlank()) "没有符合条件的素材" else "没有找到「$query」",
+                style = MaterialTheme.typography.titleSmall,
+                color = Palette.Ink,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+            Text(
+                text = "试试文件名的一部分，或输入日期如 20261204、12-04",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            Text(
+                text = "清除筛选",
+                style = MaterialTheme.typography.labelMedium,
+                color = Palette.Accent,
+                modifier = Modifier
+                    .padding(top = 10.dp)
+                    .minTouchTarget()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClear)
+                    .a11yButton("清除筛选", onTap = onClear)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
     }
 }
 

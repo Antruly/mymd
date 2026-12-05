@@ -64,7 +64,10 @@ import com.mymd.app.ui.editor.OverlayHit
 import com.mymd.app.ui.editor.PictureRect
 import com.mymd.app.ui.editor.hitTest
 import com.mymd.app.ui.editor.normalizeDegrees
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
@@ -393,27 +396,33 @@ fun EffectToggleRow(
             modifier = Modifier.weight(1f),
         )
         Spacer(Modifier.width(8.dp))
-        val shape = RoundedCornerShape(percent = 50)
         Box(
             modifier = Modifier
-                .clip(shape)
-                .background(
-                    if (checked) Palette.Accent.copy(alpha = 0.16f) else Palette.SurfaceHi,
-                )
-                .border(
-                    width = 1.dp,
-                    color = if (checked) Palette.Accent.copy(alpha = 0.65f) else Palette.Line,
-                    shape = shape,
-                )
-                .clickable { onCheckedChange(!checked) }
-                .padding(horizontal = 14.dp, vertical = 5.dp),
+                .heightIn(min = 48.dp)
+                .clickable { onCheckedChange(!checked) },
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = if (checked) "开" else "关",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (checked) Palette.Accent else Palette.Muted,
-            )
+            Box(
+                modifier = Modifier
+                    .height(ControlHeight.sm)
+                    .clip(Radii.controlShape)
+                    .background(
+                        if (checked) Palette.Accent.copy(alpha = 0.16f) else Palette.SurfaceHi,
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (checked) Palette.Accent.copy(alpha = 0.65f) else Palette.Line,
+                        shape = Radii.controlShape,
+                    )
+                    .padding(horizontal = Spacing.md),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (checked) "开" else "关",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (checked) Palette.Accent else Palette.Muted,
+                )
+            }
         }
     }
 }
@@ -920,29 +929,35 @@ private fun AnimPillRow(
     }
 }
 
-/** Compact pill with an active state, used by the style bar toggles. */
+/** Compact 32 dp chip with an active state, used by the style bar toggles. */
 @Composable
 private fun PillButton(label: String, active: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
-                shape = shape,
-            )
             .clickable(onClick = onClick)
             .a11yButton(label, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (active) Palette.Accent else Palette.Ink,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) Palette.Accent else Palette.Ink,
+            )
+        }
     }
 }
 

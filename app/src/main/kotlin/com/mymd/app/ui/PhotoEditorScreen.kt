@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material3.MaterialTheme
@@ -102,7 +104,9 @@ import com.mymd.app.ui.editor.pictureRect
 import com.mymd.app.ui.editor.resizeBox
 import com.mymd.app.ui.editor.rotateAround
 import com.mymd.app.ui.editor.toScreen
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -738,7 +742,7 @@ private fun PhotoTopBar(title: String, onBack: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         GlassIconButton(
-            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            icon = Icons.AutoMirrored.Outlined.ArrowBack,
             description = "返回",
             onClick = onBack,
         )
@@ -749,10 +753,11 @@ private fun PhotoTopBar(title: String, onBack: () -> Unit) {
 
 @Composable
 private fun PhotoTabs(selected: PhotoTab, onSelect: (PhotoTab) -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
+    val shape = Radii.controlShape
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .height(ControlHeight.md)
             .clip(shape)
             .background(Palette.SurfaceHi.copy(alpha = 0.6f))
             .padding(3.dp),
@@ -763,10 +768,10 @@ private fun PhotoTabs(selected: PhotoTab, onSelect: (PhotoTab) -> Unit) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(shape)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(9.dp))
                     .background(if (active) Palette.Accent else Color.Transparent)
-                    .clickable { onSelect(tab) }
-                    .padding(vertical = 7.dp),
+                    .clickable { onSelect(tab) },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(

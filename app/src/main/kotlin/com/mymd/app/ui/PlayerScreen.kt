@@ -9,7 +9,6 @@ import android.net.Uri
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -34,9 +33,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
@@ -112,7 +112,12 @@ import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.components.GlassIconButton
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.GlassSlider
+import com.mymd.app.ui.theme.ControlHeight
+import com.mymd.app.ui.theme.IconSize
+import com.mymd.app.ui.theme.Motion
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
@@ -234,7 +239,7 @@ private fun LockedPlayer() {
         ) {
             IconButton(onClick = { state.back() }) {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                     contentDescription = "返回",
                     tint = Palette.Ink,
                 )
@@ -615,7 +620,7 @@ private fun PlayerTopBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         GlassIconButton(
-            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            icon = Icons.AutoMirrored.Outlined.ArrowBack,
             description = "返回",
             onClick = onBack,
         )
@@ -640,7 +645,7 @@ private fun PlayerTopBar(
         if (showExtract) {
             Box {
                 GlassIconButton(
-                    icon = Icons.Filled.MoreVert,
+                    icon = Icons.Outlined.MoreVert,
                     description = "更多",
                     onClick = { onMenuOpenChange(true) },
                 )
@@ -671,24 +676,24 @@ private fun PlayerTopBar(
     }
 }
 
-/** 72dp glass play/pause circle; spring-scales down while pressed. */
+/** 44 dp glass play/pause rounded rect; scales down while pressed. */
 @Composable
 private fun CentrePlayButton(isPlaying: Boolean, onToggle: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.88f else 1f,
-        animationSpec = spring(dampingRatio = 0.45f, stiffness = 900f),
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = tween(durationMillis = Motion.pressMs, easing = Motion.easeOut),
         label = "playScale",
     )
     Box(
         modifier = Modifier
-            .size(72.dp)
+            .size(ControlHeight.lg)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(CircleShape)
+            .clip(Radii.controlShape)
             .background(
                 Brush.verticalGradient(
                     listOf(
@@ -697,7 +702,7 @@ private fun CentrePlayButton(isPlaying: Boolean, onToggle: () -> Unit) {
                     ),
                 ),
             )
-            .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+            .border(1.dp, Color.White.copy(alpha = 0.24f), Radii.controlShape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -710,7 +715,7 @@ private fun CentrePlayButton(isPlaying: Boolean, onToggle: () -> Unit) {
             imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
             contentDescription = null,
             tint = Palette.Ink,
-            modifier = Modifier.size(34.dp),
+            modifier = Modifier.size(IconSize.lg),
         )
     }
 }
@@ -764,52 +769,58 @@ private fun PlayerBottomBar(
     }
 }
 
-/** Glass capsule: repeat icon plus the current mode label. */
+/** Glass 32 dp chip (12 dp radius): repeat icon plus the current mode label. */
 @Composable
 private fun LoopPill(loopMode: LoopMode, onClick: () -> Unit) {
     val active = loopMode != LoopMode.OFF
     val tint = if (active) Palette.Accent else Palette.Muted
-    val shape = RoundedCornerShape(percent = 50)
+    val shape = Radii.controlShape
     Row(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = 0.12f),
-                        Color.White.copy(alpha = 0.05f),
-                    ),
-                ),
-            )
-            // Active loop state gets a 2 dp outline (SPEC §16).
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = shape,
-            )
             .clickable(onClick = onClick)
             .a11yButton(
                 "循环模式 " + loopMode.label,
                 selected = active,
                 onTap = onClick,
-            )
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = if (loopMode == LoopMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(15.dp),
-        )
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = loopMode.label,
-            style = MaterialTheme.typography.labelSmall,
-            color = tint,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-        )
+        Row(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(shape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.12f),
+                            Color.White.copy(alpha = 0.05f),
+                        ),
+                    ),
+                )
+                // Active loop state gets a 2 dp outline (SPEC §16).
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = shape,
+                )
+                .padding(horizontal = Spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (loopMode == LoopMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(Spacing.xs))
+            Text(
+                text = loopMode.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = tint,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            )
+        }
     }
 }
 

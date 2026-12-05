@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -50,6 +51,21 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.Redo
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.EmojiEmotions
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -222,7 +238,12 @@ import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yNode
 import com.mymd.app.ui.components.minTouchTarget
 import com.mymd.app.ui.components.TextState
+import com.mymd.app.ui.theme.ControlHeight
+import com.mymd.app.ui.theme.FontSize
+import com.mymd.app.ui.theme.IconSize
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import com.mymd.app.ui.util.formatDuration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1992,9 +2013,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             previewSlot(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp)
+                                    .padding(horizontal = Spacing.editorGutter)
                                     .height(previewHeight)
-                                    .clip(RoundedCornerShape(18.dp)),
+                                    .clip(Radii.cardShape),
                             )
                             transportSlot()
                             PreviewRatioDivider(
@@ -2010,8 +2031,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             GlassCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
-                                corner = 18.dp,
+                                    .padding(horizontal = Spacing.editorGutter),
+                                corner = Radii.card,
                             ) {
                                 Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
                                     if (current.videoClips().isEmpty()) {
@@ -2635,14 +2656,13 @@ private fun ClipToolbar(
 ) {
     var editMenu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val gap = 2.dp
-        // 7 items × 48 dp; narrow portrait screens scroll instead of shrinking
-        // below the 48 dp touch target (EDITOR-SPEC §16).
-        val scrollable = maxWidth < 48.dp * 7 + gap * 6
+        val gap = Spacing.xs
+        // Seven 36 dp items; narrow portrait screens scroll instead of shrinking.
+        val scrollable = maxWidth < 96.dp * 7 + gap * 6
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 52.dp)
+                .heightIn(min = 48.dp)
                 .then(
                     if (scrollable) {
                         Modifier.horizontalScroll(rememberScrollState())
@@ -2659,7 +2679,8 @@ private fun ClipToolbar(
         ) {
             Box {
                 ToolbarAction(
-                    icon = Icons.Filled.Movie,
+                    icon = Icons.Outlined.Movie,
+                    activeIcon = Icons.Filled.Movie,
                     label = "剪辑",
                     enabled = hasSelection,
                     active = hasSelection,
@@ -2695,37 +2716,37 @@ private fun ClipToolbar(
                 }
             }
             ToolbarAction(
-                icon = Icons.Filled.ContentCut,
+                icon = Icons.Outlined.ContentCut,
                 label = "分割",
                 enabled = !empty,
                 onClick = onSplit,
             )
             ToolbarAction(
-                icon = Icons.AutoMirrored.Filled.Undo,
+                icon = Icons.AutoMirrored.Outlined.Undo,
                 label = "撤销",
                 enabled = canUndo,
                 onClick = onUndo,
             )
             ToolbarAction(
-                icon = Icons.AutoMirrored.Filled.Redo,
+                icon = Icons.AutoMirrored.Outlined.Redo,
                 label = "重做",
                 enabled = canRedo,
                 onClick = onRedo,
             )
             ToolbarAction(
-                icon = Icons.Filled.TextFields,
+                icon = Icons.Outlined.TextFields,
                 label = "文字",
                 enabled = true,
                 onClick = onText,
             )
             ToolbarAction(
-                icon = Icons.Filled.EmojiEmotions,
+                icon = Icons.Outlined.EmojiEmotions,
                 label = "贴纸",
                 enabled = true,
                 onClick = onSticker,
             )
             ToolbarAction(
-                icon = Icons.Filled.IosShare,
+                icon = Icons.Outlined.IosShare,
                 label = "导出",
                 enabled = exportEnabled,
                 onClick = onExport,
@@ -2751,12 +2772,12 @@ private fun BatchToolbar(
     onCancel: () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val gap = 2.dp
-        val scrollable = maxWidth < 48.dp * 6 + gap * 5
+        val gap = Spacing.xs
+        val scrollable = maxWidth < 96.dp * 6 + gap * 5
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 52.dp)
+                .heightIn(min = 48.dp)
                 .then(
                     if (scrollable) {
                         Modifier.horizontalScroll(rememberScrollState())
@@ -2772,38 +2793,39 @@ private fun BatchToolbar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ToolbarAction(
-                icon = Icons.Filled.Delete,
+                icon = Icons.Outlined.Delete,
                 label = "删除",
                 enabled = true,
                 onClick = onDelete,
             )
             ToolbarAction(
-                icon = Icons.Filled.ContentCopy,
+                icon = Icons.Outlined.ContentCopy,
                 label = "复制",
                 enabled = true,
                 onClick = onDuplicate,
             )
             ToolbarAction(
-                icon = if (allMuted) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
+                icon = if (allMuted) Icons.AutoMirrored.Outlined.VolumeUp else Icons.AutoMirrored.Outlined.VolumeOff,
+                activeIcon = if (allMuted) Icons.AutoMirrored.Outlined.VolumeUp else Icons.AutoMirrored.Outlined.VolumeOff,
                 label = if (allMuted) "取消静音" else "静音",
                 enabled = true,
                 active = allMuted,
                 onClick = onToggleMute,
             )
             ToolbarAction(
-                icon = Icons.Filled.Speed,
+                icon = Icons.Outlined.Speed,
                 label = "变速",
                 enabled = true,
                 onClick = onSpeed,
             )
             ToolbarAction(
-                icon = Icons.Filled.Movie,
+                icon = Icons.Outlined.Movie,
                 label = "加转场",
                 enabled = transitionEnabled,
                 onClick = onTransition,
             )
             ToolbarAction(
-                icon = Icons.Filled.Close,
+                icon = Icons.Outlined.Close,
                 label = "取消",
                 enabled = true,
                 onClick = onCancel,
@@ -2812,13 +2834,17 @@ private fun BatchToolbar(
     }
 }
 
-/** One 24 dp icon over a 10 sp label, with a 2 dp accent underline when active. */
+/**
+ * One compact 36 dp rounded-rect action: 18 dp icon, 8 dp gap, 11 sp label.
+ * The icon is outlined while idle and filled while active (#55 icon rule).
+ */
 @Composable
 private fun ToolbarAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     enabled: Boolean,
     active: Boolean = false,
+    activeIcon: androidx.compose.ui.graphics.vector.ImageVector = icon,
     onClick: () -> Unit,
 ) {
     val tint = when {
@@ -2826,45 +2852,54 @@ private fun ToolbarAction(
         active -> Palette.Accent
         else -> Palette.Ink
     }
-    Column(
+    // 48 dp hit area around the 36 dp visual (SPEC §16).
+    Box(
         modifier = Modifier
-            .sizeIn(minWidth = 48.dp, minHeight = 52.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .then(
+                if (enabled) Modifier.clickable(onClickLabel = label, onClick = onClick) else Modifier,
+            )
             .a11yButton(
                 label,
                 selected = active,
                 enabled = enabled,
                 onTap = onClick,
-            )
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(24.dp),
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-            color = tint,
-            maxLines = 1,
-        )
-        Spacer(Modifier.height(2.dp))
-        Box(
-            Modifier
-                .width(18.dp)
-                .height(2.dp)
-                .background(if (active) Palette.Accent else Color.Transparent),
-        )
+        Row(
+            modifier = Modifier
+                .height(ControlHeight.md)
+                .clip(Radii.controlShape)
+                .background(
+                    if (active) Palette.Accent.copy(alpha = 0.16f) else Palette.Surface.copy(alpha = 0.6f),
+                )
+                .border(
+                    1.dp,
+                    if (active) Palette.Accent else Palette.Line,
+                    Radii.controlShape,
+                )
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (active) activeIcon else icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(IconSize.sm),
+            )
+            Spacer(Modifier.width(Spacing.sm))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = FontSize.xs),
+                color = tint,
+                maxLines = 1,
+            )
+        }
     }
 }
 
-/** Compact outlined chip used by inspector steppers (not the bottom toolbar). */
+/** Compact outlined chip used by inspector steppers (32 dp, 12 dp radius). */
 @Composable
 private fun ToolbarChip(
     label: String,
@@ -2872,43 +2907,50 @@ private fun ToolbarChip(
     onClick: () -> Unit,
     active: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(
-                when {
-                    !enabled -> Palette.SurfaceHi.copy(alpha = 0.4f)
-                    active -> Palette.Accent.copy(alpha = 0.2f)
-                    else -> Palette.SurfaceHi
-                },
+            .then(
+                if (enabled) Modifier.clickable(onClickLabel = label, onClick = onClick) else Modifier,
             )
-            // Selection/active state carries a 2 dp outline (SPEC §16).
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = shape,
-            )
-            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
             .a11yButton(
                 label,
                 selected = active,
                 enabled = enabled,
                 onTap = onClick,
-            )
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = when {
-                !enabled -> Palette.Muted.copy(alpha = 0.5f)
-                active -> Palette.Accent
-                else -> Palette.Ink
-            },
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(
+                    when {
+                        !enabled -> Palette.SurfaceHi.copy(alpha = 0.4f)
+                        active -> Palette.Accent.copy(alpha = 0.2f)
+                        else -> Palette.SurfaceHi
+                    },
+                )
+                // Selection/active state carries a 2 dp outline (SPEC §16).
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = when {
+                    !enabled -> Palette.Muted.copy(alpha = 0.5f)
+                    active -> Palette.Accent
+                    else -> Palette.Ink
+                },
+            )
+        }
     }
 }
 
@@ -3003,10 +3045,13 @@ private fun BeatSheet(
                     Button(
                         onClick = { onSlice(analysis) },
                         enabled = cutCount > 0,
+                        shape = Radii.controlShape,
+                        contentPadding = PaddingValues(horizontal = Spacing.lg),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Palette.Accent,
                             contentColor = Palette.OnAccent,
                         ),
+                        modifier = Modifier.height(ControlHeight.md),
                     ) {
                         Text("按节拍切分")
                     }
@@ -3175,30 +3220,36 @@ private fun TransitionPickerSheet(
             ) {
                 TransitionKind.ALL.forEach { candidate ->
                     val active = candidate == kind
-                    val shape = RoundedCornerShape(999.dp)
                     Box(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .clip(shape)
-                            .background(if (active) Palette.Accent else Palette.Surface)
-                            .border(
-                                width = if (active) 2.dp else 1.dp,
-                                color = if (active) Palette.Accent else Palette.Line,
-                                shape = shape,
-                            )
                             .clickable { kind = candidate }
                             .a11yButton(
                                 TransitionKind.label(candidate),
                                 selected = active,
                                 onTap = { kind = candidate },
-                            )
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                            ),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = TransitionKind.label(candidate),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (active) Palette.OnAccent else Palette.Ink,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .height(ControlHeight.sm)
+                                .clip(Radii.controlShape)
+                                .background(if (active) Palette.Accent else Palette.Surface)
+                                .border(
+                                    width = if (active) 2.dp else 1.dp,
+                                    color = if (active) Palette.Accent else Palette.Line,
+                                    shape = Radii.controlShape,
+                                )
+                                .padding(horizontal = Spacing.md),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = TransitionKind.label(candidate),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (active) Palette.OnAccent else Palette.Ink,
+                            )
+                        }
                     }
                 }
             }
@@ -3231,11 +3282,15 @@ private fun TransitionPickerSheet(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = { onApply(kind, durationMs) },
+                    shape = Radii.controlShape,
+                    contentPadding = PaddingValues(horizontal = Spacing.lg),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Palette.Accent,
                         contentColor = Palette.OnAccent,
                     ),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(ControlHeight.md),
                 ) {
                     Text(if (existing != null) "保存" else "添加")
                 }
@@ -3339,7 +3394,7 @@ private fun EditorHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         GlassIconButton(
-            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            icon = Icons.AutoMirrored.Outlined.ArrowBack,
             description = if (selectionCount != null) "退出多选" else "返回",
             onClick = onBack,
         )
@@ -3386,7 +3441,7 @@ private fun EditorHeader(
         if (onCleanupVault != null) {
             Box {
                 GlassIconButton(
-                    icon = Icons.Filled.MoreVert,
+                    icon = Icons.Outlined.MoreVert,
                     description = "工程菜单",
                     onClick = { menuOpen = true },
                 )
@@ -3412,34 +3467,40 @@ private fun EditorHeader(
 
 @Composable
 private fun ExportPill(enabled: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
+    // Primary CTA: 40 dp rounded rect (12 dp), never a pill.
     Row(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(
-                if (enabled) Palette.AccentBrush
-                else androidx.compose.ui.graphics.Brush.linearGradient(
-                    listOf(Palette.SurfaceHi, Palette.SurfaceHi),
-                ),
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .a11yButton("导出", enabled = enabled, onTap = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .a11yButton("导出", enabled = enabled, onTap = onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        androidx.compose.material3.Icon(
-            imageVector = Icons.Filled.IosShare,
-            contentDescription = null,
-            tint = if (enabled) Palette.OnAccent else Palette.Muted,
-            modifier = Modifier.size(15.dp),
-        )
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = "导出",
-            style = MaterialTheme.typography.labelLarge,
-            color = if (enabled) Palette.OnAccent else Palette.Muted,
-        )
+        Row(
+            modifier = Modifier
+                .height(40.dp)
+                .clip(Radii.controlShape)
+                .background(
+                    if (enabled) Palette.AccentBrush
+                    else androidx.compose.ui.graphics.Brush.linearGradient(
+                        listOf(Palette.SurfaceHi, Palette.SurfaceHi),
+                    ),
+                )
+                .padding(horizontal = Spacing.lg),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.material3.Icon(
+                imageVector = Icons.Filled.IosShare,
+                contentDescription = null,
+                tint = if (enabled) Palette.OnAccent else Palette.Muted,
+                modifier = Modifier.size(IconSize.sm),
+            )
+            Spacer(Modifier.width(Spacing.sm))
+            Text(
+                text = "导出",
+                style = MaterialTheme.typography.labelLarge,
+                color = if (enabled) Palette.OnAccent else Palette.Muted,
+            )
+        }
     }
 }
 
@@ -3473,8 +3534,8 @@ private fun Transport(
     ) {
         Box(
             modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(50))
+                .size(40.dp)
+                .clip(Radii.controlShape)
                 .background(Palette.Accent.copy(alpha = 0.16f))
                 .clickable(
                     onClickLabel = if (playing) "暂停" else "播放",
@@ -3491,7 +3552,7 @@ private fun Transport(
                 imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = null,
                 tint = Palette.Accent,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(IconSize.md),
             )
         }
         StepButton(label = "−1 帧", description = "后退一帧", compact = compact) { onStep(-frameMs) }
@@ -3556,6 +3617,7 @@ private fun Transport(
     }
 }
 
+/** 32 dp chip (12 dp radius) used by the transport bar and inspector chips. */
 @Composable
 private fun StepButton(
     label: String,
@@ -3567,27 +3629,30 @@ private fun StepButton(
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(percent = 50))
-            .background(if (active) Palette.Accent.copy(alpha = 0.20f) else Palette.SurfaceHi)
-            // 2 dp outline marks the active loop state (SPEC §16).
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = RoundedCornerShape(percent = 50),
-            )
             .clickable(onClickLabel = description, onClick = onClick)
-            .a11yButton(description, selected = active, onTap = onClick)
-            .padding(
-                horizontal = if (compact) 8.dp else 10.dp,
-                vertical = 5.dp,
-            ),
+            .a11yButton(description, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (active) Palette.Accent else Palette.Muted,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(if (active) Palette.Accent.copy(alpha = 0.20f) else Palette.SurfaceHi)
+                // 2 dp outline marks the active loop state (SPEC §16).
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = if (compact) Spacing.sm else Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) Palette.Accent else Palette.Muted,
+            )
+        }
     }
 }
 
@@ -3668,7 +3733,7 @@ private fun LandscapeEditor(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(sheetHeight)
-                    .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                    .clip(RoundedCornerShape(topStart = Radii.sheet, topEnd = Radii.sheet))
                     .background(Palette.CanvasDeep.copy(alpha = 0.97f)),
             ) {
                 // 32 dp grabber hit area; the visible pill stays 4 dp.
@@ -3709,9 +3774,9 @@ private fun LandscapeEditor(
                         .weight(1f)
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = Spacing.editorGutter),
                 ) {
-                    GlassCard(modifier = Modifier.fillMaxWidth(), corner = 18.dp) {
+                    GlassCard(modifier = Modifier.fillMaxWidth(), corner = Radii.card) {
                         Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
                             strip(Modifier)
                             Spacer(Modifier.height(8.dp))
@@ -3826,8 +3891,8 @@ private fun ClipInspector(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        corner = 18.dp,
+            .padding(horizontal = Spacing.editorGutter, vertical = 10.dp),
+        corner = Radii.card,
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(
@@ -4795,47 +4860,60 @@ private fun AudioSlider(
 private fun formatFade(ms: Int): String =
     String.format(Locale.US, "%.1f s", ms.coerceIn(0, MAX_FADE_MS) / 1000f)
 
+/** 32 dp chip (12 dp radius) for inspector toggles, keyframes and presets. */
 @Composable
 private fun TimeChip(label: String, active: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
-            // 2 dp outline on the active chip, not colour alone (SPEC §16).
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = shape,
-            )
             .clickable(onClickLabel = label, onClick = onClick)
-            .a11yButton(label, selected = active, onTap = onClick)
-            .padding(horizontal = 12.dp, vertical = 5.dp),
+            .a11yButton(label, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (active) Palette.Accent else Palette.Muted,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+                // 2 dp outline on the active chip, not colour alone (SPEC §16).
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) Palette.Accent else Palette.Muted,
+            )
+        }
     }
 }
 
+/** 32 dp secondary button (12 dp radius). */
 @Composable
 private fun PillButton(label: String, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(Palette.SurfaceHi)
             .clickable(onClickLabel = label, onClick = onClick)
-            .a11yButton(label, onTap = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .a11yButton(label, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = Palette.Ink)
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(Palette.SurfaceHi)
+                .border(1.dp, Palette.Line, Radii.controlShape)
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = Palette.Ink)
+        }
     }
 }
 
@@ -4904,10 +4982,11 @@ private fun newStickerClip(
     transform = defaultStickerTransform(project.width, project.height),
 )
 
-/** `动图·首帧` pill on an imported animated sticker (issue #18). */
+/** `动图·首帧` badge on an imported animated sticker (issue #18). */
 @Composable
 private fun AnimatedStickerBadge() {
-    val shape = RoundedCornerShape(50)
+    // Single-word badge: one of the few places a pill is allowed (#55).
+    val shape = Radii.pillShape
     Box(
         modifier = Modifier
             .clip(shape)
@@ -5201,11 +5280,16 @@ private fun ExportSheet(
 
             Button(
                 onClick = { onStart(settings) },
+                shape = Radii.controlShape,
+                contentPadding = PaddingValues(horizontal = Spacing.lg),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Palette.Accent,
                     contentColor = Palette.OnAccent,
                 ),
-                modifier = Modifier.fillMaxWidth(),
+                // The primary export CTA is the one 48 dp button (#55).
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(ControlHeight.export),
             ) {
                 Text("开始导出")
             }
@@ -5237,17 +5321,9 @@ private fun <T> ExportOptionRow(
             options.forEach { (text, value) ->
                 val active = value == selected
                 val clickable = enabled(value)
-                val shape = RoundedCornerShape(999.dp)
                 Box(
                     modifier = Modifier
-                        .clip(shape)
-                        .background(if (active) Palette.Accent else Palette.Surface)
-                        .border(
-                            width = if (active) 2.dp else 1.dp,
-                            color = if (active) Palette.Accent else Palette.Line,
-                            shape = shape,
-                        )
-                        // 48 dp hit area around the short label (SPEC §16).
+                        // 48 dp hit area around the 32 dp chip (SPEC §16).
                         .heightIn(min = 48.dp)
                         .clickable(enabled = clickable) { onSelect(value) }
                         .a11yButton(
@@ -5255,18 +5331,31 @@ private fun <T> ExportOptionRow(
                             selected = active,
                             enabled = clickable,
                             onTap = { onSelect(value) },
-                        )
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = text,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = when {
-                            !clickable -> Palette.Muted.copy(alpha = 0.5f)
-                            active -> Palette.OnAccent
-                            else -> Palette.Ink
-                        },
-                    )
+                    Box(
+                        modifier = Modifier
+                            .height(ControlHeight.sm)
+                            .clip(Radii.controlShape)
+                            .background(if (active) Palette.Accent else Palette.Surface)
+                            .border(
+                                width = if (active) 2.dp else 1.dp,
+                                color = if (active) Palette.Accent else Palette.Line,
+                                shape = Radii.controlShape,
+                            )
+                            .padding(horizontal = Spacing.md),
+                    ) {
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when {
+                                !clickable -> Palette.Muted.copy(alpha = 0.5f)
+                                active -> Palette.OnAccent
+                                else -> Palette.Ink
+                            },
+                        )
+                    }
                 }
             }
         }

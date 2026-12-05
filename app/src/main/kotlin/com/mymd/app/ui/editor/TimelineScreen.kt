@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.media.MediaCodecList
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -53,6 +54,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EmojiEmotions
@@ -62,7 +65,10 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -189,6 +195,13 @@ import com.mymd.app.model.sourceSpanMs
 import com.mymd.app.model.sliceClipAtBeats
 import com.mymd.app.model.splitClipDetailed
 import com.mymd.app.model.trackOf
+import com.mymd.app.model.batchAddTransitions
+import com.mymd.app.model.batchDelete
+import com.mymd.app.model.batchDuplicate
+import com.mymd.app.model.batchSetMuted
+import com.mymd.app.model.batchSetSpeed
+import com.mymd.app.model.moveClipsBy
+import com.mymd.app.model.selectedAdjacentPairs
 import com.mymd.app.model.updateClip
 import com.mymd.app.model.updateTrack
 import com.mymd.app.model.videoClips
@@ -262,6 +275,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var project by remember { mutableStateOf<Project?>(null) }
     var loading by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
+    // Multi-select (issue #46): `multiSelect` turns on after a long press and
+    // stays on until 取消/back/application. The id set mirrors the highlighted
+    // clips; `selectedClipId` remains the anchor for the inspector and header.
+    var multiSelect by remember { mutableStateOf(false) }
+    var selectedClipIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchSpeedDialog by remember { mutableStateOf(false) }
+    var batchSpeedValue by remember { mutableFloatStateOf(1f) }
     var addSheet by remember { mutableStateOf(false) }
     var stickerSheetFor by remember { mutableStateOf<String?>(null) }
     var pendingStickerClipId by remember { mutableStateOf<String?>(null) }
@@ -521,6 +541,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         if (next.tracks.none { track -> track.clips.any { it.id == selectedClipId } }) {
             selectedClipId = null
         }
+        // Undo/redo may drop clips that were selected; drop their ids too (#46).
+        if (multiSelect) {
+            val live = next.tracks.flatMap { track -> track.clips }.map { it.id }.toSet()
+            selectedClipIds = selectedClipIds intersect live
+            if (selectedClipIds.isEmpty()) multiSelect = false
+        }
         historyVersion++
         refreshPlayback()
     }
@@ -549,6 +575,93 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             if (result == SnackbarResult.ActionPerformed) undo(showToast = false)
         }
     }
+
+    /** Leaves multi-select, dropping every highlight (issue #46). */
+    fun clearMultiSelect() {
+        multiSelect = false
+        selectedClipIds = emptySet()
+    }
+
+    /** Long-press entry point: the pressed clip becomes the first selection. */
+    fun enterMultiSelect(clip: Clip) {
+        playback.pause()
+        multiSelect = true
+        selectedClipIds = setOf(clip.id)
+        selectedClipId = clip.id
+    }
+
+    /** Tap in multi-select mode: add or remove one clip; empty exits. */
+    fun toggleMultiSelection(clip: Clip) {
+        val next = if (clip.id in selectedClipIds) {
+            selectedClipIds - clip.id
+        } else {
+            selectedClipIds + clip.id
+        }
+        selectedClipIds = next
+        if (next.isEmpty()) {
+            multiSelect = false
+        } else {
+            selectedClipId = clip.id
+        }
+    }
+
+    /** `全选(当前轨)`: adds every clip on the anchor clip's track. */
+    fun selectAllOnCurrentTrack() {
+        val base = project ?: return
+        if (!multiSelect) return
+        val track = selectedClipIds.firstNotNullOfOrNull { base.trackOf(it) }
+            ?: selectedClipId?.let { base.trackOf(it) }
+            ?: return
+        if (track.clips.isEmpty()) return
+        selectedClipIds = selectedClipIds + track.clips.map { it.id }
+        selectedClipId = track.clips.last().id
+    }
+
+    /**
+     * Applies one batch as a single project value, so [commitEdit] records one
+     * undo entry for the whole selection, then leaves multi-select.
+     */
+    fun applyBatch(message: String, undoable: Boolean = false, change: (Project) -> Project) {
+        val base = project ?: return
+        val next = change(base)
+        if (next == base) {
+            showToast("没有可应用的变化")
+            return
+        }
+        commitEdit { next }
+        clearMultiSelect()
+        refreshPlayback()
+        if (undoable) showUndoable(message) else showToast(message)
+    }
+
+    /** Drag of any selected clip moves the whole selection by the same delta. */
+    fun moveSelectionBy(deltaMs: Long) {
+        val base = project ?: return
+        if (selectedClipIds.isEmpty()) return
+        project = base.moveClipsBy(selectedClipIds, deltaMs)
+        refreshPlayback()
+    }
+
+    /** Back: multi-select exits first, otherwise the editor saves and leaves. */
+    fun handleBack() {
+        if (multiSelect) {
+            clearMultiSelect()
+            refreshPlayback()
+            return
+        }
+        playback.pause()
+        val snapshot = project
+        val position = playback.playheadMs
+        if (snapshot != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { store.save(snapshot.copy(playheadMs = position)) }
+            }
+        }
+        appState.back()
+    }
+
+    // System back leaves multi-select first (issue #46), never the editor.
+    BackHandler(enabled = multiSelect) { clearMultiSelect() }
 
     /** Splits [clip] at the playhead, or toasts when the position is invalid. */
     fun splitClip(clip: Clip) {
@@ -1375,20 +1488,27 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 project = current,
                 playheadMs = playback.playheadMs,
                 selectedClipId = selectedClipId,
+                selectedClipIds = selectedClipIds,
                 onSelect = { clip ->
-                    selectedClipId = clip?.id
-                    val hit = clip ?: return@TimelineStrip
-                    // A moved source cannot be played; tapping opens 重新定位
-                    // instead of seeking into a blank picture (issue #23b).
-                    if (hit.id in missingClipIds) {
-                        relinkClipId = hit.id
-                        return@TimelineStrip
-                    }
-                    // Select without yanking the playhead: it stays where the user scrubbed.
-                    if (playback.playheadMs !in hit.timelineStartMs until hit.endMs()) {
-                        playback.seek(current, hit.timelineStartMs)
+                    if (multiSelect) {
+                        // Tap toggles; blank taps keep the selection intact.
+                        if (clip != null) toggleMultiSelection(clip)
+                    } else {
+                        selectedClipId = clip?.id
+                        val hit = clip ?: return@TimelineStrip
+                        // A moved source cannot be played; tapping opens 重新定位
+                        // instead of seeking into a blank picture (issue #23b).
+                        if (hit.id in missingClipIds) {
+                            relinkClipId = hit.id
+                            return@TimelineStrip
+                        }
+                        // Select without yanking the playhead: it stays where the user scrubbed.
+                        if (playback.playheadMs !in hit.timelineStartMs until hit.endMs()) {
+                            playback.seek(current, hit.timelineStartMs)
+                        }
                     }
                 },
+                onMoveSelection = { delta -> moveSelectionBy(delta) },
                 onSeek = { playback.scrubTo(current, it) },
                 onSeekStart = { playback.beginScrub(current, current.pauseOnScrub) },
                 onSeekEnd = { playback.endScrub(current) },
@@ -1421,7 +1541,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         ),
                     )
                 },
-                onLongPressClip = { longPressClip = it },
+                onLongPressClip = { clip ->
+                    // Long-press enters multi-select instead of the 片段操作
+                    // sheet; single-clip actions remain available from there.
+                    if (!multiSelect) enterMultiSelect(clip)
+                },
                 onToggleMute = { track ->
                     commitEdit { p -> p.updateTrack(track.id) { it.copy(muted = !it.muted) } }
                 },
@@ -1492,42 +1616,86 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     // it under the strip; landscape pins it to the bottom of the sheet.
     val toolbarSlot: @Composable () -> Unit = {
         if (current != null) {
-            // historyVersion is the recomposition trigger; the history
-            // itself is plain Kotlin and not observable.
-            val canUndo = remember(historyVersion) { history.canUndo }
-            val canRedo = remember(historyVersion) { history.canRedo }
-            val selected = current.tracks.flatMap { it.clips }
-                .firstOrNull { it.id == selectedClipId }
-            val selectedKind = selected?.let { current.trackOf(it.id)?.kind }
-            val canBeat = selected != null && selected.sourcePath.isNotBlank() &&
-                (selectedKind == TrackKind.AUDIO || selectedKind == TrackKind.VIDEO)
-            ClipToolbar(
-                canUndo = canUndo,
-                canRedo = canRedo,
-                ripple = current.rippleDelete,
-                hasSelection = selectedClipId != null,
-                beatEnabled = canBeat,
-                empty = current.tracks.all { it.clips.isEmpty() },
-                exportEnabled = export?.running != true,
-                onEdit = { selected?.let { longPressClip = it } },
-                onUndo = { undo() },
-                onRedo = { redo() },
-                onSplit = { splitAtPlayhead() },
-                onToggleRipple = {
-                    commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
-                },
-                onBeat = { selected?.let { analyseBeats(it) } },
-                onText = {
-                    project?.let { base ->
-                        val clip = newTextClip(base, playback.playheadMs)
-                        commitEdit { p -> p.addClip(TrackKind.TEXT, clip) }
-                        selectedClipId = clip.id
+            if (multiSelect) {
+                val multiset = current.tracks.flatMap { it.clips }
+                    .filter { it.id in selectedClipIds }
+                val allMuted = multiset.isNotEmpty() && multiset.all { it.muted }
+                val transitionPairs = current.selectedAdjacentPairs(selectedClipIds).size
+                BatchToolbar(
+                    allMuted = allMuted,
+                    transitionEnabled = transitionPairs > 0,
+                    onDelete = {
+                        val count = selectedClipIds.size
+                        applyBatch("已删除 $count 段", undoable = true) { p ->
+                            p.batchDelete(selectedClipIds, ripple = p.rippleDelete)
+                        }
+                    },
+                    onDuplicate = {
+                        val count = selectedClipIds.size
+                        applyBatch("已复制 $count 段") { p -> p.batchDuplicate(selectedClipIds) }
+                    },
+                    onToggleMute = {
+                        val mute = !allMuted
+                        applyBatch(if (mute) "已静音 ${selectedClipIds.size} 段" else "已取消静音") { p ->
+                            p.batchSetMuted(selectedClipIds, mute)
+                        }
+                    },
+                    onSpeed = {
+                        batchSpeedValue = multiset.firstOrNull()?.speed ?: 1f
+                        batchSpeedDialog = true
+                    },
+                    onTransition = {
+                        if (transitionPairs == 0) {
+                            showToast("所选片段没有相邻对，无法添加转场")
+                        } else {
+                            applyBatch("已为 $transitionPairs 对相邻片段添加转场") { p ->
+                                p.batchAddTransitions(selectedClipIds)
+                            }
+                        }
+                    },
+                    onCancel = {
+                        clearMultiSelect()
                         refreshPlayback()
-                    }
-                },
-                onSticker = { stickerSheetFor = "" },
-                onExport = { openExportSheet() },
-            )
+                    },
+                )
+            } else {
+                // historyVersion is the recomposition trigger; the history
+                // itself is plain Kotlin and not observable.
+                val canUndo = remember(historyVersion) { history.canUndo }
+                val canRedo = remember(historyVersion) { history.canRedo }
+                val selected = current.tracks.flatMap { it.clips }
+                    .firstOrNull { it.id == selectedClipId }
+                val selectedKind = selected?.let { current.trackOf(it.id)?.kind }
+                val canBeat = selected != null && selected.sourcePath.isNotBlank() &&
+                    (selectedKind == TrackKind.AUDIO || selectedKind == TrackKind.VIDEO)
+                ClipToolbar(
+                    canUndo = canUndo,
+                    canRedo = canRedo,
+                    ripple = current.rippleDelete,
+                    hasSelection = selectedClipId != null,
+                    beatEnabled = canBeat,
+                    empty = current.tracks.all { it.clips.isEmpty() },
+                    exportEnabled = export?.running != true,
+                    onEdit = { selected?.let { longPressClip = it } },
+                    onUndo = { undo() },
+                    onRedo = { redo() },
+                    onSplit = { splitAtPlayhead() },
+                    onToggleRipple = {
+                        commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
+                    },
+                    onBeat = { selected?.let { analyseBeats(it) } },
+                    onText = {
+                        project?.let { base ->
+                            val clip = newTextClip(base, playback.playheadMs)
+                            commitEdit { p -> p.addClip(TrackKind.TEXT, clip) }
+                            selectedClipId = clip.id
+                            refreshPlayback()
+                        }
+                    },
+                    onSticker = { stickerSheetFor = "" },
+                    onExport = { openExportSheet() },
+                )
+            }
         }
     }
     val addRowSlot: @Composable () -> Unit = {
@@ -1551,6 +1719,57 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 )
             }
         }
+    }
+
+    // Batch speed (issue #46): one value applies to every selected clip.
+    if (batchSpeedDialog) {
+        AlertDialog(
+            onDismissRequest = { batchSpeedDialog = false },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("统一变速") },
+            text = {
+                Column {
+                    Text(
+                        text = String.format(Locale.US, "%.2f× · %d 段", batchSpeedValue, selectedClipIds.size),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Palette.Accent,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    GlassSlider(
+                        value = batchSpeedValue,
+                        onValueChange = { batchSpeedValue = it },
+                        onValueChangeFinished = {},
+                        valueRange = MIN_CLIP_SPEED..MAX_CLIP_SPEED,
+                        modifier = Modifier.fillMaxWidth(),
+                        description = "统一速度",
+                    )
+                    Text(
+                        text = "应用后所选片段使用同一速度，并重新排布各自轨道。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val speed = batchSpeedValue
+                    batchSpeedDialog = false
+                    val count = selectedClipIds.size
+                    applyBatch(
+                        String.format(Locale.US, "已统一 %d 段为 %.2f×", count, speed),
+                    ) { p -> p.batchSetSpeed(selectedClipIds, speed) }
+                }) {
+                    Text("应用", color = Palette.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { batchSpeedDialog = false }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
     }
 
     if (cleanupDialogCount > 0) {
@@ -1656,21 +1875,17 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     header = {
                         EditorHeader(
                             title = current.name,
-                            onBack = {
-                                playback.pause()
-                                val snapshot = project
-                                if (snapshot != null) {
-                                    val position = playback.playheadMs
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching { store.save(snapshot.copy(playheadMs = position)) }
-                                    }
-                                }
-                                appState.back()
-                            },
+                            onBack = ::handleBack,
                             onExport = { openExportSheet() },
                             exportEnabled = export?.running != true,
                             onTitleClick = ::beginRename,
                             onCleanupVault = ::requestVaultCleanup,
+                            selectionCount = if (multiSelect) selectedClipIds.size else null,
+                            onSelectAll = ::selectAllOnCurrentTrack,
+                            onCancelSelection = {
+                                clearMultiSelect()
+                                refreshPlayback()
+                            },
                         )
                     },
                 )
@@ -1682,19 +1897,17 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 ) {
                     EditorHeader(
                         title = current.name,
-                        onBack = {
-                            playback.pause()
-                            val snapshot = current
-                            val position = playback.playheadMs
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { store.save(snapshot.copy(playheadMs = position)) }
-                            }
-                            appState.back()
-                        },
+                        onBack = ::handleBack,
                         onExport = { openExportSheet() },
                         exportEnabled = export?.running != true,
                         onTitleClick = ::beginRename,
                         onCleanupVault = ::requestVaultCleanup,
+                        selectionCount = if (multiSelect) selectedClipIds.size else null,
+                        onSelectAll = ::selectAllOnCurrentTrack,
+                        onCancelSelection = {
+                            clearMultiSelect()
+                            refreshPlayback()
+                        },
                     )
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         val containerHeight = maxHeight
@@ -1751,7 +1964,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             }
                             val selected = current.tracks.flatMap { it.clips }
                                 .firstOrNull { it.id == selectedClipId }
-                            if (selected != null) {
+                            // The single-clip inspector is hidden in multi-select:
+                            // batch actions live in the toolbar instead (#46).
+                            if (selected != null && !multiSelect) {
                                 val videoTracks = current.tracks
                                     .filter { it.kind == TrackKind.VIDEO }
                                 val videoLayerIndex = videoTracks.indexOfFirst { track ->
@@ -2414,6 +2629,84 @@ private fun ClipToolbar(
     }
 }
 
+/**
+ * Toolbar shown while multi-select is active (issue #46): batch 删除 / 复制 /
+ * 静音 / 变速 / 加转场 / 取消. Every action goes through [TimelineScreen]'s
+ * `applyBatch`, so the whole batch records one undo entry.
+ */
+@Composable
+private fun BatchToolbar(
+    allMuted: Boolean,
+    transitionEnabled: Boolean,
+    onDelete: () -> Unit,
+    onDuplicate: () -> Unit,
+    onToggleMute: () -> Unit,
+    onSpeed: () -> Unit,
+    onTransition: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = 2.dp
+        val scrollable = maxWidth < 48.dp * 6 + gap * 5
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .then(
+                    if (scrollable) {
+                        Modifier.horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                    },
+                ),
+            horizontalArrangement = if (scrollable) {
+                Arrangement.spacedBy(gap)
+            } else {
+                Arrangement.SpaceEvenly
+            },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ToolbarAction(
+                icon = Icons.Filled.Delete,
+                label = "删除",
+                enabled = true,
+                onClick = onDelete,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.ContentCopy,
+                label = "复制",
+                enabled = true,
+                onClick = onDuplicate,
+            )
+            ToolbarAction(
+                icon = if (allMuted) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
+                label = if (allMuted) "取消静音" else "静音",
+                enabled = true,
+                active = allMuted,
+                onClick = onToggleMute,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.Speed,
+                label = "变速",
+                enabled = true,
+                onClick = onSpeed,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.Movie,
+                label = "加转场",
+                enabled = transitionEnabled,
+                onClick = onTransition,
+            )
+            ToolbarAction(
+                icon = Icons.Filled.Close,
+                label = "取消",
+                enabled = true,
+                onClick = onCancel,
+            )
+        }
+    }
+}
+
 /** One 24 dp icon over a 10 sp label, with a 2 dp accent underline when active. */
 @Composable
 private fun ToolbarAction(
@@ -2927,6 +3220,10 @@ private fun EditorHeader(
     exportEnabled: Boolean,
     onTitleClick: (() -> Unit)? = null,
     onCleanupVault: (() -> Unit)? = null,
+    /** Non-null switches the header into the multi-select bar (issue #46). */
+    selectionCount: Int? = null,
+    onSelectAll: () -> Unit = {},
+    onCancelSelection: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Row(
@@ -2938,11 +3235,28 @@ private fun EditorHeader(
     ) {
         GlassIconButton(
             icon = Icons.AutoMirrored.Filled.ArrowBack,
-            description = "返回",
+            description = if (selectionCount != null) "退出多选" else "返回",
             onClick = onBack,
         )
         Spacer(Modifier.width(12.dp))
-        Text(
+        if (selectionCount != null) {
+            // Multi-select header: count, 全选(当前轨) and 取消 replace the
+            // title/menu/export cluster (issue #46).
+            Text(
+                text = "已选 $selectionCount 段",
+                style = MaterialTheme.typography.titleMedium,
+                color = Palette.Ink,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onSelectAll) {
+                Text("全选(当前轨)", color = Palette.Accent)
+            }
+            TextButton(onClick = onCancelSelection) {
+                Text("取消", color = Palette.Muted)
+            }
+        } else {
+            Text(
             text = title,
             style = MaterialTheme.typography.titleLarge,
             color = Palette.Ink,
@@ -2987,6 +3301,7 @@ private fun EditorHeader(
             Spacer(Modifier.width(4.dp))
         }
         ExportPill(enabled = exportEnabled, onClick = onExport)
+        }
     }
 }
 

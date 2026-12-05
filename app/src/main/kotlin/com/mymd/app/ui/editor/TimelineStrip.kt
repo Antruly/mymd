@@ -127,7 +127,7 @@ private const val KEYFRAME_RADIUS_DP = 4f
 private const val KEYFRAME_TAP_DP = 24f
 internal const val MIN_CLIP_DURATION_MS = MIN_CLIP_MS
 
-internal enum class DragMode { PAN, SEEK, MOVE, TRIM_LEFT, TRIM_RIGHT, KEYFRAME }
+internal enum class DragMode { PAN, SEEK, MOVE, MOVE_GROUP, TRIM_LEFT, TRIM_RIGHT, KEYFRAME }
 
 /** Which keyframe diamond the curve panel and strip highlight (clip-local time). */
 data class KeyframeSelection(val clipId: String, val atMs: Long)
@@ -183,11 +183,15 @@ fun TimelineStrip(
     project: Project,
     playheadMs: Long,
     selectedClipId: String?,
+    /** Extra selected clips while multi-select is active (issue #46). */
+    selectedClipIds: Set<String> = emptySet(),
     onSelect: (Clip?) -> Unit,
     onSeek: (Long) -> Unit,
     onSeekStart: () -> Unit = {},
     onSeekEnd: () -> Unit = {},
     onEditClip: (Clip) -> Unit,
+    /** Moves the whole multi-selection by [deltaMs] (clamped in the screen). */
+    onMoveSelection: (Long) -> Unit = {},
     onEditStart: () -> Unit = {},
     onEditEnd: () -> Unit = {},
     onTrimRejected: () -> Unit = {},
@@ -270,8 +274,10 @@ fun TimelineStrip(
     }
 
     val selectedState by rememberUpdatedState(selectedClipId)
+    val selectedIdsState by rememberUpdatedState(selectedClipIds)
     val playheadState by rememberUpdatedState(playheadMs)
     val onEditClipState by rememberUpdatedState(onEditClip)
+    val onMoveSelectionState by rememberUpdatedState(onMoveSelection)
     val onZoomChangeState by rememberUpdatedState(onZoomChange)
     val onSelectState by rememberUpdatedState(onSelect)
     val onSeekStartState by rememberUpdatedState(onSeekStart)
@@ -369,6 +375,7 @@ fun TimelineStrip(
                                 setOffset = { offsetSec = it },
                                 projectProvider = { projectState },
                                 selectedClipId = { selectedState },
+                                multiSelectedIds = { selectedIdsState },
                                 playheadProvider = { playheadState },
                                 snapEnabled = { projectState.snapEnabled },
                                 thresholdPx = thresholdPx,
@@ -379,6 +386,7 @@ fun TimelineStrip(
                                 onSeekStart = { onSeekStartState() },
                                 onSeekEnd = { onSeekEndState() },
                                 onEditClip = { onEditClipState(it) },
+                                onMoveSelection = { onMoveSelectionState(it) },
                                 onTrimPreview = { preview, anchor ->
                                     trimPreview = preview
                                     trimAnchor = anchor?.let { a ->
@@ -430,6 +438,7 @@ fun TimelineStrip(
                         project = project,
                         playheadMs = playheadMs,
                         selectedClipId = selectedClipId,
+                        selectedClipIds = selectedClipIds,
                         pps = pps,
                         offsetSec = offsetSec,
                         snapGuide = snapGuide,
@@ -486,6 +495,7 @@ fun TimelineStrip(
                     trackHeight = trackHeight,
                     trackGap = trackGap,
                     selectedClipId = selectedClipId,
+                    selectedClipIds = selectedClipIds,
                     onSelect = onSelect,
                 )
                 // Labels are part of the same strip: at offset 0 they sit at the
@@ -538,6 +548,8 @@ private fun DrawScope.drawStrip(
     project: Project,
     playheadMs: Long,
     selectedClipId: String?,
+    /** Extra selected clips while multi-select is active (issue #46). */
+    selectedClipIds: Set<String> = emptySet(),
     pps: Float,
     offsetSec: Float,
     snapGuide: SnapResult?,
@@ -565,6 +577,9 @@ private fun DrawScope.drawStrip(
     val width = size.width
     val height = size.height
     if (width <= 0f || height <= 0f) return
+    // Multi-select draws every chosen clip as selected, but hides trim handles
+    // and keyframe diamonds so a drag can only move the whole selection (#46).
+    val multiSelect = selectedClipIds.isNotEmpty()
 
     val durationMs = project.effectiveDurationMs().coerceAtLeast(1L)
     // Time under screen x=0 and x=width. The labels occupy [0, originPx), so
@@ -689,7 +704,7 @@ private fun DrawScope.drawStrip(
             val inset = 3f * densityPx
             val clipTop = top + inset
             val clipHeight = lanePx - inset * 2f
-            val selected = clip.id == selectedClipId
+            val selected = clip.id == selectedClipId || clip.id in selectedClipIds
             drawRoundRect(
                 color = laneColor.copy(alpha = (if (selected) 0.55f else 0.30f) * trackAlpha),
                 topLeft = Offset(x, clipTop),
@@ -799,7 +814,7 @@ private fun DrawScope.drawStrip(
             }
             // Trim handles only on wide enough clips (spec §4.1 / issue #2).
             // 24 dp wide at each edge; the lane itself gives the 56 dp height.
-            if (selected && clipWidth >= handleMinWidthPx && !track.locked) {
+            if (selected && clipWidth >= handleMinWidthPx && !track.locked && !multiSelect) {
                 val handleW = minOf(HANDLE_WIDTH_DP * densityPx, clipWidth / 2f)
                 val handleH = clipHeight
                 val handleTop = clipTop
@@ -835,7 +850,7 @@ private fun DrawScope.drawStrip(
             }
             // Keyframe diamonds on the selected clip (issue #14). One diamond
             // per distinct local time, even when several properties share it.
-            if (selected && clip.keyframes.isNotEmpty()) {
+            if (selected && clip.keyframes.isNotEmpty() && !multiSelect) {
                 val diamondHalf = KEYFRAME_RADIUS_DP * densityPx
                 val centerY = clipTop + clipHeight * 0.5f
                 val highlighted = selectedKeyframe?.takeIf { it.clipId == clip.id }
@@ -1409,6 +1424,7 @@ private fun ClipA11yLayer(
     trackHeight: androidx.compose.ui.unit.Dp,
     trackGap: androidx.compose.ui.unit.Dp,
     selectedClipId: String?,
+    selectedClipIds: Set<String> = emptySet(),
     onSelect: (Clip?) -> Unit,
 ) {
     val density = LocalDensity.current
@@ -1440,8 +1456,9 @@ private fun ClipA11yLayer(
                     .width(width)
                     .height(trackHeight)
                     .a11yNode(
-                        description = "片段 $label，$duration，第 ${clipIndex + 1} 段，共 $total 段",
-                        selected = clip.id == selectedClipId,
+                        description = (if (clip.id in selectedClipIds) "已选，" else "") +
+                            "片段 $label，$duration，第 ${clipIndex + 1} 段，共 $total 段",
+                        selected = clip.id == selectedClipId || clip.id in selectedClipIds,
                         onTap = { onSelect(clip) },
                     ),
             )
@@ -1465,6 +1482,8 @@ private suspend fun PointerInputScope.timelineGestures(
     setOffset: (Float) -> Unit,
     projectProvider: () -> Project,
     selectedClipId: () -> String?,
+    /** Non-empty while multi-select is active; taps toggle, drags move all. */
+    multiSelectedIds: () -> Set<String> = { emptySet() },
     playheadProvider: () -> Long,
     snapEnabled: () -> Boolean,
     thresholdPx: Float,
@@ -1477,6 +1496,7 @@ private suspend fun PointerInputScope.timelineGestures(
     onSeekStart: () -> Unit,
     onSeekEnd: () -> Unit,
     onEditClip: (Clip) -> Unit,
+    onMoveSelection: (Long) -> Unit = {},
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
     onTrimPreview: (TrimPreview?, TrimAnchor?) -> Unit,
@@ -1557,6 +1577,10 @@ private suspend fun PointerInputScope.timelineGestures(
             }
         }
         val locked = track?.locked == true
+        // In multi-select a drag moves the whole selection, so trim edges and
+        // keyframe diamonds are not hit targets (issue #46).
+        val multiIds = multiSelectedIds()
+        val multiMode = multiIds.isNotEmpty()
         // Lane row's top edge (window pixels), used to hoist the thumbnail and
         // to place the keyframe diamond hit test.
         val laneTop: Float = when {
@@ -1568,7 +1592,7 @@ private suspend fun PointerInputScope.timelineGestures(
         }
         // Keyframe diamonds are hit before trim edges and clip moves, but only
         // on the selected clip: every other clip keeps its normal gestures.
-        val keyframeHit: Pair<Clip, Long>? = if (hit != null && !locked &&
+        val keyframeHit: Pair<Clip, Long>? = if (hit != null && !locked && !multiMode &&
             hit.id == selectedClipId() && hit.keyframes.isNotEmpty()
         ) {
             val centerY = laneTop + trackPx / 2f
@@ -1584,7 +1608,7 @@ private suspend fun PointerInputScope.timelineGestures(
         } else {
             null
         }
-        val zone: Zone? = if (hit != null && !locked && keyframeHit == null) {
+        val zone: Zone? = if (hit != null && !locked && !multiMode && keyframeHit == null) {
             val left = edgeX(track, hit, TrimHandle.LEFT)
             val right = edgeX(track, hit, TrimHandle.RIGHT)
             // Visible 24 dp handle plus 8 dp invisible expansion past the edge.
@@ -1606,7 +1630,10 @@ private suspend fun PointerInputScope.timelineGestures(
             keyframeHit != null -> DragMode.KEYFRAME
             zone == Zone.LEFT -> DragMode.TRIM_LEFT
             zone == Zone.RIGHT -> DragMode.TRIM_RIGHT
-            hit != null -> DragMode.MOVE
+            hit != null && multiMode && hit.id in multiIds -> DragMode.MOVE_GROUP
+            // In multi-select a drag on an unselected clip pans instead of
+            // editing it: tapping is how a clip joins the selection (#46).
+            hit != null && !multiMode -> DragMode.MOVE
             else -> DragMode.PAN
         }
         val trimHandle: TrimHandle? = when (mode) {
@@ -1619,6 +1646,8 @@ private suspend fun PointerInputScope.timelineGestures(
         var last = down.position
         var totalDx = 0f
         var moved = false
+        // Timeline ms already applied by an in-flight multi-select drag.
+        var groupAppliedMs = 0L
         var zoomed = false
         var seekNotified = false
         var trimRejected = false
@@ -1636,7 +1665,9 @@ private suspend fun PointerInputScope.timelineGestures(
                 if (released.changes.none { it.pressed }) break
             }
             if (hit != null) {
-                onSelect(hit)
+                // In multi-select a long press must not toggle the pressed
+                // clip the way a tap does; only the first press selects.
+                if (!multiMode) onSelect(hit)
                 onLongPressClip(hit)
             }
             return@awaitEachGesture
@@ -1697,8 +1728,8 @@ private suspend fun PointerInputScope.timelineGestures(
                         anchorFor(edgeX(track, c, trimHandle), laneTop),
                     )
                 }
-                if ((mode == DragMode.MOVE || trimHandle != null ||
-                        mode == DragMode.KEYFRAME) && origin != null
+                if ((mode == DragMode.MOVE || mode == DragMode.MOVE_GROUP ||
+                        trimHandle != null || mode == DragMode.KEYFRAME) && origin != null
                 ) {
                     if (mode == DragMode.KEYFRAME) {
                         keyframeDragStart = keyframeHit
@@ -1797,6 +1828,22 @@ private suspend fun PointerInputScope.timelineGestures(
                             }
                         }
                     }
+                    DragMode.MOVE_GROUP -> {
+                        // The whole selection follows the gesture's total
+                        // displacement, so the 8 dp touch slop is not lost and
+                        // round-offs do not accumulate. The screen clamps the
+                        // group at timeline 0.
+                        if (origin != null &&
+                            projectProvider().trackOf(origin!!.id)?.locked != true
+                        ) {
+                            val target = pxToMs(totalDx, ppsProvider())
+                            val step = target - groupAppliedMs
+                            if (step != 0L) {
+                                onMoveSelection(step)
+                                groupAppliedMs = target
+                            }
+                        }
+                    }
                     DragMode.KEYFRAME -> {
                         // Diamonds slide along the clip at 10 ms steps; the
                         // callbacks report the new clip-local time so the
@@ -1858,7 +1905,7 @@ private suspend fun PointerInputScope.timelineGestures(
                     onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().effectiveDurationMs()))
                 }
             }
-        } else if (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT) {
+        } else if (!multiMode && (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT)) {
             val edited = origin
             if (edited != null && selectedClipId() != edited.id) onSelect(edited)
         }

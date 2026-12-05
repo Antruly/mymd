@@ -221,6 +221,7 @@ import com.mymd.app.model.batchDuplicate
 import com.mymd.app.model.batchSetMuted
 import com.mymd.app.model.batchSetSpeed
 import com.mymd.app.model.moveClipsBy
+import com.mymd.app.model.moveClipToTrack
 import com.mymd.app.model.selectedAdjacentPairs
 import com.mymd.app.model.updateClip
 import com.mymd.app.model.updateTrack
@@ -1656,6 +1657,25 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     }
                 },
                 onMoveSelection = { delta -> moveSelectionBy(delta) },
+                onMoveClipToTrack = { clip, trackId, startMs ->
+                    val base = project ?: return@TimelineStrip
+                    if (editBaseline == null) editBaseline = base
+                    project = base.moveClipToTrack(clip.id, trackId, startMs)
+                    selectedClipId = clip.id
+                    refreshPlayback()
+                },
+                onMoveRejected = {
+                    // The finger left the clip on a row that cannot take it
+                    // (another kind, or locked): put the whole drag back the
+                    // way it started and record no undo step (#51).
+                    val base = editBaseline
+                    editBaseline = null
+                    if (base != null) {
+                        project = base
+                        refreshPlayback()
+                    }
+                    showToast("只能移动到同类轨道")
+                },
                 onSeek = { playback.scrubTo(current, it) },
                 onSeekStart = { playback.beginScrub(current, current.pauseOnScrub) },
                 onSeekEnd = { playback.endScrub(current) },
@@ -1689,8 +1709,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     )
                 },
                 onLongPressClip = { clip ->
-                    // Long-press enters multi-select instead of the 片段操作
-                    // sheet; single-clip actions remain available from there.
+                    // A long press that never moves enters multi-select; a
+                    // long-press drag is handled inside the strip (#46/#51)
+                    // and never reaches this idle callback.
                     if (!multiSelect) enterMultiSelect(clip)
                 },
                 onToggleMute = { track ->
@@ -2119,8 +2140,21 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 val videoLayerIndex = videoTracks.indexOfFirst { track ->
                                     track.clips.any { it.id == selected.id }
                                 }
+                                // The drop row is part of the verification: show
+                                // the selected clip's track (V1/V2/A1/文字 1…)
+                                // next to the inspector title (issue #51).
+                                val selectedTrack = current.trackOf(selected.id)
+                                val trackLabel = selectedTrack?.let { t ->
+                                    val kindIndex = current.tracks
+                                        .filter { it.kind == t.kind }
+                                        .indexOfFirst { it.id == t.id }
+                                        .coerceAtLeast(0)
+                                    defaultTrackName(t.kind, kindIndex)
+                                }
                                 ClipInspector(
                                     clip = selected,
+                                    trackLabel = trackLabel,
+                                    onMore = { longPressClip = selected },
                                     vaultAlias = selected.vaultOrigin
                                         ?.let { vaultAliases[it]?.alias },
                                     playing = playback.playing,
@@ -3932,6 +3966,10 @@ private suspend fun extractAudio(sourcePath: String, inMs: Long, outMs: Long): S
 private fun ClipInspector(
     clip: Clip,
     vaultAlias: String? = null,
+    /** V1/V2/A1/文字 1… of the clip's current track (issue #51). */
+    trackLabel: String? = null,
+    /** Opens 片段操作; the long-press menu moved to this ⋮ button (#51). */
+    onMore: () -> Unit = {},
     originalAudio: Boolean,
     playing: Boolean = false,
     repository: MediaRepository,
@@ -3983,6 +4021,22 @@ private fun ClipInspector(
                     style = MaterialTheme.typography.titleSmall,
                     color = Palette.Ink,
                     modifier = Modifier.weight(1f),
+                )
+                if (trackLabel != null) {
+                    Text(
+                        text = trackLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Accent2,
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
+                // Long-press used to open 片段操作; the clip drag now owns that
+                // gesture, so the menu lives here (issue #51).
+                GlassIconButton(
+                    icon = Icons.Outlined.MoreVert,
+                    description = "更多片段操作",
+                    onClick = onMore,
                 )
                 TextButton(onClick = onDuplicate) {
                     Text("复制", color = Palette.Muted)
@@ -4053,6 +4107,7 @@ private fun ClipInspector(
                         clip = clip,
                         repository = repository,
                         onSpeedChange = onSpeedChange,
+                        onEditTime = onEditTime,
                     )
                     // Transform rows for any video clip: the compositor applies
                     // them to the base picture as well as to PIP layers, and
@@ -4478,6 +4533,7 @@ private fun VideoInspector(
     clip: Clip,
     repository: MediaRepository,
     onSpeedChange: (Float) -> Unit,
+    onEditTime: (TrimHandle) -> Unit = {},
 ) {
     var sizeLabel by remember(clip.sourcePath) { mutableStateOf("") }
     LaunchedEffect(clip.sourcePath) {
@@ -4503,6 +4559,23 @@ private fun VideoInspector(
                 text = "${formatDuration(clip.inMs)} – ${formatDuration(clip.outMs)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.Muted,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        // Where the clip sits on the timeline: the long-press drag moves this
+        // (issue #51), and both edges are editable here like a sticker's.
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("时间区间", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+            PillButton(
+                label = "开始 ${formatTrimTime(clip.timelineStartMs)}",
+                onClick = { onEditTime(TrimHandle.LEFT) },
+            )
+            PillButton(
+                label = "结束 ${formatTrimTime(clip.endMs())}",
+                onClick = { onEditTime(TrimHandle.RIGHT) },
             )
         }
         Spacer(Modifier.height(4.dp))

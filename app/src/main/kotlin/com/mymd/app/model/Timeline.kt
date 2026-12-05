@@ -636,6 +636,73 @@ fun Project.duplicateClip(clipId: String, newId: String): Pair<Project, String?>
     return insertClipAfter(clipId, copy) to newId
 }
 
+/**
+ * Moves [clipId] to [targetTrackId] at [startMs] (issue #51). Only a track of
+ * the same [TrackKind] accepts the clip; locked or unknown tracks leave the
+ * project unchanged. The clip's `transitionIn` is cleared because it described
+ * the join with its previous neighbour, which the move breaks. The target
+ * track is not reflowed: the caller resolves collisions with
+ * [nearestFreeStart] before calling this.
+ */
+fun Project.moveClipToTrack(clipId: String, targetTrackId: String, startMs: Long): Project {
+    val source = trackOf(clipId) ?: return this
+    val clip = source.clips.firstOrNull { it.id == clipId } ?: return this
+    val start = startMs.coerceAtLeast(0L)
+    if (source.id == targetTrackId) {
+        return if (clip.timelineStartMs == start) this
+        else updateClip(clipId) { it.copy(timelineStartMs = start) }
+    }
+    val target = tracks.firstOrNull { it.id == targetTrackId } ?: return this
+    if (target.kind != source.kind || target.locked) return this
+    val moved = clip.copy(timelineStartMs = start, transitionIn = null)
+    return copy(
+        tracks = tracks.map { track ->
+            when (track.id) {
+                source.id -> track.copy(clips = track.clips.filterNot { it.id == clipId })
+                target.id -> track.copy(clips = track.clips + moved)
+                else -> track
+            }
+        },
+    )
+}
+
+/**
+ * The free start time closest to [requestedMs] where a clip of
+ * [durationMs] fits on this track without overlapping another clip
+ * (issue #51). The dragged clip itself is ignored through [excludeClipId].
+ * A drag that would collide is clamped to the nearest gap edge (before or
+ * after the blocking clip), never written on top of it.
+ */
+fun Track.nearestFreeStart(
+    requestedMs: Long,
+    durationMs: Long,
+    excludeClipId: String? = null,
+): Long {
+    val span = durationMs.coerceAtLeast(1L)
+    val occupied = clips
+        .filter { it.id != excludeClipId }
+        .map { it.timelineStartMs to it.timelineStartMs + it.durationMs() }
+        .sortedBy { it.first }
+    if (occupied.isEmpty()) return requestedMs.coerceAtLeast(0L)
+    val wanted = requestedMs.coerceAtLeast(0L)
+    val candidates = buildList {
+        add(wanted)
+        add(0L)
+        occupied.forEach { (start, end) ->
+            add(start - span)
+            add(end)
+        }
+    }
+    return candidates
+        .filter { candidate ->
+            candidate >= 0L && occupied.none { (start, end) ->
+                candidate < end && candidate + span > start
+            }
+        }
+        .minByOrNull { kotlin.math.abs(it - wanted) }
+        // The area after the last clip is always free; this is unreachable.
+        ?: occupied.last().second
+}
 
 /** Replaces one clip in place, keeping track order. */
 fun Project.updateClip(clipId: String, change: (Clip) -> Clip): Project = copy(

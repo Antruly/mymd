@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.webkit.MimeTypeMap
+import com.mymd.app.crypto.BiometricPayload
 import com.mymd.app.crypto.CorruptVaultException
 import com.mymd.app.crypto.LocalKeyVault
 import com.mymd.app.crypto.VaultCrypto
@@ -34,6 +35,7 @@ import java.util.Arrays
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import javax.crypto.Cipher
 
 /**
  * Encrypted vault storage: master key wrapped by [LocalKeyVault] in
@@ -231,6 +233,9 @@ class VaultStore(private val context: Context) {
 
         private const val PREFS_NAME = "vault"
         private const val KEY_MASTER_WRAPPED = "master_wrapped"
+        // Biometric copy: master + KEK sealed by the Keystore-gated key.
+        private const val KEY_BIO_WRAPPED = "bio_wrapped"
+        private const val KEY_BIO_KEY_ID = "bio_key_id"
         private const val KEY_RING = "keyring"
         private const val KEY_ACTIVE = "active_key"
         private const val KEY_MASTER_B64 = "master_b64"
@@ -355,6 +360,8 @@ class VaultStore(private val context: Context) {
         val master = decodeKeyText(text) ?: return false
         try {
             if (!storeMaster(master)) return false
+            // The active key's master may have changed underneath it.
+            clearBiometric()
             lock()
             return true
         } finally {
@@ -410,6 +417,112 @@ class VaultStore(private val context: Context) {
         _unlocked.value = false
         old?.let { Arrays.fill(it.kek, 0) }
         oldMaster?.let { Arrays.fill(it, 0) }
+    }
+
+    // ---- biometric unlock ------------------------------------------------
+
+    /**
+     * True when a sealed biometric copy exists for the active key and its
+     * Keystore key is still on the device. A changed fingerprint enrollment
+     * destroys that key, so this then returns false and the UI hides the
+     * fingerprint button (password still works).
+     */
+    fun biometricEnrollmentPresent(): Boolean {
+        val wrapped = prefs.getString(KEY_BIO_WRAPPED, null) ?: return false
+        if (wrapped.isEmpty()) return false
+        if (prefs.getString(KEY_BIO_KEY_ID, null) != activeId()) return false
+        return LocalKeyVault.biometricKeyExists()
+    }
+
+    /**
+     * Deletes the biometric copy and its Keystore key. Used when the user
+     * turns 指纹解锁 off, when a prompt fails mid-enrollment, or when the
+     * payload no longer matches the active key.
+     */
+    fun clearBiometric() {
+        prefs.edit()
+            .remove(KEY_BIO_WRAPPED)
+            .remove(KEY_BIO_KEY_ID)
+            .commit()
+        LocalKeyVault.deleteBiometricKey()
+    }
+
+    /**
+     * Cipher that will seal the biometric copy once the prompt authorizes it.
+     * Null while locked: the master and KEK only exist in memory then.
+     */
+    fun biometricEncryptCipher(): Cipher? {
+        if (masterState == null || sessionState == null) return null
+        if (activeId() == null) return null
+        return LocalKeyVault.biometricEncryptCipher()
+    }
+
+    /**
+     * Seals `master ‖ KEK` with the prompt-authorized [cipher] and commits the
+     * ciphertext for the active key. Returns false (and stores nothing) when
+     * the session, keystore or write fails.
+     */
+    fun completeBiometricEnrollment(cipher: Cipher): Boolean {
+        val master = masterState ?: return false
+        val kek = sessionState?.kek ?: return false
+        val keyId = activeId() ?: return false
+        val payload = BiometricPayload.encode(master, kek) ?: return false
+        return try {
+            val wrapped = LocalKeyVault.sealWithCipher(cipher, payload) ?: return false
+            prefs.edit()
+                .putString(KEY_BIO_WRAPPED, wrapped)
+                .putString(KEY_BIO_KEY_ID, keyId)
+                .commit()
+        } finally {
+            Arrays.fill(payload, 0)
+        }
+    }
+
+    /**
+     * Cipher positioned to open the stored biometric copy. Returns null when
+     * there is nothing to open or the Keystore key was invalidated; a stale
+     * copy is deleted so the screen falls back to the password.
+     */
+    fun biometricDecryptCipher(): Cipher? {
+        val wrapped = prefs.getString(KEY_BIO_WRAPPED, null)?.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (prefs.getString(KEY_BIO_KEY_ID, null) != activeId()) {
+            clearBiometric()
+            return null
+        }
+        val cipher = LocalKeyVault.biometricDecryptCipher(wrapped)
+        if (cipher == null) clearBiometric()
+        return cipher
+    }
+
+    /**
+     * Opens the biometric copy with the prompt-authorized [cipher] and starts
+     * a session after re-verifying the canary, exactly like [unlockWithKey].
+     * Returns false without touching disk when the payload is damaged.
+     */
+    suspend fun unlockWithBiometric(cipher: Cipher): Boolean = withContext(Dispatchers.IO) {
+        val wrapped = prefs.getString(KEY_BIO_WRAPPED, null) ?: return@withContext false
+        val plain = LocalKeyVault.openWithCipher(cipher, wrapped) ?: return@withContext false
+        val keys = BiometricPayload.decode(plain) ?: return@withContext false
+        val (master, kek) = keys
+        try {
+            val canary = canaryFileFor(master)
+            if (canary.isFile) {
+                verifyCanary(canary, kek)
+            } else {
+                val legacy = legacyCanaryFile()
+                if (!legacy.isFile) return@withContext false
+                verifyCanary(legacy, kek)
+            }
+            migrate(master, kek)
+            setSession(kek, master)
+            true
+        } catch (t: Throwable) {
+            Arrays.fill(kek, 0)
+            false
+        } finally {
+            Arrays.fill(master, 0)
+        }
     }
 
     // ---- entries ---------------------------------------------------------
@@ -1250,6 +1363,7 @@ class VaultStore(private val context: Context) {
     fun selectKey(id: String): Boolean {
         val record = ring().firstOrNull { it.id == id } ?: return false
         prefs.edit().putString(KEY_ACTIVE, record.id).commit()
+        clearBiometric()
         lock()
         return true
     }
@@ -1272,6 +1386,7 @@ class VaultStore(private val context: Context) {
         if (records.size <= 1) return false
         if (records.none { it.id == id }) return false
         records.removeAll { it.id == id }
+        clearBiometric()
         if (activeId() == id) prefs.edit().putString(KEY_ACTIVE, records.first().id).commit()
         lock()
         return writeRing(records)
@@ -1309,6 +1424,7 @@ class VaultStore(private val context: Context) {
         }
         if (existing != null) {
             prefs.edit().putString(KEY_ACTIVE, existing.id).commit()
+            clearBiometric()
             lock()
             Arrays.fill(master, 0)
             return VaultKey(existing.id, existing.label, existing.createdAt)
@@ -1319,6 +1435,7 @@ class VaultStore(private val context: Context) {
             return null
         }
         prefs.edit().putString(KEY_ACTIVE, record.id).commit()
+        clearBiometric()
         lock()
         Arrays.fill(master, 0)
         return VaultKey(record.id, record.label, record.createdAt)

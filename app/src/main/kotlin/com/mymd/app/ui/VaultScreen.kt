@@ -119,6 +119,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
+import com.mymd.app.crypto.BiometricPromptResult
+import com.mymd.app.crypto.BiometricToggle
+import com.mymd.app.crypto.BiometricUnlockState
 import com.mymd.app.crypto.WrongCredentialsException
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.MediaRepository
@@ -321,6 +324,11 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     val unlocked by store.unlocked.collectAsState()
     var vaultExists by remember { mutableStateOf(store.hasVault()) }
     var localKey by remember { mutableStateOf(store.localKeyAvailable()) }
+    // Biometric unlock: availability is re-checked on every vault entry and
+    // on resume, so a fingerprint enrolled in system settings shows up.
+    var biometricAvailable by remember { mutableStateOf(false) }
+    var biometricEnrolled by remember { mutableStateOf(false) }
+    val biometricPrompt = rememberBiometricPromptRunner()
     var entries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
     var folders by remember { mutableStateOf<List<VaultFolder>>(emptyList()) }
     var currentFolderId by remember { mutableStateOf<String?>(null) }
@@ -371,6 +379,102 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     // "left the page" while it is in front.
     var awaitingPicker by remember { mutableStateOf(false) }
 
+    // Pure enable/unlock rules live in BiometricUnlockState; this only hooks
+    // them to the store and the prompt.
+    val biometricState = remember(store) {
+        BiometricUnlockState(
+            available = { biometricAvailable },
+            enrolled = { biometricEnrolled },
+            forget = {
+                store.clearBiometric()
+                biometricEnrolled = false
+            },
+        )
+    }
+
+    fun refreshBiometricState() {
+        biometricAvailable = biometricUnlockAvailable(context)
+        biometricEnrolled = store.biometricEnrollmentPresent()
+    }
+
+    /**
+     * Enabling: the switch itself only asks for a prompt. The sealed copy is
+     * written after the prompt succeeds; a cancel/failure deletes the fresh
+     * Keystore key so no half-enabled state is left behind.
+     */
+    fun toggleBiometric(wanted: Boolean) {
+        when (val step = biometricState.setEnabled(wanted, unlocked)) {
+            BiometricToggle.NEEDS_PROMPT -> {
+                val cipher = store.biometricEncryptCipher()
+                val runner = biometricPrompt
+                if (cipher == null || runner == null) {
+                    refreshBiometricState()
+                    scope.launch {
+                        snackbarHostState.showSnackbar(BiometricUnlockState.FAILED_MESSAGE)
+                    }
+                    return
+                }
+                runner.authenticate(
+                    cipher = cipher,
+                    title = "开启指纹解锁",
+                    subtitle = "验证指纹后即可用指纹打开保险箱",
+                ) { result, authorized ->
+                    val outcome = biometricState.onEnablePrompt(result) {
+                        store.completeBiometricEnrollment(authorized ?: cipher)
+                    }
+                    refreshBiometricState()
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            BiometricUnlockState.toggleMessage(outcome),
+                        )
+                    }
+                }
+            }
+            else -> {
+                refreshBiometricState()
+                scope.launch {
+                    snackbarHostState.showSnackbar(BiometricUnlockState.toggleMessage(step))
+                }
+            }
+        }
+    }
+
+    /**
+     * Unlocking: the prompt authorizes the cipher first, then the sealed
+     * master+KEK is opened exactly like a password unlock. Any failure leaves
+     * the password field in place with 指纹未通过，请输入密码.
+     */
+    fun unlockWithBiometric(onMessage: (String?) -> Unit) {
+        val cipher = store.biometricDecryptCipher()
+        val runner = biometricPrompt
+        if (cipher == null || runner == null) {
+            refreshBiometricState()
+            onMessage(BiometricUnlockState.FALLBACK_MESSAGE)
+            return
+        }
+        runner.authenticate(
+            cipher = cipher,
+            title = "指纹解锁",
+            subtitle = "触摸传感器以打开保险箱",
+        ) { result, authorized ->
+            if (result != BiometricPromptResult.SUCCESS) {
+                refreshBiometricState()
+                onMessage(biometricState.unlockMessage(result))
+                return@authenticate
+            }
+            scope.launch {
+                val opened = withContext(Dispatchers.IO) {
+                    runCatching { store.unlockWithBiometric(authorized ?: cipher) }
+                        .getOrDefault(false)
+                }
+                if (!opened) {
+                    refreshBiometricState()
+                    onMessage(biometricState.unlockStorageFailure())
+                }
+            }
+        }
+    }
+
     suspend fun refresh() {
         // Blobs without an index row can appear after an interrupted import or
         // an index restore; re-attach them instead of losing data.
@@ -399,6 +503,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
             librarySelection = emptySet()
             thumbnails.clear()
         }
+        refreshBiometricState()
     }
 
     // Leaving the page locks the vault, except when moving straight into the
@@ -426,7 +531,12 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                         state.home()
                     }
                 }
-                Lifecycle.Event.ON_RESUME -> awaitingPicker = false
+                Lifecycle.Event.ON_RESUME -> {
+                    awaitingPicker = false
+                    // A fingerprint may have been enrolled or removed in
+                    // system settings while we were in the background.
+                    refreshBiometricState()
+                }
                 else -> Unit
             }
         }
@@ -888,11 +998,16 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
                             }
                         }
                     },
+                    showBiometric = biometricState.buttonVisible(),
+                    onBiometricUnlock = { onMessage -> unlockWithBiometric(onMessage) },
                 )
                 else -> UnlockedVaultContent(
                     store = store,
                     entryHidden = entryHidden,
                     onToggleHidden = { vaultUi.setHidden(!entryHidden) },
+                    biometricAvailable = biometricAvailable,
+                    biometricEnabled = biometricEnrolled,
+                    onToggleBiometric = { wanted -> toggleBiometric(wanted) },
                     trashCount = trashedCount,
                     onOpenTrash = { state.go(Screen.VaultTrash) },
                     folders = folders,
@@ -1490,6 +1605,8 @@ private fun LockedVaultContent(
     onChooseKeyFile: () -> Unit,
     onPasteKey: (String) -> Unit,
     onUnlock: (password: String, onWrong: () -> Unit) -> Unit,
+    showBiometric: Boolean,
+    onBiometricUnlock: (onMessage: (String?) -> Unit) -> Unit,
 ) {
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
@@ -1497,6 +1614,7 @@ private fun LockedVaultContent(
     var lockUntil by remember { mutableStateOf(0L) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     var error by remember { mutableStateOf(false) }
+    var biometricMessage by remember { mutableStateOf<String?>(null) }
     var pasteOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(lockUntil) {
@@ -1616,11 +1734,16 @@ private fun LockedVaultContent(
         }
 
         Spacer(Modifier.height(24.dp))
+        if (showBiometric) {
+            BiometricUnlockButton(onTap = { onBiometricUnlock { biometricMessage = it } })
+            Spacer(Modifier.height(16.dp))
+        }
         PasswordField(
             value = password,
             onValueChange = {
                 password = it
                 error = false
+                biometricMessage = null
             },
             label = "密码",
             visible = showPassword,
@@ -1630,6 +1753,9 @@ private fun LockedVaultContent(
         if (error) {
             Spacer(Modifier.height(6.dp))
             ErrorText("密码或密钥不正确")
+        } else if (biometricMessage != null) {
+            Spacer(Modifier.height(6.dp))
+            ErrorText(biometricMessage!!)
         }
         Spacer(Modifier.height(20.dp))
         PrimaryButton(
@@ -1674,6 +1800,9 @@ private fun UnlockedVaultContent(
     store: VaultStore,
     entryHidden: Boolean,
     onToggleHidden: () -> Unit,
+    biometricAvailable: Boolean,
+    biometricEnabled: Boolean,
+    onToggleBiometric: (Boolean) -> Unit,
     trashCount: Int,
     onOpenTrash: () -> Unit,
     folders: List<VaultFolder>,
@@ -1714,6 +1843,18 @@ private fun UnlockedVaultContent(
                 entryHidden = entryHidden,
                 onToggleHidden = onToggleHidden,
             )
+            if (biometricAvailable) {
+                BiometricSettingRow(
+                    enabled = biometricEnabled,
+                    onToggle = onToggleBiometric,
+                )
+                Text(
+                    text = "指纹仅用于代替密码 · 密钥仍在本机 Keystore 中加密保存",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                    modifier = Modifier.padding(start = 18.dp),
+                )
+            }
             if (currentFolder != null) {
                 VaultBreadcrumb(name = currentFolder.name, onRoot = onRoot)
             }

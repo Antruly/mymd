@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -100,6 +101,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.PlaybackProgressStore
 import com.mymd.app.data.VaultStore
 import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.FfmpegEditor
@@ -157,7 +159,11 @@ private const val GENERIC_ERROR = "导出失败，请重试"
  * Shows the extract actions only for videos.
  */
 @Composable
-fun PlayerScreen(item: MediaItem) {
+fun PlayerScreen(item: MediaItem, startPositionMs: Long = 0L) {
+    val context = LocalContext.current
+    // Issue #45: workbench playback records its position so the card can show
+    // 继续播放. Stored on dispose, keyed by the absolute path.
+    val progressStore = remember(context) { PlaybackProgressStore(AppDirs.progressFile) }
     val isAudio = item.kind == MediaKind.AUDIO
     PlaybackScreen(
         title = item.name,
@@ -165,6 +171,10 @@ fun PlayerScreen(item: MediaItem) {
         isAudio = isAudio,
         durationHintMs = item.durationMs,
         extractItem = if (item.kind == MediaKind.VIDEO) item else null,
+        startPositionMs = startPositionMs,
+        onPlaybackStopped = { position ->
+            progressStore.save(item.file.absolutePath, position, item.durationMs)
+        },
         createPlayer = { context ->
             ExoPlayer.Builder(context).build().apply {
                 setMediaItem(ExoMediaItem.fromUri(Uri.fromFile(item.file)))
@@ -260,6 +270,8 @@ internal fun PlaybackScreen(
     counter: String? = null,
     startPositionMs: Long = 0L,
     onPositionChanged: (Long) -> Unit = {},
+    /** Called with the final position when the screen leaves; used by resume. */
+    onPlaybackStopped: ((Long) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val state = LocalAppState.current
@@ -271,6 +283,12 @@ internal fun PlaybackScreen(
 
     val player = remember { createPlayer(context) }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // Issue #44: vault playback must not leak its last frame into recents, so
+    // pausing needs to know whether this is a vault screen.
+    val vault = state.screen.isVaultScreen()
+    // The PlayerView owning the SurfaceView, kept so ON_PAUSE can detach it.
+    // Null for audio-only playback.
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
 
     var isPlaying by remember { mutableStateOf(player.playWhenReady) }
     var positionMs by remember { mutableLongStateOf(0L) }
@@ -348,16 +366,34 @@ internal fun PlaybackScreen(
         onDispose { view.keepScreenOn = false }
     }
 
-    DisposableEffect(lifecycleOwner, player) {
+    DisposableEffect(lifecycleOwner, player, vault) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) player.pause()
+            when (event) {
+                // Recents snapshots the app around pause. Hide the video
+                // surface before that happens so an OEM that ignores
+                // FLAG_SECURE still cannot keep the last decrypted frame.
+                Lifecycle.Event.ON_PAUSE -> if (vault) {
+                    player.pause()
+                    playerView?.visibility = View.INVISIBLE
+                }
+                Lifecycle.Event.ON_RESUME -> if (vault) {
+                    playerView?.visibility = View.VISIBLE
+                }
+                Lifecycle.Event.ON_STOP -> player.pause()
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(player) {
-        onDispose { player.release() }
+        onDispose {
+            // Report the last position before the player is released; workbench
+            // resume (issue #45) persists it here.
+            runCatching { onPlaybackStopped?.invoke(player.currentPosition.coerceAtLeast(0L)) }
+            player.release()
+        }
     }
 
     fun togglePlayback() {
@@ -414,10 +450,14 @@ internal fun PlaybackScreen(
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         setBackgroundColor(android.graphics.Color.BLACK)
                         setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        playerView = this
                     }
                 },
                 update = { viewPlayer -> viewPlayer.player = player },
-                onRelease = { viewPlayer -> viewPlayer.player = null },
+                onRelease = { viewPlayer ->
+                    viewPlayer.player = null
+                    if (playerView === viewPlayer) playerView = null
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }

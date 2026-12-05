@@ -3,7 +3,7 @@ package com.mymd.app
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.fragment.app.FragmentActivity
 import coil.ImageLoader
 import coil.decode.VideoFrameDecoder
 import com.mymd.app.data.AppDirs
@@ -44,13 +45,18 @@ import com.mymd.app.ui.VaultPhotoScreen
 import com.mymd.app.ui.VaultPlayerScreen
 import com.mymd.app.ui.VaultTrashScreen
 import com.mymd.app.ui.VaultScreen
+import com.mymd.app.ui.isVaultScreen
 import com.mymd.app.ui.theme.MyMDTheme
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.theme.ThemeMode
 import com.mymd.app.ui.theme.ThemePrefs
 import com.mymd.app.ui.theme.resolveTheme
 
-class MainActivity : ComponentActivity() {
+/**
+ * `FragmentActivity` (not `ComponentActivity`) so the vault can host
+ * `androidx.biometric.BiometricPrompt`, whose constructors require one.
+ */
+class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +85,25 @@ class MainActivity : ComponentActivity() {
                         .build()
                 }
 
+                // Issue #44: boot the vault from screenshots and from the
+                // recents thumbnail. The flag lives on the activity window and
+                // follows exactly the screens in Screen.isVaultScreen(), so a
+                // new vault screen is covered without touching this file.
+                // Non-vault screens clear it again; the project editor is
+                // deliberately left unsecured (see isVaultScreen).
+                val vaultActive = state.screen.isVaultScreen()
+                LaunchedEffect(vaultActive) {
+                    if (vaultActive) {
+                        this@MainActivity.window.addFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                        )
+                    } else {
+                        this@MainActivity.window.clearFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                        )
+                    }
+                }
+
                 BackHandler { state.back() }
 
                 CompositionLocalProvider(
@@ -94,7 +119,7 @@ class MainActivity : ComponentActivity() {
                             Screen.Home -> HomeScreen(repository, vaultStore)
                             is Screen.Folder -> FolderScreen(repository, screen.kind)
                             is Screen.PhotoViewer -> PhotoViewer(screen.items, screen.startIndex)
-                            is Screen.Player -> PlayerScreen(screen.item)
+                            is Screen.Player -> PlayerScreen(screen.item, screen.startPositionMs)
                             is Screen.VaultPlayer -> VaultPlayerScreen(screen.entry, vaultStore)
                             is Screen.VaultPhoto -> VaultPhotoScreen(screen.entry, vaultStore)
                             is Screen.VaultMedia ->

@@ -618,6 +618,14 @@ data class TimelineExportResult(
     val actualKbps: Int = 0,
     /** Predicted size from the same bitrate formula the sheet shows, bytes. */
     val estimatedBytes: Long = 0L,
+    /** Stage that failed; null when the export succeeded or was cancelled. */
+    val failedStage: ExportStage? = null,
+    /**
+     * Whether the partial output and prepared audio are still on disk, so the
+     * failure sheet can offer `从断点重试` (issue #47). Never claim frame-exact
+     * resume: the retry restarts the video encode.
+     */
+    val resumable: Boolean = false,
 ) {
     /** Relative difference between the measured and requested bitrate. */
     val bitrateDeviation: Double

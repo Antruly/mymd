@@ -15,6 +15,8 @@ import com.mymd.app.data.AppDirs
 import com.mymd.app.edit.BITRATE_WARN_FRACTION
 import com.mymd.app.edit.ExportProbe
 import com.mymd.app.edit.ExportSettings
+import com.mymd.app.edit.ExportStage
+import com.mymd.app.edit.ExportState
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.effectiveFps
@@ -62,6 +64,16 @@ class GlExporter(
         fun onProgress(fraction: Float, label: String)
     }
 
+    /**
+     * Stage sink (issue #47). Called when a pipeline stage starts; [audioDir]
+     * is the `work/` directory holding the prepared AAC stream, [resumed] tells
+     * whether the run reused it. The service persists this to
+     * `<project>.export.state` so a failure sheet can name the stage.
+     */
+    fun interface StageListener {
+        fun onStage(stage: ExportStage, output: File, audioDir: File, resumed: Boolean)
+    }
+
     @Volatile
     private var cancelled = false
 
@@ -71,14 +83,29 @@ class GlExporter(
     /**
      * Runs one export. Returns the same result type as the ffmpeg path so the
      * result page and callers stay unchanged.
+     *
+     * [resume] is the persisted state of a failed run (issue #47). When it can
+     * resume, the same output path is reused and the prepared AAC stream in
+     * [ExportState.audioPath] is muxed instead of being decoded again. The
+     * video encode still restarts at frame 0: `MediaMuxer` cannot append, so
+     * this is a restart that skips preparation, not a frame-exact resume.
      */
     fun export(
         project: Project,
         settings: ExportSettings,
         onProgress: ProgressCallback = ProgressCallback { _, _ -> },
         outputDir: File = AppDirs.exports,
+        resume: ExportState? = null,
+        onStage: StageListener = StageListener { _, _, _, _ -> },
     ): TimelineExportResult {
-        if (running) return TimelineExportResult(false, null, "导出正在进行")
+        if (running) {
+            return TimelineExportResult(
+                false,
+                null,
+                "导出正在进行",
+                failedStage = ExportStage.PREPARING,
+            )
+        }
         // Missing sources are dropped so the remaining clips still render
         // (EDITOR-SPEC §15, issue #23b).
         @Suppress("NAME_SHADOWING")
@@ -91,18 +118,33 @@ class GlExporter(
         // frame, then wait for it to finish releasing.
         if (!RenderArbiter.beginExport()) {
             running = false
-            return TimelineExportResult(false, null, "导出正在进行")
+            return TimelineExportResult(
+                false,
+                null,
+                "导出正在进行",
+                failedStage = ExportStage.PREPARING,
+            )
         }
         val durationMs = project.effectiveDurationMs()
         if (durationMs <= 0L) {
             RenderArbiter.endExport()
             running = false
-            return TimelineExportResult(false, null, "先添加至少一个视频片段")
+            return TimelineExportResult(
+                false,
+                null,
+                "先添加至少一个视频片段",
+                failedStage = ExportStage.PREPARING,
+            )
         }
         if (!outputDir.isDirectory && !outputDir.mkdirs()) {
             RenderArbiter.endExport()
             running = false
-            return TimelineExportResult(false, null, "导出失败，请重试")
+            return TimelineExportResult(
+                false,
+                null,
+                "导出失败，请重试",
+                failedStage = ExportStage.PREPARING,
+            )
         }
         // A process killed mid-export (OOM, codec crash) cannot run the
         // `finally` that deletes the partial file, so a zero-byte .mp4 can
@@ -124,9 +166,22 @@ class GlExporter(
         val videoKbps = videoBps / 1000
         val frameCount = ceil(durationMs / 1000.0 * fps).toInt().coerceAtLeast(1)
         val stamp = System.currentTimeMillis()
-        val output = uniqueOutput(outputDir, settings.name, project.name, stamp)
+        // A resumable state keeps the same output name, so the retry replaces
+        // the partial file instead of leaving two half exports behind (#47).
+        val resumed = resume != null && resume.canResume()
+        val output = if (resumed) {
+            File(resume!!.outputPath)
+        } else {
+            uniqueOutput(outputDir, settings.name, project.name, stamp)
+        }
         val tempDir = File(AppDirs.work, "gl-export-$stamp")
+        val audioDir = if (resumed && !resume!!.audioPath.isNullOrBlank()) {
+            File(resume.audioPath!!)
+        } else {
+            File(AppDirs.work, "gl-audio-$stamp")
+        }
         tempDir.mkdirs()
+        audioDir.mkdirs()
 
         var encoder: MediaCodec? = null
         var inputSurface: Surface? = null
@@ -135,26 +190,55 @@ class GlExporter(
         var pipeline: TimelineFramePipeline? = null
         var muxerStarted = false
         var success = false
+        // A failure in ENCODING/MUXING leaves the partial file and the prepared
+        // audio for `从断点重试`; every other exit deletes both (issue #47).
+        var keepPartial = false
+        var stage = ExportStage.PREPARING
+
+        fun report(next: ExportStage) {
+            stage = next
+            runCatching { onStage.onStage(next, output, audioDir, resumed) }
+                .onFailure { Log.w(TAG, "stage listener failed", it) }
+        }
 
         val emitter = ProgressEmitter(onProgress)
         try {
-            emitter.emit(0f, "正在混合音频")
-            Log.i(TAG, "export pipeline=GL ${output.name}")
+            report(ExportStage.PREPARING)
+            emitter.emit(0f, if (resumed) "正在恢复导出" else "正在混合音频")
+            Log.i(TAG, "export pipeline=GL ${output.name}${if (resumed) " (resume)" else ""}")
             Log.i(
                 TAG,
                 "export start ${output.name} ${width}x$height@$fps " +
                     "bps=$videoBps (${videoKbps}kbps) codec=${settings.codec.mime}",
             )
-            val audio = AudioExport.encode(
-                project = project,
-                durationMs = durationMs,
-                audioKbps = settings.audioKbps,
-                tempDir = tempDir,
-                onProgress = { fraction ->
-                    emitter.emit(0.02f + fraction * 0.13f, "正在混合音频")
-                },
-                cancelled = { cancelled },
-            )
+            // On a resume the AAC stream staged in `work/` is muxed again
+            // instead of decoding and mixing every source (issue #47).
+            var audio: MuxAudio? = null
+            if (resumed) {
+                audio = PreparedAudio.open(audioDir)
+                if (audio != null) {
+                    Log.i(TAG, "resume: reusing prepared audio (${audio.sampleCount} samples)")
+                } else {
+                    Log.w(TAG, "resume: prepared audio missing, decoding again")
+                }
+            }
+            if (audio == null) {
+                report(ExportStage.DECODING)
+                val encoded = AudioExport.encode(
+                    project = project,
+                    durationMs = durationMs,
+                    audioKbps = settings.audioKbps,
+                    tempDir = tempDir,
+                    onProgress = { fraction ->
+                        emitter.emit(0.02f + fraction * 0.13f, "正在混合音频")
+                    },
+                    cancelled = { cancelled },
+                )
+                if (encoded != null) {
+                    // Staged outside tempDir so a later retry can reuse it.
+                    audio = PreparedAudio.stage(encoded, audioDir) ?: encoded
+                }
+            }
             checkCancelled()
 
             val mime = settings.codec.mime
@@ -197,6 +281,10 @@ class GlExporter(
             if (!frames.renderAt(0L, 0L)) {
                 throw IllegalStateException("render failed at 0ms")
             }
+            // Resuming reuses the partial file's name, but the muxer cannot
+            // append to it: remove the stale attempt right before writing so
+            // the new container never starts on top of old boxes (issue #47).
+            if (resumed) output.delete()
             val mediaMuxer = MediaMuxer(
                 output.absolutePath,
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
@@ -209,8 +297,9 @@ class GlExporter(
             mediaMuxer.start()
             muxerStarted = true
             if (audio != null) {
-                AudioExport.writeToMuxer(audio, mediaMuxer, audioTrack)
+                audio.writeToMuxer(mediaMuxer, audioTrack)
             }
+            report(ExportStage.ENCODING)
 
             for (index in 0 until frameCount) {
                 checkCancelled()
@@ -233,6 +322,7 @@ class GlExporter(
                 bufferInfo,
                 endOfStream = true,
             )
+            report(ExportStage.MUXING)
             mediaMuxer.stop()
             muxerStarted = false
             success = true
@@ -316,10 +406,17 @@ class GlExporter(
             )
         } catch (t: Throwable) {
             val cancelledNow = cancelled || t is ExportCancelledException
-            Log.w(TAG, "export failed: ${t.message}", t)
+            Log.w(TAG, "export failed in stage $stage: ${t.message}", t)
             if (cancelledNow) {
                 return TimelineExportResult(false, null, "已取消")
             }
+            // A partial muxer file plus the prepared audio is what a retry can
+            // reuse (issue #47). Only an ENCODING/MUXING failure leaves one;
+            // everything earlier has nothing worth keeping.
+            val failedStage = stage
+            val partialUsable = (failedStage == ExportStage.ENCODING ||
+                failedStage == ExportStage.MUXING) &&
+                output.isFile && output.length() > 0L
             // A codec that cannot be created/configured (HEVC on some software
             // encoders, a >512 px HEVC frame, a missing surface mode) is a
             // capability gap, not a broken project: the compatibility pipeline
@@ -359,9 +456,23 @@ class GlExporter(
                     return fallback
                 }
                 Log.w(TAG, "ffmpeg fallback failed: ${fallback.error}")
-                return TimelineExportResult(false, null, fallback.error ?: failureMessage(t))
+                // The compatibility pass owns the output location now: nothing
+                // of the GL attempt is kept for a resume.
+                return TimelineExportResult(
+                    false,
+                    null,
+                    fallback.error ?: failureMessage(t),
+                    failedStage = failedStage,
+                )
             }
-            return TimelineExportResult(false, null, failureMessage(t))
+            keepPartial = partialUsable
+            return TimelineExportResult(
+                false,
+                null,
+                failureMessage(t),
+                failedStage = failedStage,
+                resumable = partialUsable,
+            )
         } finally {
             // `success` is only set after MediaMuxer.stop(); anything else
             // (throw, cancel, OutOfMemoryError) deletes the partial file so a
@@ -387,8 +498,11 @@ class GlExporter(
             runCatching { muxer?.release() }
                 .onFailure { Log.w(TAG, "muxer release failed", it) }
             tempDir.deleteRecursively()
-            if (!success) {
-                output.delete()
+            if (!keepPartial) {
+                if (!success) output.delete()
+                // Prepared audio is only worth keeping for a resume; after a
+                // success, cancel or unrecoverable failure it is dead weight.
+                audioDir.deleteRecursively()
             }
             RenderArbiter.endExport()
             running = false

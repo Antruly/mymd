@@ -31,12 +31,35 @@ import kotlin.math.roundToInt
 /** Thrown by [AudioExport] and [GlExporter] when the user cancels. */
 class ExportCancelledException : Exception("已取消")
 
+/** AAC samples ready to be written into a muxer's audio track. */
+internal interface MuxAudio {
+    val format: MediaFormat
+    val sampleCount: Int
+    fun writeToMuxer(muxer: MediaMuxer, track: Int)
+}
+
 /** AAC samples produced ahead of the video pass so one muxer can hold both. */
 internal class EncodedAudio(
-    val format: MediaFormat,
+    override val format: MediaFormat,
     val samplesFile: File,
-    val count: Int,
-)
+    override val sampleCount: Int,
+) : MuxAudio {
+    override fun writeToMuxer(muxer: MediaMuxer, track: Int) {
+        DataInputStream(BufferedInputStream(FileInputStream(samplesFile))).use { input ->
+            val info = MediaCodec.BufferInfo()
+            repeat(sampleCount) {
+                val size = input.readInt()
+                info.presentationTimeUs = input.readLong()
+                info.flags = input.readInt()
+                info.offset = 0
+                info.size = size
+                val bytes = ByteArray(size)
+                input.readFully(bytes)
+                muxer.writeSampleData(track, ByteBuffer.wrap(bytes), info)
+            }
+        }
+    }
+}
 
 /**
  * Audio half of the GL exporter (issue #12b): decode every audible source with
@@ -140,29 +163,7 @@ internal object AudioExport {
         val format = encodeAac(mix, totalFrames, encodedFile, audioKbps, gain, onProgress, cancelled)
             ?: return null
         val count = countRecords(encodedFile)
-        return EncodedAudio(format, encodedFile, count)
-    }
-
-    /**
-     * Replays [encoded] into [muxer]'s audio track. The samples were produced
-     * before the video pass because MediaMuxer must know every format before
-     * `start()`.
-     */
-    fun writeToMuxer(encoded: EncodedAudio, muxer: MediaMuxer, track: Int) {
-        DataInputStream(BufferedInputStream(FileInputStream(encoded.samplesFile))).use { input ->
-            val info = MediaCodec.BufferInfo()
-            repeat(encoded.count) {
-                val size = input.readInt()
-                info.presentationTimeUs = input.readLong()
-                info.flags = input.readInt()
-                info.offset = 0
-                info.size = size
-                val bytes = ByteArray(size)
-                input.readFully(bytes)
-                muxer.writeSampleData(track, ByteBuffer.wrap(bytes), info)
-            }
-        }
-    }
+        return EncodedAudio(format, encodedFile, count)    }
 
     // ---- source selection ----------------------------------------------------
 

@@ -46,7 +46,28 @@ data class GlLayer(
     val z: Int,
     val external: Boolean = false,
     val texMatrix: FloatArray? = null,
-)
+) {
+    companion object {
+        /**
+         * A [GlLayer] for one [DrawOp] (issue #73). The op carries the whole
+         * transform, so the compositor never recomputes fit, scale or offsets;
+         * [texture] is resolved by the caller from the op's `sourceKey`.
+         */
+        fun from(
+            op: DrawOp,
+            frameWidth: Int,
+            frameHeight: Int,
+            texture: DrawTexture,
+        ): GlLayer = GlLayer(
+            textureId = texture.textureId,
+            matrix = op.matrix(frameWidth, frameHeight),
+            alpha = op.alpha,
+            z = op.z,
+            external = texture.external,
+            texMatrix = texture.texMatrix,
+        )
+    }
+}
 
 /**
  * Minimal EGL14 / GLES3 compositor. All GL work happens on a private
@@ -318,6 +339,27 @@ class GlCompositor(private val output: Surface) {
     }
 
     /**
+     * Submits the frame described by [ops], resolving each op's texture from
+     * [textures] by `sourceKey` (issue #73). This is the compositor's only
+     * geometry entry point for the editor: the ops already carry every rect,
+     * rotation and alpha, so nothing here recomputes a fit or a transform.
+     * Ops without a texture are skipped.
+     */
+    fun drawOps(
+        ops: List<DrawOp>,
+        frameWidth: Int,
+        frameHeight: Int,
+        textures: Map<String, DrawTexture>,
+        timeMs: Long,
+    ) {
+        val layers = ops.mapNotNull { op ->
+            val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
+            GlLayer.from(op, frameWidth, frameHeight, texture)
+        }
+        drawFrame(layers, timeMs)
+    }
+
+    /**
      * Submits a frame. The request is coalesced: if frames are produced faster
      * than they render, only the latest one is drawn. [timeMs] is reserved for
      * time-dependent layer animation.
@@ -378,6 +420,26 @@ class GlCompositor(private val output: Surface) {
             Thread.currentThread().interrupt()
             false
         }
+    }
+
+    /**
+     * Blocking counterpart of [drawOps] for the exporter (issue #73): every
+     * frame reaches the encoder surface in order and [presentationTimeNs]
+     * timestamps it. Returns false on pipeline loss.
+     */
+    fun drawOpsSync(
+        ops: List<DrawOp>,
+        frameWidth: Int,
+        frameHeight: Int,
+        textures: Map<String, DrawTexture>,
+        timeMs: Long,
+        presentationTimeNs: Long? = null,
+    ): Boolean {
+        val layers = ops.mapNotNull { op ->
+            val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
+            GlLayer.from(op, frameWidth, frameHeight, texture)
+        }
+        return drawFrameSync(layers, timeMs, presentationTimeNs)
     }
 
     /** Deep-copies a layer list so the render thread sees a stable snapshot. */

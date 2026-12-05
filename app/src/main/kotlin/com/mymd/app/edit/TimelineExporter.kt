@@ -25,6 +25,7 @@ import com.mymd.app.model.textFontPx
 import com.mymd.app.model.videoClips
 import com.mymd.app.model.videoTrack
 import com.mymd.app.model.wrapTextLines
+import com.mymd.app.render.RenderPlanBuilder
 import com.mymd.app.ui.components.renderBuiltinSticker
 import java.io.File
 import java.text.SimpleDateFormat
@@ -205,13 +206,19 @@ object TimelineExportPlan {
                     val file = textFiles[clip.id]
                     require(!file.isNullOrBlank()) { "missing text file for clip ${clip.id}" }
                     val end = clip.durationMs()
+                    // Placement, alpha and rotation come from the same render
+                    // plan the preview draws (issue #73). Keyframed overlays
+                    // are still exported statically, at their start value.
+                    val op = RenderPlanBuilder.overlayDrawOp(project, clip, clip.timelineStartMs)
                     val spec = TextSpec(
                         text = text.text,
-                        cx = 0.5f + clip.transform.x,
-                        cy = 0.5f + clip.transform.y,
+                        cx = op?.destRect?.let { it.centerX / project.width }
+                            ?: (0.5f + clip.transform.x),
+                        cy = op?.destRect?.let { it.centerY / project.height }
+                            ?: (0.5f + clip.transform.y),
                         sizePx = text.sizePx,
                         colorHex = text.colorHex,
-                        alpha = clip.transform.alpha,
+                        alpha = op?.alpha ?: clip.transform.alpha,
                         startMs = clip.timelineStartMs,
                         endMs = clip.timelineStartMs + end,
                         textFile = file,
@@ -254,16 +261,26 @@ object TimelineExportPlan {
                 }
                 clip.stickerPath != null || clip.stickerAsset != null -> {
                     val input = stickerInputs.getValue(clip.id)
-                    val side = stickerSidePx(
-                        project.width.toFloat(),
-                        clip.transform.scale,
-                    ).roundToInt().coerceAtLeast(1)
-                    val cx = (0.5f + clip.transform.x).coerceIn(0f, 1f)
-                    val cy = (0.5f + clip.transform.y).coerceIn(0f, 1f)
+                    // Geometry from the shared plan; the preview and export
+                    // therefore agree without a second sizing rule (issue #73).
+                    val op = RenderPlanBuilder.overlayDrawOp(project, clip, clip.timelineStartMs)
+                    val rect = op?.destRect
+                    val side = rect
+                        ?.let { it.width.coerceAtLeast(0f).roundToInt() }
+                        ?.coerceAtLeast(1)
+                        ?: stickerSidePx(
+                            project.width.toFloat(),
+                            clip.transform.scale,
+                        ).roundToInt().coerceAtLeast(1)
+                    val cx = rect?.centerX?.div(project.width)
+                        ?.coerceIn(0f, 1f) ?: (0.5f + clip.transform.x).coerceIn(0f, 1f)
+                    val cy = rect?.centerY?.div(project.height)
+                        ?.coerceIn(0f, 1f) ?: (0.5f + clip.transform.y).coerceIn(0f, 1f)
                     val start = clip.timelineStartMs
                     val end = start + clip.durationMs()
-                    val alpha = String.format(Locale.US, "%.2f", clip.transform.alpha.coerceIn(0f, 1f))
-                    val rotation = clip.transform.rotation
+                    val alphaValue = (op?.alpha ?: clip.transform.alpha).coerceIn(0f, 1f)
+                    val alpha = String.format(Locale.US, "%.2f", alphaValue)
+                    val rotation = op?.rotation ?: clip.transform.rotation
                     graph.append("[$input:v]scale=$side:$side,format=rgba,")
                     if (rotation != 0f) {
                         val degrees = decimal(rotation)
@@ -274,11 +291,14 @@ object TimelineExportPlan {
                     }
                     graph.append("colorchannelmixer=aa=$alpha[st$index];")
                     // Centre with overlay_w/overlay_h so a rotated PNG's grown
-                    // bounding box keeps the same centre as the preview.
+                    // bounding box keeps the same centre as the preview. The
+                    // plan's rect is in frame pixels; the helper turns it into
+                    // the overlay-relative expression.
                     graph.append("[$current][st$index]overlay=")
                     graph.append(
-                        "x=(W*${decimal(cx)})-(overlay_w/2):" +
-                            "y=(H*${decimal(cy)})-(overlay_h/2):",
+                        op?.let { EditPlan.overlayPosition(it, project.width, project.height) }
+                            ?: ("x=(W*${decimal(cx)})-(overlay_w/2):" +
+                                "y=(H*${decimal(cy)})-(overlay_h/2):"),
                     )
                     graph.append("enable=")
                     graph.append("between(t\\,${seconds(start)}\\,${seconds(end)})[$next];")
@@ -545,10 +565,14 @@ object TimelineExportPlan {
             val scale = transform.scale.coerceAtLeast(0.01f)
             val rotation = transform.rotation
             val alpha = transform.alpha.coerceIn(0f, 1f)
-            // Preview geometry: x in -1..1 of half-frame, +y up (GL), so the
-            // screen fraction inverts y.
-            val cx = 0.5f + transform.x
-            val cy = 0.5f - transform.y / 2f
+            // Centre from the shared render plan (issue #73): `x` is half-frame
+            // units, so the frame fraction is 0.5 + x / 2 and 0.5 - y / 2. The
+            // scale growth stays a filter expression so it costs no crop.
+            val op = RenderPlanBuilder.from(project, startMs)
+                .composeAt(startMs)
+                .firstOrNull { it.clipId == clip.id }
+            val cx = op?.destRect?.centerX?.div(project.width) ?: (0.5f + transform.x / 2f)
+            val cy = op?.destRect?.centerY?.div(project.height) ?: (0.5f - transform.y / 2f)
             val layer = "vpx$index"
             graph.append("[$input:v]")
             graph.append(

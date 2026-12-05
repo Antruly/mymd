@@ -535,24 +535,48 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         clipSlots.keys.toList().filter { it !in desiredClipKeys }.forEach { releaseClipSlot(it) }
 
         // Empty layers clear to black; gaps therefore show black under the
-        // Compose timecode overlay.
-        val layers = RenderTimeline.layersAt(
-            project = project,
-            timelineMs = ms,
-            textures = textures,
-            sourceSizes = sourceSizes,
-            texMatrices = texMatrices,
-            clipTextures = clipTextures,
-        ).map { layer ->
-            // The fade midpoint is an opaque black quad standing in for the
-            // per-clip texture id [RenderTimeline.BLACK_TEXTURE].
-            if (layer.textureId == RenderTimeline.BLACK_TEXTURE) {
-                layer.copy(textureId = ensureBlackTexture(compositor))
-            } else {
-                layer
+        // Compose timecode overlay. Geometry comes from the shared RenderPlan
+        // (issue #73): the preview only binds textures to its draw ops.
+        val sizes = HashMap<String, SizePx>(sourceSizes.size)
+        sourceSizes.forEach { (key, size) ->
+            sizes[key] = SizePx(size.width, size.height)
+        }
+        clipTextures.forEach { (clipId, texture) ->
+            texture.size?.let {
+                sizes[RenderPlanBuilder.clipSourceKey(clipId)] = SizePx(it.width, it.height)
             }
         }
-        compositor.drawFrame(layers, ms)
+        val plan = RenderPlanBuilder.from(
+            project = project,
+            atMs = ms,
+            sourceSizes = sizes,
+            availableSources = textures.keys + clipTextures.keys,
+        )
+        val bindings = HashMap<String, DrawTexture>(sizes.size + 1)
+        textures.forEach { (key, textureId) ->
+            bindings[key] = DrawTexture(
+                textureId = textureId,
+                external = true,
+                texMatrix = texMatrices[key],
+            )
+        }
+        clipTextures.forEach { (clipId, texture) ->
+            bindings[RenderPlanBuilder.clipSourceKey(clipId)] = DrawTexture(
+                textureId = texture.textureId,
+                external = texture.external,
+                texMatrix = texture.texMatrix,
+            )
+        }
+        // The compositor binds the plan's ops itself; it never recomputes
+        // geometry (issue #73).
+        bindings[RenderPlanBuilder.BLACK_SOURCE] = DrawTexture(ensureBlackTexture(compositor))
+        compositor.drawOps(
+            ops = plan.composeAt(ms).filter { it.needsTexture },
+            frameWidth = project.width,
+            frameHeight = project.height,
+            textures = bindings,
+            timeMs = ms,
+        )
         lastRenderedPositionMs = ms
         forceDraw = false
         if (first && BuildConfig.DEBUG) {

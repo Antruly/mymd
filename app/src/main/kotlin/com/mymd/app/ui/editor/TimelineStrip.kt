@@ -49,8 +49,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -71,6 +74,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.BuildConfig
@@ -106,6 +111,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 private const val RULER_HEIGHT_DP = 22f
@@ -207,7 +214,7 @@ internal class TrimFrameCache(private val limit: Int = THUMB_CACHE_LIMIT) {
  * drag that also switches the clip to a same-kind track (issue #51).
  */
 @Composable
-fun TimelineStrip(
+internal fun TimelineStrip(
     project: Project,
     playheadMs: Long,
     selectedClipId: String?,
@@ -270,6 +277,11 @@ fun TimelineStrip(
     /** Long-pressed an existing transition badge on the incoming clip. */
     onTransitionLongPress: (Clip) -> Unit = {},
     thumbnailLoader: ThumbnailLoader? = null,
+    /**
+     * Filmstrip thumbnails for VIDEO clips (issue #53). Null keeps the flat
+     * lane colours; a state is owned by the screen and survives zoom/pan.
+     */
+    filmstrip: FilmstripState? = null,
     modifier: Modifier = Modifier,
 ) {
     var pps by remember { mutableFloatStateOf(project.zoomPxPerSec) }
@@ -381,6 +393,83 @@ fun TimelineStrip(
         widthPx = stripSize.width * 2f,
         durationMs = project.effectiveDurationMs(),
     )
+    // Filmstrip (issue #53): once panning/zooming has been still for 120 ms,
+    // ask for only the frames the visible clips show. The worker decodes off
+    // the UI thread; draw reads the already-decoded cache and never blocks.
+    LaunchedEffect(
+        filmstrip,
+        project.tracks,
+        missingClipIds,
+        offsetSec,
+        pps,
+        scrollYPx,
+        stripSize,
+        largeTouch,
+        densityPx,
+        originPx,
+        trackViewportPx,
+        laneHeight,
+    ) {
+        val state = filmstrip ?: return@LaunchedEffect
+        if (stripSize.width <= 0 || stripSize.height <= 0) return@LaunchedEffect
+        delay(FILMSTRIP_DEBOUNCE_MS)
+        val slotPx = FILMSTRIP_SLOT_DP * densityPx
+        val lanePx = laneHeight.value * densityPx
+        val trackPx = trackHeight.value * densityPx
+        val rulerPx = RULER_HEIGHT_DP * densityPx
+        val firstRow = (scrollYPx / lanePx).toInt().coerceAtLeast(0)
+        val lastRow = ((scrollYPx + trackViewportPx) / lanePx).toInt()
+        val requests = ArrayList<FilmstripRequest>()
+        for (row in firstRow..lastRow) {
+            val track = project.tracks.getOrNull(row) ?: continue
+            if (track.kind != TrackKind.VIDEO || !track.visible) continue
+            val laneTop = rulerPx + row * lanePx - scrollYPx
+            if (laneTop + trackPx <= rulerPx || laneTop >= stripSize.height) continue
+            val placements = placementsByTrack[track.id] ?: continue
+            for (placement in placements) {
+                if (!window.intersects(placement.startMs, placement.endMs)) continue
+                val clip = placement.clip
+                if (clip.id in missingClipIds) continue
+                if (clip.text != null || clip.stickerAsset != null || clip.stickerPath != null) continue
+                val path = clip.sourcePath
+                if (path.isBlank()) continue
+                val left = originPx + (placement.startMs / 1000f - offsetSec) * pps
+                val fullWidth = placement.durationMs / 1000f * pps
+                val visibleLeft = left.coerceAtLeast(0f)
+                val visibleRight = (left + fullWidth).coerceAtMost(stripSize.width.toFloat())
+                if (visibleRight <= visibleLeft) continue
+                // Vault plaintext stays out of another on-disk copy (CLAUDE.md).
+                val onDisk = clip.vaultOrigin == null
+                when {
+                    isImagePath(path) -> requests += FilmstripRequest(
+                        clip.id,
+                        path,
+                        clip.inMs,
+                        video = false,
+                        cacheOnDisk = onDisk,
+                    )
+                    isVideoPath(path) -> {
+                        val count = FilmstripSlots.slotCount(fullWidth, slotPx)
+                        if (count <= 0) continue
+                        val first = ((visibleLeft - left) / slotPx).toInt()
+                            .coerceIn(0, count - 1)
+                        val last = (ceil(((visibleRight - left) / slotPx).toDouble()).toInt() - 1)
+                            .coerceIn(0, count - 1)
+                        for (slot in first..last) {
+                            requests += FilmstripRequest(
+                                clip.id,
+                                path,
+                                FilmstripSlots.frameTimeMs(clip, slot, count),
+                                video = true,
+                                cacheOnDisk = onDisk,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        state.request(requests)
+    }
     // Horizontal drags that start on the labels pan the same strip as the
     // canvas, so labels, ruler and clips always move together.
     fun panBy(dxPx: Float) {
@@ -521,6 +610,7 @@ fun TimelineStrip(
                         placementsByTrack = placementsByTrack,
                         dragTargetRow = dragTargetRow,
                         scrollYPx = scrollYPx,
+                        filmstrip = filmstrip,
                     )
                 }
                 trimPreview?.let { preview ->
@@ -643,6 +733,8 @@ private fun DrawScope.drawStrip(
     dragTargetRow: Int? = null,
     /** Vertical lane scroll; the ruler stays pinned above the lanes (#52). */
     scrollYPx: Float = 0f,
+    /** Decoded filmstrip frames; null draws the flat lane colour (#53). */
+    filmstrip: FilmstripState? = null,
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val lanePx = (if (largeTouch) LARGE_TRACK_HEIGHT_DP else TRACK_HEIGHT_DP) * densityPx
@@ -809,6 +901,22 @@ private fun DrawScope.drawStrip(
                 size = Size(clipWidth, clipHeight),
                 cornerRadius = CornerRadius(6f * densityPx),
             )
+            // Filmstrip over the base colour (issue #53). Frames land
+            // asynchronously; until then the lane colour shows through.
+            if (filmstrip != null && track.kind == TrackKind.VIDEO && track.visible) {
+                drawClipFilmstrip(
+                    filmstrip = filmstrip,
+                    clip = clip,
+                    left = left,
+                    fullWidth = right - left,
+                    top = clipTop,
+                    height = clipHeight,
+                    visibleLeft = x,
+                    visibleRight = x + clipWidth,
+                    densityPx = densityPx,
+                    trackAlpha = trackAlpha,
+                )
+            }
             drawRoundRect(
                 color = laneColor.copy(alpha = 0.9f * trackAlpha),
                 topLeft = Offset(x, clipTop),
@@ -1019,6 +1127,123 @@ private fun DrawScope.drawStrip(
             strokeWidth = 1f,
         )
     }
+}
+
+/**
+ * Draws a VIDEO clip's filmstrip inside its rounded block (issue #53). Video
+ * clips get one frame per 64 dp slot, centred in each slot and cropped to the
+ * slot; a photo clip stretches its single still across the block. Frames the
+ * worker has not decoded yet leave the lane colour showing. A black scrim
+ * (deeper on the selected clip) keeps the white label readable.
+ */
+private fun DrawScope.drawClipFilmstrip(
+    filmstrip: FilmstripState,
+    clip: Clip,
+    left: Float,
+    fullWidth: Float,
+    top: Float,
+    height: Float,
+    visibleLeft: Float,
+    visibleRight: Float,
+    densityPx: Float,
+    trackAlpha: Float,
+) {
+    if (fullWidth <= 0f || height <= 0f) return
+    val radius = 6f * densityPx
+    val path = Path().apply {
+        addRoundRect(
+            RoundRect(
+                left = left.coerceAtMost(visibleLeft),
+                top = top,
+                right = (left + fullWidth).coerceAtLeast(visibleRight),
+                bottom = top + height,
+                radiusX = radius,
+                radiusY = radius,
+            ),
+        )
+    }
+    clipPath(path) {
+        if (isImagePath(clip.sourcePath)) {
+            val image = filmstrip.image(clip.id, clip.inMs) ?: return@clipPath
+            drawThumb(
+                image,
+                left = left,
+                top = top,
+                width = fullWidth,
+                height = height,
+                crop = false,
+                alpha = trackAlpha,
+            )
+        } else {
+            val slotPx = FILMSTRIP_SLOT_DP * densityPx
+            val count = FilmstripSlots.slotCount(fullWidth, slotPx)
+            if (count <= 0) return@clipPath
+            val first = ((visibleLeft - left) / slotPx).toInt().coerceIn(0, count - 1)
+            val last = (ceil(((visibleRight - left) / slotPx).toDouble()).toInt() - 1)
+                .coerceIn(0, count - 1)
+            for (slot in first..last) {
+                val atMs = FilmstripSlots.frameTimeMs(clip, slot, count)
+                val image = filmstrip.image(clip.id, atMs) ?: continue
+                drawThumb(
+                    image,
+                    left = left + slot * slotPx,
+                    top = top,
+                    width = slotPx,
+                    height = height,
+                    crop = true,
+                    alpha = trackAlpha,
+                )
+            }
+        }
+        // Scrim under the label; the clip's border is drawn after this.
+        drawRect(
+            color = Color.Black.copy(alpha = 0.28f * trackAlpha),
+            topLeft = Offset(visibleLeft, top),
+            size = Size((visibleRight - visibleLeft).coerceAtLeast(0f), height),
+        )
+    }
+}
+
+/** Draws one frame into a block, cropping to fill (video) or stretching (photo). */
+private fun DrawScope.drawThumb(
+    image: ImageBitmap,
+    left: Float,
+    top: Float,
+    width: Float,
+    height: Float,
+    crop: Boolean,
+    alpha: Float,
+) {
+    if (width <= 0f || height <= 0f || image.width <= 0 || image.height <= 0) return
+    val sourceWidth = image.width
+    val sourceHeight = image.height
+    var srcLeft = 0
+    var srcTop = 0
+    var srcWidth = sourceWidth
+    var srcHeight = sourceHeight
+    if (crop) {
+        val sourceAspect = sourceWidth.toFloat() / sourceHeight
+        val targetAspect = width / height
+        if (sourceAspect > targetAspect) {
+            srcWidth = (sourceHeight * targetAspect).roundToInt().coerceAtLeast(1)
+            srcLeft = (sourceWidth - srcWidth) / 2
+        } else if (sourceAspect < targetAspect) {
+            srcHeight = (sourceWidth / targetAspect).roundToInt().coerceAtLeast(1)
+            srcTop = (sourceHeight - srcHeight) / 2
+        }
+    }
+    drawImage(
+        image = image,
+        srcOffset = IntOffset(srcLeft, srcTop),
+        srcSize = IntSize(srcWidth, srcHeight),
+        dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+        dstSize = IntSize(
+            width.roundToInt().coerceAtLeast(1),
+            height.roundToInt().coerceAtLeast(1),
+        ),
+        alpha = alpha,
+        filterQuality = FilterQuality.Low,
+    )
 }
 
 /** Grey diagonal hatching that marks a clip whose source file is gone. */
@@ -1345,6 +1570,12 @@ private fun TrimThumbnail(
 private fun isImagePath(path: String): Boolean =
     path.substringAfterLast('.', "").lowercase() in
         setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")
+
+private val FILMSTRIP_VIDEO_EXTENSIONS =
+    setOf("mp4", "mkv", "mov", "webm", "m4v", "avi", "3gp", "ts")
+
+private fun isVideoPath(path: String): Boolean =
+    path.substringAfterLast('.', "").lowercase() in FILMSTRIP_VIDEO_EXTENSIONS
 
 private fun clipLabel(clip: Clip): String = when {
     clip.text != null -> clip.text.text.ifBlank { "文字" }

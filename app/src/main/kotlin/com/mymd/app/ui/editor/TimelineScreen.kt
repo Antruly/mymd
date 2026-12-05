@@ -1647,6 +1647,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 .flatMap { it.timelineBeatsMs }
                 .distinct()
                 .sorted()
+            // Filmstrip cache lives with the project: decoded frames go to
+            // projects/<id>/thumbs/ and the worker stops when the screen leaves.
+            val filmstrip = remember(current.id) {
+                FilmstripState(
+                    FilmstripStore(File(store.projectDir(current.id), "thumbs")),
+                )
+            }
+            DisposableEffect(filmstrip) {
+                onDispose { filmstrip.close() }
+            }
             TimelineStrip(
                 project = current,
                 playheadMs = playback.playheadMs,
@@ -1789,6 +1799,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     refreshPlayback()
                 },
                 thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
+                filmstrip = filmstrip,
                 onTransitionTap = { clip -> transitionSheetFor = clip.id },
                 onTransitionLongPress = { clip -> transitionActionsFor = clip.id },
                 modifier = slotModifier,

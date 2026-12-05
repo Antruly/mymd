@@ -18,11 +18,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +58,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Animation
+import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.OpenWith
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
+import androidx.compose.material.icons.outlined.Style
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
@@ -101,6 +112,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -124,6 +136,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -168,21 +181,30 @@ import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
 import com.mymd.app.model.Clip
+import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.EditorTool
+import com.mymd.app.model.EditorToolRows
 import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_CLIP_SPEED
 import com.mymd.app.model.MAX_FADE_MS
+import com.mymd.app.model.MAX_TEXT_ANIM_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_CLIP_SPEED
+import com.mymd.app.model.MIN_TEXT_ANIM_MS
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
 import com.mymd.app.model.PIP_MAX_SCALE
 import com.mymd.app.model.PIP_MIN_SCALE
 import com.mymd.app.model.MediaItem
 import com.mymd.app.model.MediaKind
 import com.mymd.app.model.Project
+import com.mymd.app.model.ProjectAspect
 import com.mymd.app.model.StickerImportRules
+import com.mymd.app.model.TextAnim
 import com.mymd.app.model.TextOverlay
+import com.mymd.app.model.currentAspect
+import com.mymd.app.model.withAspect
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.DEFAULT_TRANSITION_MS
@@ -247,6 +269,7 @@ import com.mymd.app.ui.components.TextState
 import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.FontSize
 import com.mymd.app.ui.theme.IconSize
+import com.mymd.app.ui.theme.Motion
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.theme.Radii
 import com.mymd.app.ui.theme.Spacing
@@ -263,6 +286,26 @@ import java.util.UUID
 
 /** 20 minutes: longer projects get the once-per-session proxy warning (#22). */
 private const val LONG_PROJECT_WARN_MS = 20L * 60L * 1000L
+
+/**
+ * Secondary panels of the contextual tool row (issue #68). One enum drives
+ * both the tool row and the panel host, so no screen hard-codes buttons.
+ */
+internal enum class EditorPanelKind(val title: String) {
+    TEXT("文字"),
+    STICKER("贴纸"),
+    ADJUST("调节"),
+    AUDIO("音频"),
+    RATIO("比例"),
+    ANIMATION("动画"),
+}
+
+/** The three pages of the 文字 / 贴纸 panel (issue #68). */
+internal enum class TextPanelTab(val label: String) {
+    STYLE("样式"),
+    ANIMATION("动画"),
+    POSITION("位置"),
+}
 
 /**
  * P1 multitrack editor: preview plays the video clips sequentially, the strip
@@ -378,6 +421,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var relinkClipId by remember { mutableStateOf<String?>(null) }
     // Wall-clock start of the running export, for the local perf log.
     var exportStartedAt by remember { mutableStateOf(0L) }
+    // Contextual tool row + secondary panel (issue #68). `panelKind` null
+    // means closed; `lastPanelKind` keeps the exiting panel's content alive
+    // during its 220 ms slide-out.
+    var panelKind by remember { mutableStateOf<EditorPanelKind?>(null) }
+    var lastPanelKind by remember { mutableStateOf(EditorPanelKind.ADJUST) }
+    var panelFraction by remember { mutableFloatStateOf(0.5f) }
+    var textPanelTab by remember { mutableStateOf(TextPanelTab.STYLE) }
+    // Single-clip 变速 dialog opened from the clip tool row.
+    var clipSpeedTarget by remember { mutableStateOf<String?>(null) }
+    var clipSpeedValue by remember { mutableFloatStateOf(1f) }
 
     suspend fun loadProject() {
         loading = true
@@ -790,6 +843,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
 
     // System back leaves multi-select first (issue #46), never the editor.
     BackHandler(enabled = multiSelect) { clearMultiSelect() }
+    // Back closes the secondary panel before leaving the screen (issue #68).
+    // Declared after the multi-select handler so it wins while both apply.
+    BackHandler(enabled = panelKind != null) { panelKind = null }
 
     /** Splits [clip] at the playhead, or toasts when the position is invalid. */
     fun splitClip(clip: Clip) {
@@ -1353,6 +1409,112 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     }
 
     val current = project
+    // Selection-derived values shared by the contextual tool row and the
+    // secondary panel host (issue #68).
+    val selectedClip = current?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == selectedClipId }
+    val selectedClipKind = selectedClip?.let { current?.trackOf(it.id)?.kind }
+
+    /** Opens one secondary panel; never stacks two panels. */
+    fun openPanel(kind: EditorPanelKind, tab: TextPanelTab? = null) {
+        playback.pause()
+        lastPanelKind = kind
+        panelKind = kind
+        panelFraction = 0.5f
+        if (tab != null) textPanelTab = tab
+    }
+
+    /** `比例` applies a preset frame to the project (#68). */
+    fun applyAspect(aspect: ProjectAspect) {
+        val base = project ?: return
+        val next = base.withAspect(aspect)
+        if (next.width == base.width && next.height == base.height) {
+            showToast("已是「${aspect.label}」比例")
+            return
+        }
+        commitEdit { next }
+        showToast("已切换为 ${aspect.label} · ${next.width}×${next.height}")
+    }
+
+    /** `调节` slider updates: live values, one undo step per drag. */
+    fun updateColorAdjust(next: ColorAdjust) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        project = base.copy(colorAdjust = next.normalized())
+    }
+
+    /** A live inspector edit that [beginEdit]/[finishEdit] wrap into one step. */
+    fun applyClipLive(updated: Clip) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        project = base.updateClip(updated.id) { updated }
+        refreshPlayback()
+    }
+
+    /**
+     * `分离音频`: extracts the video clip's audio and places it as its own
+     * AUDIO clip at the same timeline position, muting the video's own sound
+     * so it is not heard twice (issue #68).
+     */
+    fun separateAudio(clip: Clip) {
+        if (extracting) return
+        val kind = project?.trackOf(clip.id)?.kind
+        if (kind != TrackKind.VIDEO || clip.sourcePath.isBlank()) {
+            showToast("只有视频片段可以分离音频")
+            return
+        }
+        extracting = true
+        val startMs = clip.timelineStartMs
+        val duration = (clip.outMs - clip.inMs).coerceAtLeast(500L)
+        scope.launch {
+            val path = withContext(Dispatchers.IO) {
+                extractAudio(clip.sourcePath, clip.inMs, clip.outMs)
+            }
+            extracting = false
+            if (path == null) {
+                showToast("分离音频失败")
+                return@launch
+            }
+            val audio = Clip(
+                id = UUID.randomUUID().toString(),
+                sourcePath = path,
+                sourceDurationMs = duration,
+                inMs = 0L,
+                outMs = duration,
+                timelineStartMs = startMs,
+            )
+            commitEdit { p ->
+                p.updateClip(clip.id) { it.copy(muted = true) }
+                    .addClip(TrackKind.AUDIO, audio)
+                    .reflowTracks()
+            }
+            selectedClipId = audio.id
+            refreshPlayback()
+            showToast("已分离音频到音频轨")
+        }
+    }
+
+    // A panel open on a text/sticker clip follows the selection: picking the
+    // other kind swaps its content, clearing the selection closes it (#68).
+    LaunchedEffect(panelKind, selectedClipId, selectedClipKind) {
+        when (panelKind) {
+            EditorPanelKind.TEXT -> if (selectedClipKind != TrackKind.TEXT) {
+                panelKind = if (selectedClipKind == TrackKind.STICKER) {
+                    EditorPanelKind.STICKER
+                } else {
+                    null
+                }
+            }
+            EditorPanelKind.STICKER -> if (selectedClipKind != TrackKind.STICKER) {
+                panelKind = if (selectedClipKind == TrackKind.TEXT) {
+                    EditorPanelKind.TEXT
+                } else {
+                    null
+                }
+            }
+            EditorPanelKind.ANIMATION -> if (selectedClip == null) panelKind = null
+            else -> Unit
+        }
+    }
 
     // The editor never keeps the vault unlocked in the background or after
     // leaving; decrypted copies are already app-private (issue #24).
@@ -1808,8 +1970,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             TrackAddRow(onAdd = ::addTrackOfKind)
         }
     }
-    // Icon toolbar (剪辑 / 分割 / 撤销 / 重做 / 文字 / 贴纸 / 导出). Portrait keeps
-    // it under the strip; landscape pins it to the bottom of the sheet.
+    // Contextual tool row (issue #68): project actions with nothing selected,
+    // clip actions once a clip is picked, text/sticker actions for those kinds.
+    // Portrait keeps it under the strip; landscape pins it to the sheet bottom.
     val toolbarSlot: @Composable () -> Unit = {
         if (current != null) {
             if (multiSelect) {
@@ -1859,37 +2022,108 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 // itself is plain Kotlin and not observable.
                 val canUndo = remember(historyVersion) { history.canUndo }
                 val canRedo = remember(historyVersion) { history.canRedo }
-                val selected = current.tracks.flatMap { it.clips }
-                    .firstOrNull { it.id == selectedClipId }
-                val selectedKind = selected?.let { current.trackOf(it.id)?.kind }
-                val canBeat = selected != null && selected.sourcePath.isNotBlank() &&
-                    (selectedKind == TrackKind.AUDIO || selectedKind == TrackKind.VIDEO)
-                ClipToolbar(
-                    canUndo = canUndo,
-                    canRedo = canRedo,
-                    ripple = current.rippleDelete,
-                    hasSelection = selectedClipId != null,
-                    beatEnabled = canBeat,
-                    empty = current.tracks.all { it.clips.isEmpty() },
-                    exportEnabled = export?.running != true,
-                    onEdit = { selected?.let { longPressClip = it } },
-                    onUndo = { undo() },
-                    onRedo = { redo() },
-                    onSplit = { splitAtPlayhead() },
-                    onToggleRipple = {
-                        commitEdit { p -> p.copy(rippleDelete = !p.rippleDelete) }
-                    },
-                    onBeat = { selected?.let { analyseBeats(it) } },
-                    onText = {
-                        project?.let { base ->
-                            val clip = newTextClip(base, playback.playheadMs)
-                            commitEdit { p -> p.addClip(TrackKind.TEXT, clip) }
-                            selectedClipId = clip.id
-                            refreshPlayback()
+                val clip = selectedClip
+                val kind = selectedClipKind
+                ContextualToolRow(
+                    tools = EditorToolRows.toolsFor(kind),
+                    enabled = { tool ->
+                        when (tool) {
+                            EditorTool.UNDO -> canUndo
+                            EditorTool.REDO -> canRedo
+                            // 分割 needs a clip straddling the playhead (rule §3).
+                            EditorTool.SPLIT -> current.hasSplittableClipAt(playback.playheadMs)
+                            EditorTool.EXPORT -> export?.running != true
+                            EditorTool.SPEED, EditorTool.VOLUME, EditorTool.ANIMATION,
+                            EditorTool.COPY, EditorTool.DELETE, EditorTool.MORE,
+                            EditorTool.STYLE, EditorTool.POSITION -> clip != null
+                            else -> true
                         }
                     },
-                    onSticker = { stickerSheetFor = "" },
-                    onExport = { openExportSheet() },
+                    active = { tool ->
+                        when (tool) {
+                            EditorTool.ADJUST -> panelKind == EditorPanelKind.ADJUST
+                            EditorTool.RATIO -> panelKind == EditorPanelKind.RATIO
+                            EditorTool.AUDIO -> panelKind == EditorPanelKind.AUDIO
+                            EditorTool.STYLE -> clipPanelOpen(kind, panelKind) &&
+                                textPanelTab == TextPanelTab.STYLE
+                            EditorTool.POSITION -> clipPanelOpen(kind, panelKind) &&
+                                textPanelTab == TextPanelTab.POSITION
+                            EditorTool.ANIMATION -> if (kind == TrackKind.TEXT ||
+                                kind == TrackKind.STICKER
+                            ) {
+                                clipPanelOpen(kind, panelKind) &&
+                                    textPanelTab == TextPanelTab.ANIMATION
+                            } else {
+                                panelKind == EditorPanelKind.ANIMATION
+                            }
+                            else -> false
+                        }
+                    },
+                    onTool = { tool ->
+                        when (tool) {
+                            // Project row.
+                            EditorTool.EDIT -> addSheet = true
+                            EditorTool.AUDIO, EditorTool.VOLUME ->
+                                openPanel(EditorPanelKind.AUDIO)
+                            EditorTool.TEXT -> project?.let { base ->
+                                val created = newTextClip(base, playback.playheadMs)
+                                commitEdit { p -> p.addClip(TrackKind.TEXT, created) }
+                                selectedClipId = created.id
+                                refreshPlayback()
+                                openPanel(EditorPanelKind.TEXT, TextPanelTab.STYLE)
+                            }
+                            EditorTool.STICKER -> stickerSheetFor = ""
+                            EditorTool.PIP -> {
+                                showToast("选择一个视频，将放入画中画轨")
+                                addSheet = true
+                            }
+                            EditorTool.ADJUST -> openPanel(EditorPanelKind.ADJUST)
+                            EditorTool.RATIO -> openPanel(EditorPanelKind.RATIO)
+                            EditorTool.EXPORT -> openExportSheet()
+
+                            // Clip row.
+                            EditorTool.SPLIT -> splitAtPlayhead()
+                            EditorTool.SPEED -> clip?.let {
+                                clipSpeedValue = it.speed
+                                clipSpeedTarget = it.id
+                            }
+                            EditorTool.ANIMATION -> when (kind) {
+                                TrackKind.TEXT -> openPanel(
+                                    EditorPanelKind.TEXT,
+                                    TextPanelTab.ANIMATION,
+                                )
+                                TrackKind.STICKER -> openPanel(
+                                    EditorPanelKind.STICKER,
+                                    TextPanelTab.ANIMATION,
+                                )
+                                else -> openPanel(EditorPanelKind.ANIMATION)
+                            }
+                            EditorTool.COPY -> clip?.let { duplicateClip(it) }
+                            EditorTool.DELETE -> clip?.let { deleteClip(it) }
+                            EditorTool.MORE -> clip?.let { longPressClip = it }
+
+                            // Text / sticker row.
+                            EditorTool.STYLE -> openPanel(
+                                if (kind == TrackKind.STICKER) {
+                                    EditorPanelKind.STICKER
+                                } else {
+                                    EditorPanelKind.TEXT
+                                },
+                                TextPanelTab.STYLE,
+                            )
+                            EditorTool.POSITION -> openPanel(
+                                if (kind == TrackKind.STICKER) {
+                                    EditorPanelKind.STICKER
+                                } else {
+                                    EditorPanelKind.TEXT
+                                },
+                                TextPanelTab.POSITION,
+                            )
+
+                            EditorTool.UNDO -> undo()
+                            EditorTool.REDO -> redo()
+                        }
+                    },
                 )
             }
         }
@@ -1962,6 +2196,59 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             },
             dismissButton = {
                 TextButton(onClick = { batchSpeedDialog = false }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
+    // Single-clip 变速, opened from the clip tool row (issue #68).
+    val speedClip = clipSpeedTarget?.let { id ->
+        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+    }
+    if (speedClip != null) {
+        AlertDialog(
+            onDismissRequest = { clipSpeedTarget = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("变速") },
+            text = {
+                Column {
+                    Text(
+                        text = String.format(Locale.US, "%.2f× · %.2f 秒", clipSpeedValue, 1f / clipSpeedValue),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Palette.Accent,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    GlassSlider(
+                        value = clipSpeedValue,
+                        onValueChange = { clipSpeedValue = it },
+                        onValueChangeFinished = {},
+                        valueRange = MIN_CLIP_SPEED..MAX_CLIP_SPEED,
+                        modifier = Modifier.fillMaxWidth(),
+                        description = "速度",
+                    )
+                    Text(
+                        text = "片段时长随速度变化，后面的片段保持原位置。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Muted,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val speed = clipSpeedValue.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+                    commitEdit { p -> p.respeedClip(speedClip.id, speed) }
+                    clipSpeedTarget = null
+                    refreshPlayback()
+                    showToast(String.format(Locale.US, "速度 %.2f×", speed))
+                }) {
+                    Text("应用", color = Palette.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { clipSpeedTarget = null }) {
                     Text("取消", color = Palette.Muted)
                 }
             },
@@ -2322,6 +2609,219 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 }
                             }
                             Spacer(Modifier.height(96.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Issue #68: the secondary panel slides over the editor. One host
+        // chooses the content from the current selection, so switching the
+        // selection while open swaps the pages instead of stacking panels.
+        AnimatedVisibility(
+            visible = panelKind != null,
+            enter = fadeIn(tween(Motion.sheetMs, easing = Motion.easeOut)) +
+                slideInVertically(tween(Motion.sheetMs, easing = Motion.easeOut)) { it },
+            exit = fadeOut(tween(Motion.sheetMs, easing = Motion.easeOut)) +
+                slideOutVertically(tween(Motion.sheetMs, easing = Motion.easeOut)) { it },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val kind = panelKind ?: lastPanelKind
+            val clip = selectedClip
+            val tabs = if (kind == EditorPanelKind.TEXT || kind == EditorPanelKind.STICKER) {
+                TextPanelTab.entries.map { it.label }
+            } else {
+                emptyList()
+            }
+            SecondaryPanel(
+                title = kind.title,
+                subtitle = when (kind) {
+                    EditorPanelKind.TEXT, EditorPanelKind.STICKER ->
+                        clip?.text?.text?.takeIf { it.isNotBlank() }
+                            ?: clip?.stickerPath?.substringAfterLast('/')
+                    EditorPanelKind.ANIMATION -> "关键帧与动画"
+                    EditorPanelKind.AUDIO -> "音量、淡入淡出与分离"
+                    EditorPanelKind.ADJUST -> "亮度 · 对比 · 饱和 · 色温 · 锐化"
+                    EditorPanelKind.RATIO -> "工程画面比例"
+                },
+                fraction = panelFraction,
+                onFractionChange = { panelFraction = it },
+                onDismiss = { panelKind = null },
+                tabs = tabs,
+                selectedTab = tabs.indexOf(textPanelTab.label),
+                onSelectTab = { index ->
+                    if (index in TextPanelTab.entries.indices) {
+                        textPanelTab = TextPanelTab.entries[index]
+                    }
+                },
+            ) {
+                when (kind) {
+                    EditorPanelKind.TEXT -> {
+                        val textClip = clip?.takeIf { selectedClipKind == TrackKind.TEXT }
+                        if (textClip == null) {
+                            PanelHint("选择一个文字片段")
+                        } else {
+                            when (textPanelTab) {
+                                TextPanelTab.STYLE -> TextInspector(
+                                    clip = textClip,
+                                    onEditStart = { beginEdit() },
+                                    onEditEnd = { finishEdit() },
+                                    onClipChange = { updated ->
+                                        commitEdit { p -> p.updateClip(updated.id) { updated } }
+                                    },
+                                    playing = playback.playing,
+                                    onPreviewAnim = { target ->
+                                        current?.let { proj ->
+                                            playback.pause()
+                                            playback.seek(proj, target.timelineStartMs)
+                                            playback.play(proj)
+                                        }
+                                    },
+                                )
+                                TextPanelTab.ANIMATION -> TextAnimationPanel(
+                                    text = textClip.text ?: TextOverlay(""),
+                                    onLiveChange = { next ->
+                                        applyClipLive(textClip.copy(text = next))
+                                    },
+                                    onCommit = { next ->
+                                        commitEdit { p ->
+                                            p.updateClip(textClip.id) { it.copy(text = next) }
+                                        }
+                                    },
+                                    onEditStart = { beginEdit() },
+                                    onEditEnd = { finishEdit() },
+                                    onPreview = {
+                                        current?.let { proj ->
+                                            playback.pause()
+                                            playback.seek(proj, textClip.timelineStartMs)
+                                            playback.play(proj)
+                                        }
+                                    },
+                                )
+                                TextPanelTab.POSITION -> ClipPositionPanel(
+                                    clip = textClip,
+                                    onLiveChange = { applyClipLive(it) },
+                                    onEditStart = { beginEdit() },
+                                    onEditEnd = { finishEdit() },
+                                    minScale = 0.1f,
+                                    maxScale = 3f,
+                                    alphaRange = 0.3f..1f,
+                                )
+                            }
+                        }
+                    }
+
+                    EditorPanelKind.STICKER -> {
+                        val stickerClip = clip?.takeIf { selectedClipKind == TrackKind.STICKER }
+                        if (stickerClip == null) {
+                            PanelHint("选择一个贴纸片段")
+                        } else {
+                            when (textPanelTab) {
+                                TextPanelTab.STYLE -> StickerInspector(
+                                    clip = stickerClip,
+                                    onPickSticker = { stickerSheetFor = stickerClip.id },
+                                    onEditTime = { handle ->
+                                        trimDialog = TrimDialogState(
+                                            clipId = stickerClip.id,
+                                            handle = handle,
+                                            value = formatTrimTime(
+                                                if (handle == TrimHandle.LEFT) {
+                                                    stickerClip.timelineStartMs
+                                                } else {
+                                                    stickerClip.endMs()
+                                                },
+                                            ),
+                                        )
+                                    },
+                                    onClipChange = { updated ->
+                                        commitEdit { p -> p.updateClip(updated.id) { updated } }
+                                    },
+                                )
+                                TextPanelTab.ANIMATION -> ClipAnimationPanel(
+                                    clip = stickerClip,
+                                    playheadMs = playback.playheadMs,
+                                    keyframeProperty = keyframeProperty,
+                                    onToggleKeyframe = { prop -> toggleKeyframe(stickerClip, prop) },
+                                    onSelectKeyframe = { prop -> keyframeProperty = prop },
+                                    onPreview = {
+                                        current?.let { proj ->
+                                            playback.pause()
+                                            playback.seek(proj, stickerClip.timelineStartMs)
+                                            playback.play(proj)
+                                        }
+                                    },
+                                )
+                                TextPanelTab.POSITION -> ClipPositionPanel(
+                                    clip = stickerClip,
+                                    onLiveChange = { applyClipLive(it) },
+                                    onEditStart = { beginEdit() },
+                                    onEditEnd = { finishEdit() },
+                                    minScale = 0.1f,
+                                    maxScale = 3f,
+                                    alphaRange = 0f..1f,
+                                )
+                            }
+                        }
+                    }
+
+                    EditorPanelKind.ANIMATION -> {
+                        if (clip == null) {
+                            PanelHint("选择一个片段")
+                        } else {
+                            ClipAnimationPanel(
+                                clip = clip,
+                                playheadMs = playback.playheadMs,
+                                keyframeProperty = keyframeProperty,
+                                onToggleKeyframe = { prop -> toggleKeyframe(clip, prop) },
+                                onSelectKeyframe = { prop -> keyframeProperty = prop },
+                                onPreview = {
+                                    current?.let { proj ->
+                                        playback.pause()
+                                        playback.seek(proj, clip.timelineStartMs)
+                                        playback.play(proj)
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    EditorPanelKind.AUDIO -> AudioPanel(
+                        clip = clip,
+                        clipKind = selectedClipKind,
+                        originalAudio = current?.originalAudio ?: true,
+                        extracting = extracting,
+                        onClipChange = { updated ->
+                            commitEdit { p -> p.updateClip(updated.id) { updated } }
+                        },
+                        onClipLive = { applyClipLive(it) },
+                        onEditStart = { beginEdit() },
+                        onEditEnd = { finishEdit() },
+                        onToggleOriginalAudio = {
+                            commitEdit { p -> p.copy(originalAudio = !p.originalAudio) }
+                        },
+                        onSeparate = { target -> separateAudio(target) },
+                    )
+
+                    EditorPanelKind.ADJUST -> ColorAdjustPanel(
+                        adjust = current?.colorAdjust ?: ColorAdjust(),
+                        onLiveChange = { updateColorAdjust(it) },
+                        onEditStart = { beginEdit() },
+                        onEditEnd = { finishEdit() },
+                        onReset = {
+                            commitEdit { p -> p.copy(colorAdjust = ColorAdjust()) }
+                            showToast("已重置调节")
+                        },
+                    )
+
+                    EditorPanelKind.RATIO -> {
+                        val proj = current
+                        if (proj == null) {
+                            PanelHint("先创建一个工程")
+                        } else {
+                            RatioPanel(
+                                project = proj,
+                                onPick = { aspect -> applyAspect(aspect) },
+                            )
                         }
                     }
                 }
@@ -2823,31 +3323,21 @@ private fun TrackAddRow(onAdd: (TrackKind) -> Unit) {
     }
 }
 
+/**
+ * Contextual tool row (issue #68). [tools] comes from [EditorToolRows], so the
+ * row is replaced — not appended — when the selection changes. Eight project
+ * items at 36 dp still fit portrait: narrow screens scroll horizontally.
+ */
 @Composable
-private fun ClipToolbar(
-    canUndo: Boolean,
-    canRedo: Boolean,
-    ripple: Boolean,
-    hasSelection: Boolean,
-    onUndo: () -> Unit,
-    onRedo: () -> Unit,
-    onSplit: () -> Unit,
-    onToggleRipple: () -> Unit,
-    beatEnabled: Boolean = false,
-    onBeat: () -> Unit = {},
-    /** Empty project: nothing to split until the first clip lands (§15). */
-    empty: Boolean = false,
-    exportEnabled: Boolean = true,
-    onEdit: () -> Unit = {},
-    onText: () -> Unit = {},
-    onSticker: () -> Unit = {},
-    onExport: () -> Unit = {},
+private fun ContextualToolRow(
+    tools: List<EditorTool>,
+    enabled: (EditorTool) -> Boolean,
+    active: (EditorTool) -> Boolean,
+    onTool: (EditorTool) -> Unit,
 ) {
-    var editMenu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val gap = Spacing.xs
-        // Seven 36 dp items; narrow portrait screens scroll instead of shrinking.
-        val scrollable = maxWidth < 96.dp * 7 + gap * 6
+        val scrollable = maxWidth < 96.dp * tools.size + gap * (tools.size - 1)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2866,81 +3356,88 @@ private fun ClipToolbar(
             },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box {
-                ToolbarAction(
-                    icon = Icons.Outlined.Movie,
-                    activeIcon = Icons.Filled.Movie,
-                    label = "剪辑",
-                    enabled = hasSelection,
-                    active = hasSelection,
-                    onClick = { editMenu = true },
+            tools.forEach { tool ->
+                EditorToolButton(
+                    tool = tool,
+                    enabled = enabled(tool),
+                    active = active(tool),
+                    onClick = { onTool(tool) },
                 )
-                DropdownMenu(
-                    expanded = editMenu,
-                    onDismissRequest = { editMenu = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("片段操作") },
-                        enabled = hasSelection,
-                        onClick = {
-                            editMenu = false
-                            onEdit()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (ripple) "闭合空隙 ✓" else "闭合空隙") },
-                        onClick = {
-                            editMenu = false
-                            onToggleRipple()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("卡点") },
-                        enabled = beatEnabled,
-                        onClick = {
-                            editMenu = false
-                            onBeat()
-                        },
-                    )
-                }
             }
-            ToolbarAction(
-                icon = Icons.Outlined.ContentCut,
-                label = "分割",
-                enabled = !empty,
-                onClick = onSplit,
-            )
-            ToolbarAction(
-                icon = Icons.AutoMirrored.Outlined.Undo,
-                label = "撤销",
-                enabled = canUndo,
-                onClick = onUndo,
-            )
-            ToolbarAction(
-                icon = Icons.AutoMirrored.Outlined.Redo,
-                label = "重做",
-                enabled = canRedo,
-                onClick = onRedo,
-            )
-            ToolbarAction(
-                icon = Icons.Outlined.TextFields,
-                label = "文字",
-                enabled = true,
-                onClick = onText,
-            )
-            ToolbarAction(
-                icon = Icons.Outlined.EmojiEmotions,
-                label = "贴纸",
-                enabled = true,
-                onClick = onSticker,
-            )
-            ToolbarAction(
-                icon = Icons.Outlined.IosShare,
-                label = "导出",
-                enabled = exportEnabled,
-                onClick = onExport,
-            )
         }
+    }
+}
+
+/** One 36 dp icon+label action; the icon comes from [toolIcon]. */
+@Composable
+private fun EditorToolButton(
+    tool: EditorTool,
+    enabled: Boolean,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    ToolbarAction(
+        icon = toolIcon(tool),
+        activeIcon = toolIcon(tool, filled = true),
+        label = tool.label,
+        enabled = enabled,
+        active = active,
+        onClick = onClick,
+    )
+}
+
+/** Icon of one tool; the filled variant marks the active project panel. */
+private fun toolIcon(tool: EditorTool, filled: Boolean = false): ImageVector = when (tool) {
+    EditorTool.EDIT -> if (filled) Icons.Filled.Movie else Icons.Outlined.Movie
+    EditorTool.AUDIO -> if (filled) {
+        Icons.Filled.VolumeUp
+    } else {
+        Icons.AutoMirrored.Outlined.VolumeUp
+    }
+    EditorTool.TEXT -> if (filled) Icons.Filled.TextFields else Icons.Outlined.TextFields
+    EditorTool.STICKER -> if (filled) {
+        Icons.Filled.EmojiEmotions
+    } else {
+        Icons.Outlined.EmojiEmotions
+    }
+    EditorTool.PIP -> Icons.Outlined.PictureInPictureAlt
+    EditorTool.ADJUST -> Icons.Outlined.Tune
+    EditorTool.RATIO -> Icons.Outlined.AspectRatio
+    EditorTool.EXPORT -> if (filled) Icons.Filled.IosShare else Icons.Outlined.IosShare
+    EditorTool.SPLIT -> if (filled) Icons.Filled.ContentCut else Icons.Outlined.ContentCut
+    EditorTool.SPEED -> if (filled) Icons.Filled.Speed else Icons.Outlined.Speed
+    EditorTool.VOLUME -> if (filled) {
+        Icons.Filled.VolumeUp
+    } else {
+        Icons.AutoMirrored.Outlined.VolumeUp
+    }
+    EditorTool.ANIMATION -> Icons.Outlined.Animation
+    EditorTool.COPY -> if (filled) Icons.Filled.ContentCopy else Icons.Outlined.ContentCopy
+    EditorTool.DELETE -> if (filled) Icons.Filled.Delete else Icons.Outlined.Delete
+    EditorTool.MORE -> if (filled) Icons.Filled.MoreVert else Icons.Outlined.MoreVert
+    EditorTool.STYLE -> Icons.Outlined.Style
+    EditorTool.POSITION -> Icons.Outlined.OpenWith
+    EditorTool.UNDO -> if (filled) {
+        Icons.AutoMirrored.Filled.Undo
+    } else {
+        Icons.AutoMirrored.Outlined.Undo
+    }
+    EditorTool.REDO -> if (filled) {
+        Icons.AutoMirrored.Filled.Redo
+    } else {
+        Icons.AutoMirrored.Outlined.Redo
+    }
+}
+
+/** True while the panel belongs to the selected text/sticker clip's kind. */
+private fun clipPanelOpen(kind: TrackKind?, panel: EditorPanelKind?): Boolean =
+    (kind == TrackKind.TEXT && panel == EditorPanelKind.TEXT) ||
+        (kind == TrackKind.STICKER && panel == EditorPanelKind.STICKER)
+
+/** `分割` is available only while a clip straddles the playhead. */
+private fun Project.hasSplittableClipAt(atMs: Long): Boolean = tracks.any { track ->
+    track.clips.any { clip ->
+        atMs - clip.timelineStartMs >= MIN_CLIP_MS && clip.endMs() - atMs >= MIN_CLIP_MS
     }
 }
 
@@ -5358,6 +5855,635 @@ private fun exportResultText(result: TimelineExportResult): String {
         }
     }
 }
+
+/**
+ * Bottom sheet of the contextual tool row (issue #68): 45–55 % of the editor
+ * height, draggable between 45 % and 95 % through the handle, 220 ms slide
+ * with the shared ease-out motion token.
+ */
+@Composable
+private fun SecondaryPanel(
+    title: String,
+    subtitle: String?,
+    fraction: Float,
+    onFractionChange: (Float) -> Unit,
+    onDismiss: () -> Unit,
+    tabs: List<String>,
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val latestOnFraction by rememberUpdatedState(onFractionChange)
+    var dragBase by remember { mutableFloatStateOf(fraction) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val maxPx = with(density) { maxHeight.toPx() }
+        val panelHeight = maxHeight * fraction
+        // Scrim: tapping outside closes, so the tool row stays reachable.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Palette.Canvas.copy(alpha = 0.55f))
+                .clickable(onClickLabel = "关闭面板", onClick = onDismiss),
+        )
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(panelHeight)
+                .clip(
+                    RoundedCornerShape(
+                        topStart = Radii.sheet,
+                        topEnd = Radii.sheet,
+                    ),
+                ),
+            color = Palette.SurfaceHi,
+            shape = RoundedCornerShape(topStart = Radii.sheet, topEnd = Radii.sheet),
+            shadowElevation = 12.dp,
+            tonalElevation = 0.dp,
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                // Drag handle: pulls the panel between 45 % and 95 % height.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp)
+                        .pointerInput(maxPx) {
+                            detectVerticalDragGestures(
+                                onDragStart = { dragBase = fraction },
+                                onDragEnd = {},
+                                onDragCancel = {},
+                            ) { _, dy ->
+                                latestOnFraction(
+                                    (dragBase - dy / maxPx).coerceIn(0.45f, 0.95f),
+                                )
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .width(40.dp)
+                            .height(4.dp)
+                            .clip(Radii.pillShape)
+                            .background(Palette.Line),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Palette.Ink,
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Palette.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("完成", color = Palette.Accent)
+                    }
+                }
+                if (tabs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        tabs.forEachIndexed { index, label ->
+                            TimeChip(
+                                label = label,
+                                active = index == selectedTab,
+                                onClick = { onSelectTab(index) },
+                            )
+                        }
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 6.dp, bottom = 12.dp)
+                        .navigationBarsPadding(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    content()
+                }
+            }
+        }
+    }
+}
+
+/** Placeholder copy for a panel whose kind has nothing to show yet. */
+@Composable
+private fun PanelHint(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = Palette.Muted,
+        modifier = Modifier.padding(vertical = 12.dp),
+    )
+}
+
+/**
+ * One labelled panel slider: value on the right, 48 dp touch track, and one
+ * undo step per drag through [onEditStart]/[onEditEnd].
+ */
+@Composable
+private fun PanelSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onEditStart: () -> Unit = {},
+    onEditEnd: () -> Unit = {},
+) {
+    var adjusting by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(label, style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Ink,
+            )
+        }
+        GlassSlider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = { next ->
+                if (!adjusting) {
+                    adjusting = true
+                    onEditStart()
+                }
+                onValueChange(next)
+            },
+            onValueChangeFinished = {
+                if (adjusting) {
+                    adjusting = false
+                    onEditEnd()
+                }
+            },
+            valueRange = range,
+            modifier = Modifier.fillMaxWidth(),
+            description = label,
+        )
+    }
+}
+
+/**
+ * 调节 panel (issue #68): placeholder values stored on the project. They
+ * round-trip through project.json but are not rendered until V2-3.
+ */
+@Composable
+private fun ColorAdjustPanel(
+    adjust: ColorAdjust,
+    onLiveChange: (ColorAdjust) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onReset: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = "数值会保存到工程；画面渲染在 V2-3 接入。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        PanelSlider(
+            label = "亮度",
+            valueText = adjust.brightness.toString(),
+            value = adjust.brightness.toFloat(),
+            range = ColorAdjust.RANGE,
+            onValueChange = { onLiveChange(adjust.copy(brightness = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "对比度",
+            valueText = adjust.contrast.toString(),
+            value = adjust.contrast.toFloat(),
+            range = ColorAdjust.RANGE,
+            onValueChange = { onLiveChange(adjust.copy(contrast = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "饱和度",
+            valueText = adjust.saturation.toString(),
+            value = adjust.saturation.toFloat(),
+            range = ColorAdjust.RANGE,
+            onValueChange = { onLiveChange(adjust.copy(saturation = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "色温",
+            valueText = adjust.warmth.toString(),
+            value = adjust.warmth.toFloat(),
+            range = ColorAdjust.RANGE,
+            onValueChange = { onLiveChange(adjust.copy(warmth = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "锐化",
+            valueText = adjust.sharpen.toString(),
+            value = adjust.sharpen.toFloat(),
+            range = 0f..ColorAdjust.MAX_VALUE.toFloat(),
+            onValueChange = { onLiveChange(adjust.copy(sharpen = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TimeChip(
+                label = "重置",
+                active = adjust.isNeutral,
+                onClick = onReset,
+            )
+            Text(
+                text = if (adjust.isNeutral) "当前无调节" else "已应用调节",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+    }
+}
+
+/** 比例 panel (issue #68): applies a frame to the whole project. */
+@Composable
+private fun RatioPanel(
+    project: Project,
+    onPick: (ProjectAspect) -> Unit,
+) {
+    val active = project.currentAspect()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "当前 ${project.width} × ${project.height}",
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            color = Palette.Muted,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ProjectAspect.entries.forEach { aspect ->
+                TimeChip(
+                    label = aspect.label,
+                    active = aspect == active,
+                    onClick = { onPick(aspect) },
+                )
+            }
+        }
+        Text(
+            text = if (active == ProjectAspect.ORIGINAL) {
+                "原始 = 创建工程时的 ${project.originalWidth} × ${project.originalHeight}"
+            } else {
+                "预览与导出都使用新比例，画面按比例重新适配。"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+    }
+}
+
+/**
+ * 音频 panel (issue #68): clip volume and fades when a clip is selected, the
+ * project 原声 switch, and `分离音频` for video clips.
+ */
+@Composable
+private fun AudioPanel(
+    clip: Clip?,
+    clipKind: TrackKind?,
+    originalAudio: Boolean,
+    extracting: Boolean,
+    onClipChange: (Clip) -> Unit,
+    onClipLive: (Clip) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onToggleOriginalAudio: () -> Unit,
+    onSeparate: (Clip) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val hasSound = clipKind == TrackKind.VIDEO || clipKind == TrackKind.AUDIO
+        if (clip == null || !hasSound) {
+            PanelHint(
+                if (clip == null) "选择一个视频或音频片段以调整音量" else "该片段没有声音",
+            )
+        } else {
+            Text(
+                text = when (clipKind) {
+                    TrackKind.VIDEO -> "视频片段 · 原声"
+                    else -> "音频片段"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+            PanelSlider(
+                label = "音量",
+                valueText = "${(clip.volume.coerceIn(0f, 2f) * 100f).roundToInt()}%",
+                value = clip.volume.coerceIn(0f, 2f),
+                range = 0f..2f,
+                onValueChange = { onClipLive(clip.copy(volume = it)) },
+                onEditStart = onEditStart,
+                onEditEnd = onEditEnd,
+            )
+            PanelSlider(
+                label = "淡入",
+                valueText = formatFade(clip.fadeInMs),
+                value = (clip.fadeInMs / 1000f).coerceIn(0f, 5f),
+                range = 0f..5f,
+                onValueChange = {
+                    onClipLive(
+                        clip.copy(
+                            fadeInMs = (it * 1000).roundToInt().coerceIn(0, MAX_FADE_MS),
+                        ),
+                    )
+                },
+                onEditStart = onEditStart,
+                onEditEnd = onEditEnd,
+            )
+            PanelSlider(
+                label = "淡出",
+                valueText = formatFade(clip.fadeOutMs),
+                value = (clip.fadeOutMs / 1000f).coerceIn(0f, 5f),
+                range = 0f..5f,
+                onValueChange = {
+                    onClipLive(
+                        clip.copy(
+                            fadeOutMs = (it * 1000).roundToInt().coerceIn(0, MAX_FADE_MS),
+                        ),
+                    )
+                },
+                onEditStart = onEditStart,
+                onEditEnd = onEditEnd,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TimeChip(
+                    label = if (clip.muted) "取消静音" else "静音",
+                    active = clip.muted,
+                    onClick = { onClipChange(clip.copy(muted = !clip.muted)) },
+                )
+                if (clipKind == TrackKind.VIDEO) {
+                    TimeChip(
+                        label = if (extracting) "正在分离…" else "分离音频",
+                        active = false,
+                        onClick = { if (!extracting) onSeparate(clip) },
+                    )
+                }
+            }
+            if (clipKind == TrackKind.VIDEO) {
+                Text(
+                    text = "分离后会生成独立音频轨，视频片段自动静音。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "工程原声",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            TimeChip(
+                label = if (originalAudio) "开启" else "关闭",
+                active = originalAudio,
+                onClick = onToggleOriginalAudio,
+            )
+        }
+        if (!originalAudio) {
+            Text(
+                text = "视频片段的声音不导出，音频轨不受影响。",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Audio,
+            )
+        }
+    }
+}
+
+/** 文字动画 page of the 文字 panel (#68): enter/exit/loop presets and length. */
+@Composable
+private fun TextAnimationPanel(
+    text: TextOverlay,
+    onLiveChange: (TextOverlay) -> Unit,
+    onCommit: (TextOverlay) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onPreview: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PanelHint("入场与出场动画在预览中播放。")
+        AnimPresetRow(
+            label = "入场",
+            presets = TextAnim.ENTER,
+            selected = text.enterAnim,
+            onPick = { onCommit(text.copy(enterAnim = it)) },
+        )
+        AnimPresetRow(
+            label = "出场",
+            presets = TextAnim.EXIT,
+            selected = text.exitAnim,
+            onPick = { onCommit(text.copy(exitAnim = it)) },
+        )
+        AnimPresetRow(
+            label = "循环",
+            presets = TextAnim.LOOP,
+            selected = text.loopAnim,
+            onPick = { onCommit(text.copy(loopAnim = it)) },
+        )
+        PanelSlider(
+            label = "动画时长",
+            valueText = "${text.animMs} ms",
+            value = text.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS).toFloat(),
+            range = MIN_TEXT_ANIM_MS.toFloat()..MAX_TEXT_ANIM_MS.toFloat(),
+            onValueChange = {
+                onLiveChange(
+                    text.copy(
+                        animMs = it.roundToInt().coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS),
+                    ),
+                )
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        TimeChip(label = "▶ 预览动画", active = false, onClick = onPreview)
+    }
+}
+
+@Composable
+private fun AnimPresetRow(
+    label: String,
+    presets: List<String>,
+    selected: String,
+    onPick: (String) -> Unit,
+) {
+    Text(label, style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        presets.forEach { preset ->
+            TimeChip(
+                label = TextAnim.label(preset),
+                active = preset == selected,
+                onClick = { onPick(preset) },
+            )
+        }
+    }
+}
+
+/** 动画 page for video/audio/sticker: keyframe toggles at the playhead. */
+@Composable
+private fun ClipAnimationPanel(
+    clip: Clip,
+    playheadMs: Long,
+    keyframeProperty: String?,
+    onToggleKeyframe: (String) -> Unit,
+    onSelectKeyframe: (String) -> Unit,
+    onPreview: () -> Unit,
+) {
+    val localMs = KeyframeEval.keyframeMsAt(clip, playheadMs)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PanelHint("在播放头位置为属性打点；曲线与缓动在下方检查器中编辑。")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            KEYFRAME_PROPERTIES.forEach { property ->
+                val onKey = KeyframeEval.hasKeyAt(clip, property, localMs)
+                TimeChip(
+                    label = keyframePropertyLabel(property) + if (onKey) " ◆" else " ◇",
+                    active = onKey || property == keyframeProperty,
+                    onClick = {
+                        onSelectKeyframe(property)
+                        onToggleKeyframe(property)
+                    },
+                )
+            }
+        }
+        Text(
+            text = "已有 ${KeyframeEval.times(clip).size} 个关键帧时刻",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        TimeChip(label = "▶ 从片段开头预览", active = false, onClick = onPreview)
+    }
+}
+
+/** 位置 page: normalised x/y, scale, rotation and opacity of one clip. */
+@Composable
+private fun ClipPositionPanel(
+    clip: Clip,
+    onLiveChange: (Clip) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    minScale: Float,
+    maxScale: Float,
+    alphaRange: ClosedFloatingPointRange<Float>,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        PanelSlider(
+            label = "水平位置",
+            valueText = String.format(Locale.US, "%+.2f", clip.transform.x),
+            value = clip.transform.x.coerceIn(-0.5f, 0.5f),
+            range = -0.5f..0.5f,
+            onValueChange = {
+                onLiveChange(clip.copy(transform = clip.transform.copy(x = it)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "垂直位置",
+            valueText = String.format(Locale.US, "%+.2f", clip.transform.y),
+            value = clip.transform.y.coerceIn(-0.5f, 0.5f),
+            range = -0.5f..0.5f,
+            onValueChange = {
+                onLiveChange(clip.copy(transform = clip.transform.copy(y = it)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "缩放",
+            valueText = "${(clip.transform.scale * 100f).roundToInt()}%",
+            value = clip.transform.scale.coerceIn(minScale, maxScale),
+            range = minScale..maxScale,
+            onValueChange = {
+                onLiveChange(clip.copy(transform = clip.transform.copy(scale = it)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "旋转",
+            valueText = "${clip.transform.rotation.roundToInt()}°",
+            value = clip.transform.rotation.coerceIn(-180f, 180f),
+            range = -180f..180f,
+            onValueChange = {
+                onLiveChange(clip.copy(transform = clip.transform.copy(rotation = it)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "不透明度",
+            valueText = "${(clip.transform.alpha * 100f).roundToInt()}%",
+            value = clip.transform.alpha.coerceIn(alphaRange.start, alphaRange.endInclusive),
+            range = alphaRange,
+            onValueChange = {
+                onLiveChange(clip.copy(transform = clip.transform.copy(alpha = it)))
+            },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+    }
+}
+
 
 /**
  * Export preset sheet (SPEC §13.1): resolution, frame rate, codec, video

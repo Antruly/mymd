@@ -253,6 +253,8 @@ class ProjectStore(
                 updatedAt = stamp,
                 width = width,
                 height = height,
+                originalWidth = width,
+                originalHeight = height,
                 fps = fps,
                 tracks = empty,
             ),

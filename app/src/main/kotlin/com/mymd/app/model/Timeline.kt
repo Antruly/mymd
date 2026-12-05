@@ -24,6 +24,51 @@ const val MAX_CLIP_SPEED = 4f
 /** Longest audio fade the inspector accepts (spec §10: 0–5 s). */
 const val MAX_FADE_MS = 5_000
 
+/**
+ * 调节 panel values (issue #68). Stored on the project and round-tripped, but
+ * not rendered yet: the GL compositor applies them in V2-3. Each field is a
+ * placeholder in -100..100 where 0 is neutral.
+ */
+data class ColorAdjust(
+    val brightness: Int = 0,
+    val contrast: Int = 0,
+    val saturation: Int = 0,
+    val warmth: Int = 0,
+    val sharpen: Int = 0,
+) {
+    val isNeutral: Boolean
+        get() = brightness == 0 && contrast == 0 && saturation == 0 &&
+            warmth == 0 && sharpen == 0
+
+    /** Clamps every field to the panel's -100..100 range. */
+    fun normalized(): ColorAdjust = ColorAdjust(
+        brightness.coerceIn(MIN_VALUE, MAX_VALUE),
+        contrast.coerceIn(MIN_VALUE, MAX_VALUE),
+        saturation.coerceIn(MIN_VALUE, MAX_VALUE),
+        warmth.coerceIn(MIN_VALUE, MAX_VALUE),
+        sharpen.coerceIn(MIN_VALUE, MAX_VALUE),
+    )
+
+    companion object {
+        const val MIN_VALUE = -100
+        const val MAX_VALUE = 100
+        val RANGE = MIN_VALUE.toFloat()..MAX_VALUE.toFloat()
+    }
+}
+
+/**
+ * The 比例 presets offered by the project tool row (issue #68). [ORIGINAL]
+ * restores the dimensions the project was created with; the others set a
+ * fixed frame that preview and export both read from `Project.width/height`.
+ */
+enum class ProjectAspect(val label: String, val frameWidth: Int, val frameHeight: Int) {
+    ORIGINAL("原始", 0, 0),
+    PORTRAIT_9_16("9:16", 1080, 1920),
+    LANDSCAPE_16_9("16:9", 1920, 1080),
+    SQUARE_1_1("1:1", 1080, 1080),
+    STANDARD_4_3("4:3", 1440, 1080),
+}
+
 /** One multitrack editing project. Times are milliseconds on the timeline. */
 data class Project(
     val id: String,
@@ -32,8 +77,16 @@ data class Project(
     val updatedAt: Long,
     val width: Int = 1080,
     val height: Int = 1920,
+    /** Dimensions the project started with; 比例 → 原始 restores these. */
+    val originalWidth: Int = width,
+    val originalHeight: Int = height,
     val fps: Int = 30,
     val tracks: List<Track> = emptyList(),
+    /**
+     * 调节 values (issue #68). Stored now, rendered by V2-3; never silently
+     * dropped from an old file.
+     */
+    val colorAdjust: ColorAdjust = ColorAdjust(),
     /** Last playhead position; restored when the project is reopened. */
     val playheadMs: Long = 0L,
     /** Persisted horizontal zoom of the timeline strip. */
@@ -67,6 +120,27 @@ data class Project(
      */
     val exportedAt: Long? = null,
 )
+
+/**
+ * Applies a 比例 preset (issue #68). 原始 restores the dimensions recorded at
+ * creation, the presets set a fixed frame. Stored transform offsets are
+ * normalised, so they survive the new frame.
+ */
+fun Project.withAspect(aspect: ProjectAspect): Project = when (aspect) {
+    ProjectAspect.ORIGINAL -> copy(
+        width = originalWidth.coerceAtLeast(2),
+        height = originalHeight.coerceAtLeast(2),
+    )
+    else -> copy(width = aspect.frameWidth, height = aspect.frameHeight)
+}
+
+/** The preset matching the current frame; 原始 when none does. */
+fun Project.currentAspect(): ProjectAspect =
+    ProjectAspect.entries.firstOrNull {
+        it != ProjectAspect.ORIGINAL &&
+            it.frameWidth == width &&
+            it.frameHeight == height
+    } ?: ProjectAspect.ORIGINAL
 
 enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
 
@@ -961,7 +1035,17 @@ object TimelineJson {
         root.put("updatedAt", project.updatedAt)
         root.put("width", project.width)
         root.put("height", project.height)
+        root.put("originalWidth", project.originalWidth)
+        root.put("originalHeight", project.originalHeight)
         root.put("fps", project.fps)
+        root.put("colorAdjust", JSONObject().apply {
+            val adjust = project.colorAdjust
+            put("brightness", adjust.brightness)
+            put("contrast", adjust.contrast)
+            put("saturation", adjust.saturation)
+            put("warmth", adjust.warmth)
+            put("sharpen", adjust.sharpen)
+        })
         root.put("playheadMs", project.playheadMs)
         root.put("zoomPxPerSec", project.zoomPxPerSec.toDouble())
         root.put("snapEnabled", project.snapEnabled)
@@ -1025,7 +1109,18 @@ object TimelineJson {
             updatedAt = root.optLong("updatedAt", 0L),
             width = root.optInt("width", 1080),
             height = root.optInt("height", 1920),
+            originalWidth = root.optInt("originalWidth", root.optInt("width", 1080)),
+            originalHeight = root.optInt("originalHeight", root.optInt("height", 1920)),
             fps = root.optInt("fps", 30),
+            colorAdjust = root.optJSONObject("colorAdjust")?.let { adjust ->
+                ColorAdjust(
+                    brightness = adjust.optInt("brightness", 0),
+                    contrast = adjust.optInt("contrast", 0),
+                    saturation = adjust.optInt("saturation", 0),
+                    warmth = adjust.optInt("warmth", 0),
+                    sharpen = adjust.optInt("sharpen", 0),
+                ).normalized()
+            } ?: ColorAdjust(),
             tracks = tracks,
             playheadMs = root.optLong("playheadMs", 0L).coerceAtLeast(0L),
             zoomPxPerSec = root.optDouble("zoomPxPerSec", DEFAULT_ZOOM_PX_PER_SEC.toDouble())

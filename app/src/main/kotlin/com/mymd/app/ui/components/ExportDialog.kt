@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.mymd.app.edit.ExportStage
 import com.mymd.app.ui.theme.Palette
 import kotlin.math.roundToInt
 
@@ -32,14 +33,25 @@ data class ExportState(
     val fraction: Float,
     val label: String,
     val error: String? = null,
+    /** Stage that failed or is running; shown as `阶段：编码中` (issue #47). */
+    val stage: ExportStage? = null,
+    /** Whether the partial file + prepared audio survive for a retry. */
+    val canRetry: Boolean = false,
+    /** Wall-clock time of the last completed stage, 0 when unknown. */
+    val lastCompletedAt: Long = 0L,
 )
 
 /**
  * Blocking export dialog: progress + cancel while running, the failure text
- * and a close button afterwards. Never dismissed by back or an outside tap.
+ * with the stage that broke and `从断点重试` afterwards (issue #47). Never
+ * dismissed by back or an outside tap.
  */
 @Composable
-fun ExportDialog(state: ExportState, onCancel: () -> Unit) {
+fun ExportDialog(
+    state: ExportState,
+    onCancel: () -> Unit,
+    onRetry: (() -> Unit)? = null,
+) {
     val fraction = state.fraction.coerceIn(0f, 1f)
     Dialog(
         onDismissRequest = { },
@@ -66,21 +78,51 @@ fun ExportDialog(state: ExportState, onCancel: () -> Unit) {
                 Spacer(Modifier.height(16.dp))
 
                 if (state.error != null) {
+                    if (state.stage != null) {
+                        Text(
+                            text = "失败阶段：${state.stage.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
                     Text(
                         text = state.error,
                         style = MaterialTheme.typography.bodyMedium,
                         color = Palette.Danger,
                     )
+                    if (state.canRetry) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "已保留已解码的音频和未完成的文件，可从断点重试；" +
+                                "视频会从第一帧重新编码。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                    }
                     Spacer(Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
                     ) {
+                        if (state.canRetry && onRetry != null) {
+                            TextButton(onClick = onRetry) {
+                                Text("从断点重试", color = Palette.Accent)
+                                }
+                        }
                         TextButton(onClick = onCancel) {
-                            Text("关闭", color = Palette.Accent)
+                            Text("关闭", color = Palette.Muted)
                         }
                     }
                 } else {
+                    if (state.stage != null) {
+                        Text(
+                            text = "阶段：${state.stage.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
                     LinearProgressIndicator(
                         progress = { fraction },
                         modifier = Modifier

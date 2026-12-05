@@ -141,6 +141,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.ExportStateStore
 import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.data.VaultStore
@@ -158,6 +159,8 @@ import com.mymd.app.edit.ExportCodec
 import com.mymd.app.edit.ExportEncoder
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
+import com.mymd.app.edit.ExportStage
+import com.mymd.app.edit.ExportState as PersistedExportState
 import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.TimelineExporter
@@ -388,6 +391,47 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             playback.seek(loaded.project, loaded.project.playheadMs)
             if (loaded.recovered) {
                 scope.launch { snackbarHostState.showSnackbar("已恢复上次编辑") }
+            }
+            // A failed run that left its partial file behind survives a
+            // process death (issue #47); offer `从断点重试` on reopening.
+            val persisted = withContext(Dispatchers.IO) {
+                ExportStateStore(store).load(loaded.project.id)
+            }
+            if (persisted != null && !ExportJobs.active) {
+                val stateStore = ExportStateStore(store)
+                val interrupted = if (persisted.error == null) {
+                    // No error means the process died mid-run: record the stage
+                    // it reached so the sheet can name it and offer a retry.
+                    stateStore.markFailed(
+                        persisted,
+                        persisted.stage,
+                        "导出被中断（应用进程结束），可从未完成的文件重试",
+                    ).also { state -> runCatching { stateStore.save(state) } }
+                } else {
+                    persisted
+                }
+                if (interrupted.canResume()) {
+                    export = ExportState(
+                        running = false,
+                        fraction = 0f,
+                        label = "",
+                        error = interrupted.error,
+                        stage = interrupted.failedStage ?: interrupted.stage,
+                        canRetry = true,
+                        lastCompletedAt = interrupted.lastCompletedAt,
+                    )
+                } else {
+                    // Nothing worth resuming (interrupted before muxing, or the
+                    // partial file is gone): drop the stale bookkeeping.
+                    withContext(Dispatchers.IO) {
+                        interrupted.outputPath.takeIf { it.isNotBlank() }
+                            ?.let { runCatching { File(it).delete() } }
+                        interrupted.audioPath?.let { path ->
+                            runCatching { File(path).deleteRecursively() }
+                        }
+                        stateStore.clear(loaded.project.id)
+                    }
+                }
             }
         }
     }
@@ -1020,7 +1064,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     LaunchedEffect(jobState, glExport) {
         if (!glExport) return@LaunchedEffect
         val job = jobState ?: return@LaunchedEffect
-        export = ExportState(running = job.running, fraction = job.fraction, label = job.label)
+        export = ExportState(
+            running = job.running,
+            fraction = job.fraction,
+            label = job.label,
+            stage = job.stage,
+        )
     }
     LaunchedEffect(jobOutcome, glExport) {
         if (!glExport) return@LaunchedEffect
@@ -1056,6 +1105,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 fraction = 0f,
                 label = "",
                 error = result.error ?: "导出失败，请重试",
+                stage = result.failedStage,
+                canRetry = result.resumable,
             )
         }
     }
@@ -1162,7 +1213,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
      * (issue #12b); the `兼容（ffmpeg）` encoder keeps the old single-pass path
      * for devices whose MediaCodec encoder cannot open a surface.
      */
-    fun startExport(settings: ExportSettings) {
+    fun startExport(settings: ExportSettings, resume: Boolean = false) {
         val current = project ?: return
         if (export?.running == true) return
         if (current.videoClips().isEmpty()) {
@@ -1197,8 +1248,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 }
             }
             glExport = true
-            export = ExportState(running = true, fraction = 0f, label = "正在导出")
-            ExportService.start(context, current.id, actual)
+            export = ExportState(running = true, fraction = 0f, label = "正在导出", stage = ExportStage.PREPARING)
+            ExportService.start(context, current.id, actual, resume = resume)
             return
         }
         export = ExportState(running = true, fraction = 0f, label = "正在导出")
@@ -2604,7 +2655,30 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     if (glExport) ExportService.cancel(context) else exporter.cancel()
                 } else {
                     export = null
+                    // Dropping a failed run's offer also drops its partial file
+                    // and prepared audio (issue #47).
+                    scope.launch(Dispatchers.IO) {
+                        val stateStore = ExportStateStore(store)
+                        stateStore.load(projectId)?.let { persisted ->
+                            runCatching { File(persisted.outputPath).delete() }
+                            persisted.audioPath?.let { path ->
+                                runCatching { File(path).deleteRecursively() }
+                            }
+                            stateStore.clear(projectId)
+                        }
+                    }
                 }
+            },
+            onRetry = if (state.canRetry) {
+                {
+                    export = null
+                    val current = project
+                    if (current != null) {
+                        startExport(current.exportSettings, resume = true)
+                    }
+                }
+            } else {
+                null
             },
         )
     }

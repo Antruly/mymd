@@ -3,6 +3,7 @@ package com.mymd.app.ui.editor
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import com.mymd.app.render.PictureViewport
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -78,6 +79,17 @@ fun pictureRect(container: Size, frameAspect: Float): PictureRect {
         height = height,
     )
 }
+
+/**
+ * Adapts the compositor's picture rectangle to the overlay coordinate system
+ * (issue #49). [PictureViewport] is in GL surface pixels; after
+ * [com.mymd.app.render.GlViewport.intoBox] it is in the same pixel space as
+ * [toScreen] and this conversion is exact, so drawing and hit-testing use the
+ * pixels the compositor actually rendered rather than a guess from the
+ * container size.
+ */
+fun PictureViewport.toPictureRect(): PictureRect =
+    PictureRect(left = left, top = top, width = width, height = height)
 
 /** Normalised picture coordinates (`0..1`) to container pixels. */
 fun toScreen(nx: Float, ny: Float, rect: PictureRect): Offset =

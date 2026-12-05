@@ -3,6 +3,9 @@ package com.mymd.app.ui.editor
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import com.mymd.app.render.GlGeometry
+import com.mymd.app.render.GlViewport
+import com.mymd.app.render.PictureViewport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -202,6 +205,52 @@ class OverlayGeometryTest {
         )
         assertEquals(24f, after.width * rect.width, eps)
         assertEquals(24f, after.height * rect.height, eps)
+    }
+
+    @Test
+    fun glPictureViewportRoundTripsThroughOverlayCoordinates() {
+        // A 9:16 project rendered into a 1080x2400 preview surface: the
+        // compositor letterboxes it, and the overlay must use that exact rect
+        // (issue #49), not the container's aspect fit of the frame.
+        val viewport = PictureViewport.fit(
+            viewportWidth = 1080,
+            viewportHeight = 2400,
+            contentWidth = 1080,
+            contentHeight = 1920,
+        )
+        val rect = viewport.toPictureRect()
+        assertEquals(0f, rect.left, eps)
+        assertEquals((2400f - 1920f) / 2f, rect.top, eps)
+        assertEquals(1080f, rect.width, eps)
+        assertEquals(1920f, rect.height, eps)
+
+        val points = listOf(
+            Offset(0f, 0f),
+            Offset(1f, 1f),
+            Offset(0.25f, 0.75f),
+            Offset(0.9f, 0.1f),
+        )
+        points.forEach { point ->
+            assertOffset(point, toNormalized(toScreen(point.x, point.y, rect), rect))
+        }
+        // Normalised corners land on the picture edges the compositor drew.
+        assertOffset(Offset(0f, 240f), toScreen(0f, 0f, rect))
+        assertOffset(Offset(1080f, 2160f), toScreen(1f, 1f, rect))
+
+        // The same rect survives a surface/overlay pixel mismatch (a rotation
+        // in flight): scaling into the overlay box keeps the mapping closed.
+        val scaled = GlViewport.intoBox(
+            GlGeometry(1080, 2400, viewport),
+            boxWidth = 540f,
+            boxHeight = 1200f,
+        ).toPictureRect()
+        assertEquals(0f, scaled.left, eps)
+        assertEquals(120f, scaled.top, eps)
+        assertEquals(540f, scaled.width, eps)
+        assertEquals(960f, scaled.height, eps)
+        points.forEach { point ->
+            assertOffset(point, toNormalized(toScreen(point.x, point.y, scaled), scaled))
+        }
     }
 
     private fun assertOffset(expected: Offset, actual: Offset) {

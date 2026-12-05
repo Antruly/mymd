@@ -128,6 +128,14 @@ class GlCompositor(private val output: Surface) {
     private var contentWidth = 0
     private var contentHeight = 0
 
+    /**
+     * Latest picture rectangle published for the Compose overlay layer
+     * (issue #49): the real letterboxed picture in surface pixels, computed
+     * from the viewport. Written on the GL thread, read on the main thread.
+     */
+    private val publishedGeometry = AtomicReference<GlGeometry?>(null)
+    private val geometryListener = AtomicReference<((GlGeometry) -> Unit)?>(null)
+
     /** Bitmaps backing uploaded textures, kept so a lost context can be rebuilt. */
     private val uploaded = LinkedHashMap<Int, Bitmap>()
     private var nextTextureId = 1
@@ -174,6 +182,7 @@ class GlCompositor(private val output: Surface) {
                 contentWidth = 0
                 contentHeight = 0
             }
+            publishPictureRect()
         }
     }
 
@@ -184,6 +193,46 @@ class GlCompositor(private val output: Surface) {
         viewportWidth = width
         viewportHeight = height
         GLES30.glViewport(0, 0, width, height)
+        publishPictureRect()
+    }
+
+    /**
+     * The picture rectangle the compositor currently draws at, in surface
+     * pixels (issue #49). The Compose overlay layer maps normalised overlay
+     * coordinates through exactly this rect, so the selection handles wrap the
+     * rendered pixels in portrait, landscape and any content aspect.
+     */
+    fun currentPictureRect(): PictureViewport =
+        publishedGeometry.get()?.picture ?: PictureViewport.EMPTY
+
+    /**
+     * Listens for viewport/content-size changes on the render thread (issue
+     * #49). Called once with the current geometry when registered and again
+     * after every change; the callback runs on the GL thread and must not
+     * touch views directly.
+     */
+    fun setGeometryListener(listener: ((GlGeometry) -> Unit)?) {
+        geometryListener.set(listener)
+        if (listener == null) return
+        handler.post {
+            publishedGeometry.get()?.let(listener)
+        }
+    }
+
+    /** Recomputes and publishes the geometry after a size change. */
+    private fun publishPictureRect() {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return
+        val geometry = GlGeometry(
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            // The drawn rect, with the half-pixel nudge the projection applies
+            // to every layer: the overlay must see the pixels that exist.
+            picture = GlViewport.drawnPictureRect(
+                viewportWidth, viewportHeight, contentWidth, contentHeight,
+            ),
+        )
+        publishedGeometry.set(geometry)
+        geometryListener.get()?.invoke(geometry)
     }
 
     /**
@@ -198,20 +247,12 @@ class GlCompositor(private val output: Surface) {
         val cw = if (contentWidth > 0) contentWidth else vw
         val ch = if (contentHeight > 0) contentHeight else vh
         if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return GlMatrix.identity()
-        // Fit the content aspect into the viewport; the smaller axis wins.
-        val contentAspect = cw.toFloat() / ch
-        val viewportAspect = vw.toFloat() / vh
-        val fitWidthPx: Float
-        val fitHeightPx: Float
-        if (contentAspect >= viewportAspect) {
-            fitWidthPx = vw.toFloat()
-            fitHeightPx = vw / contentAspect
-        } else {
-            fitWidthPx = vh * contentAspect
-            fitHeightPx = vh.toFloat()
-        }
-        val fitX = fitWidthPx / vw
-        val fitY = fitHeightPx / vh
+        // One source of truth with the overlay layer (issue #49): the fit is
+        // GlViewport's, so the published picture rect and the projected quad
+        // cannot diverge.
+        val picture = GlViewport.pictureRect(vw, vh, cw, ch)
+        val fitX = picture.width / vw
+        val fitY = picture.height / vh
         // The content rectangle is centred on the viewport. Nudge it (and every
         // layer with it) by the sub-pixel amount that puts the centre on a
         // pixel centre, not a pixel boundary: without this a layer centred at
@@ -462,6 +503,7 @@ class GlCompositor(private val output: Surface) {
             viewportWidth = querySurfaceWidth()
             viewportHeight = querySurfaceHeight()
             if (viewportWidth <= 0 || viewportHeight <= 0) return
+            publishPictureRect()
         }
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -677,6 +719,7 @@ class GlCompositor(private val output: Surface) {
             viewportHeight = querySurfaceHeight()
         }
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        publishPictureRect()
         // The old context's texture objects died with it; re-upload everything.
         uploaded.forEach { (id, bitmap) -> uploadTexture(id, bitmap) }
         externalTextures.values.forEach { attachExternal(it) }

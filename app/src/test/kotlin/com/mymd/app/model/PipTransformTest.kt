@@ -268,10 +268,39 @@ class PipTransformTest {
         assertEquals("V1", baseTrack.name)
         assertEquals(defaultPipTransform(), videos[0].clips.single().transform)
         assertEquals("v1", next.videoTrack()?.id)
-        // A third add joins V2; the two-track cap holds (SPEC §1.3).
+        // The automatic placement keeps using the existing PIP track; more
+        // tracks are created explicitly with addTrack (issue #52).
         val third = next.addVideoClip(clip("c"), newTrackId = "v3")
         assertEquals(2, third.tracks.count { it.kind == TrackKind.VIDEO })
         assertEquals(2, third.tracks.first { it.id == "v2" }.clips.size)
+    }
+
+    @Test
+    fun addTrackNamesWithinKindAndCompositesAboveItsSiblings() {
+        val base = Project(
+            id = "p", name = "p", createdAt = 0L, updatedAt = 0L,
+            tracks = listOf(
+                Track("v1", TrackKind.VIDEO, emptyList()),
+                Track("v2", TrackKind.VIDEO, emptyList()),
+                Track("t1", TrackKind.TEXT, emptyList()),
+                Track("a1", TrackKind.AUDIO, emptyList()),
+            ),
+        )
+        val next = base
+            .addTrack(TrackKind.VIDEO, "v3")
+            .addTrack(TrackKind.STICKER, "s1")
+            .addTrack(TrackKind.TEXT, "t2")
+        assertEquals(
+            listOf("v3", "v1", "v2", "t2", "t1", "a1", "s1"),
+            next.tracks.map { it.id },
+        )
+        // New tracks are named within their kind, never globally.
+        assertEquals("V3", next.tracks.first { it.id == "v3" }.name)
+        assertEquals("文字 2", next.tracks.first { it.id == "t2" }.name)
+        assertEquals("贴纸 1", next.tracks.first { it.id == "s1" }.name)
+        // Deleting V1 leaves V2; the next video track skips the used number.
+        val withoutV1 = next.copy(tracks = next.tracks.filterNot { it.id == "v1" })
+        assertEquals("V4", withoutV1.addTrack(TrackKind.VIDEO, "v4").tracks.first { it.id == "v4" }.name)
     }
 
     @Test

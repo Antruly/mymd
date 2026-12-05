@@ -19,6 +19,7 @@ import com.mymd.app.model.durationMs
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.estimatedTextWidth
 import com.mymd.app.model.overlayClipsInDrawOrder
+import com.mymd.app.model.pipVideoClipsInDrawOrder
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
 import com.mymd.app.model.videoClips
@@ -83,11 +84,24 @@ object TimelineExportPlan {
 
         // One input per sticker clip: the same PNG may appear twice, and a
         // filtergraph input pad can only be consumed once without a split.
+        // PIP video inputs sit between the base clips and the stickers, so the
+        // three input ranges keep a fixed order (issue #52).
+        val pipClips = project.pipVideoClipsInDrawOrder()
+        val pipInputs = LinkedHashMap<String, Int>()
+        pipClips.forEach { clip ->
+            require(clip.sourcePath.isNotBlank()) { "video clip ${clip.id} has no source" }
+            pipInputs[clip.id] = video.size + pipInputs.size
+            if (clip.sourcePath in imageSources) {
+                inputs += listOf("-loop", "1", "-t", seconds(clip.outMs - clip.inMs))
+            }
+            inputs += listOf("-i", clip.sourcePath)
+        }
+
         val stickerInputs = LinkedHashMap<String, Int>()
         stickerClips.forEach { clip ->
             val path = stickerImages[clip.id] ?: clip.stickerPath
             require(!path.isNullOrBlank()) { "sticker clip ${clip.id} has no image" }
-            stickerInputs[clip.id] = video.size + stickerInputs.size
+            stickerInputs[clip.id] = video.size + pipClips.size + stickerInputs.size
             inputs += listOf("-i", path)
         }
 
@@ -99,7 +113,7 @@ object TimelineExportPlan {
             .flatMap { it.clips }
             .filter { it.sourcePath.isNotBlank() && !it.muted }
             .sortedBy { it.timelineStartMs }
-        val audioInputBase = video.size + stickerClips.size
+        val audioInputBase = video.size + pipClips.size + stickerClips.size
         audioClips.forEach { clip ->
             val span = (clip.outMs - clip.inMs).coerceAtLeast(1L)
             inputs += listOf("-ss", seconds(clip.inMs), "-t", seconds(span))
@@ -168,6 +182,18 @@ object TimelineExportPlan {
         }
 
         var current = "vcat"
+        // PIP video tracks are composited before text/stickers so overlays sit
+        // on top of every picture layer, exactly like the GL preview (#52).
+        if (pipClips.isNotEmpty()) {
+            current = appendPipVideoLayers(
+                graph = graph,
+                project = project,
+                clips = pipClips,
+                clipInputs = pipInputs,
+                imageSources = imageSources,
+                startLabel = current,
+            )
+        }
         // Bottom-most track first, exactly the preview's draw order (issue #6).
         val overlays = project.overlayClipsInDrawOrder()
         overlays.forEachIndexed { index, clip ->
@@ -488,6 +514,84 @@ object TimelineExportPlan {
         val tailMs = project.durationMs()
         gap(cursor, tailMs)
         return out
+    }
+
+    /**
+     * Overlays every visible video track above the base one on the composed
+     * `[vcat]` picture, bottom-most layer first (issue #52). Each clip gets
+     * the same geometry as the GL preview: fit into the frame, then the clip's
+     * keyframe transform (scale about the centre, offsets in half-frame units,
+     * rotation, opacity). Audio of PIP clips is not mixed; only the base
+     * track's sound and the AUDIO tracks are (see the class comment).
+     *
+     * Returns the label of the last link in the chain.
+     */
+    private fun appendPipVideoLayers(
+        graph: StringBuilder,
+        project: Project,
+        clips: List<Clip>,
+        clipInputs: Map<String, Int>,
+        imageSources: Set<String>,
+        startLabel: String,
+    ): String {
+        var current = startLabel
+        clips.forEachIndexed { index, clip ->
+            val input = clipInputs[clip.id] ?: return@forEachIndexed
+            val speed = clip.speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+            val sourceSpan = (clip.outMs - clip.inMs).coerceAtLeast(1L)
+            val startMs = clip.timelineStartMs
+            val endMs = startMs + clip.durationMs()
+            val transform = clip.transform
+            val scale = transform.scale.coerceAtLeast(0.01f)
+            val rotation = transform.rotation
+            val alpha = transform.alpha.coerceIn(0f, 1f)
+            // Preview geometry: x in -1..1 of half-frame, +y up (GL), so the
+            // screen fraction inverts y.
+            val cx = 0.5f + transform.x
+            val cy = 0.5f - transform.y / 2f
+            val layer = "vpx$index"
+            graph.append("[$input:v]")
+            graph.append(
+                if (clip.sourcePath in imageSources) {
+                    "trim=0:${seconds(sourceSpan)},setpts=PTS-STARTPTS"
+                } else {
+                    "trim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)}," +
+                        "setpts=PTS-STARTPTS"
+                },
+            )
+            if (speed != 1f) graph.append(",setpts=${decimal(1f / speed)}*PTS")
+            // Place the picture at its timeline position; `enable` below keeps
+            // it off screen outside that window.
+            graph.append(",setpts=PTS+${seconds(startMs)}/TB")
+            // Letterbox fit into the project frame, then the clip transform's
+            // scale growth, matching RenderTimeline.layerMatrix.
+            graph.append(
+                ",scale=${project.width}:${project.height}" +
+                    ":force_original_aspect_ratio=decrease," +
+                    "scale=w=iw*${decimal(scale)}:h=ih*${decimal(scale)}:flags=bicubic",
+            )
+            if (rotation != 0f) {
+                val degrees = decimal(rotation)
+                val radius = "$degrees*PI/180"
+                graph.append(
+                    ",format=rgba,rotate=a=$radius:ow=rotw($radius):oh=roth($radius)" +
+                        ":fillcolor=none",
+                )
+            }
+            graph.append(",format=rgba,colorchannelmixer=aa=${decimal(alpha)}[$layer];")
+            graph.append("[$current][$layer]overlay=")
+            graph.append(
+                "x=(W*${decimal(cx)})-(overlay_w/2):" +
+                    "y=(H*${decimal(cy)})-(overlay_h/2):",
+            )
+            graph.append(
+                "enable=between(t\\,${seconds(startMs)}\\,${seconds(endMs)}):" +
+                    "eof_action=pass",
+            )
+            graph.append("[vp$index];")
+            current = "vp$index"
+        }
+        return current
     }
 
     /**

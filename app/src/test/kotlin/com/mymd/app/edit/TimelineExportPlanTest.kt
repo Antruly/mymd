@@ -5,6 +5,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
+import com.mymd.app.model.Transform
 import com.mymd.app.model.Transition
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -301,6 +302,47 @@ class TimelineExportPlanTest {
         assertTrue(filter.contains("[vcat][st0]overlay="))
         assertTrue(filter.contains("x=(W*0.5)"))
         assertTrue(filter.contains("y=(H*0.5)"))
+    }
+
+    @Test
+    fun everyPipVideoTrackIsOverlaidOnTheBaseChainInZOrder() {
+        val base = video("a", 0, 0, 2_000)
+        val mid = video("b", 0, 0, 2_000).copy(
+            transform = Transform(scale = 0.5f, x = -0.5f, y = 0f, rotation = 45f, alpha = 0.8f),
+        )
+        val top = video("c", 0, 0, 2_000).copy(
+            transform = Transform(scale = 0.25f, x = 0.4f, y = 0.4f),
+        )
+        val project = project(
+            listOf(
+                Track("v3", TrackKind.VIDEO, listOf(top)),
+                Track("v2", TrackKind.VIDEO, listOf(mid)),
+                Track("v1", TrackKind.VIDEO, listOf(base)),
+            ),
+        )
+        val args = TimelineExportPlan.build(project, "/out.mp4", emptyMap(), "")
+        val filter = filterOf(args)
+
+        // All three sources are inputs, and every PIP picture reaches the
+        // graph (issue #52). Input order is base then bottom-up PIP layers.
+        val inputA = args.indexOf("/videos/a.mp4")
+        val inputB = args.indexOf("/videos/b.mp4")
+        val inputC = args.indexOf("/videos/c.mp4")
+        assertTrue(inputA in 0 until inputB)
+        assertTrue(inputB in 0 until inputC)
+        // Bottom-most PIP layer (b) is composited first, then c on top.
+        val overlayB = filter.indexOf("[vcat][vpx0]overlay=")
+        val overlayC = filter.indexOf("[vp0][vpx1]overlay=")
+        assertTrue(overlayB >= 0)
+        assertTrue(overlayC > overlayB)
+        // Geometry follows the preview: y is inverted (-1..1, +y up), scale
+        // multiplies the fitted box and opacity becomes the alpha channel.
+        assertTrue(filter.contains("x=(W*0)-(overlay_w/2)"))
+        assertTrue(filter.contains("x=(W*0.9)-(overlay_w/2)"))
+        assertTrue(filter.contains("scale=w=iw*0.5"))
+        assertTrue(filter.contains("scale=w=iw*0.25"))
+        assertTrue(filter.contains("rotate=a=45*PI/180"))
+        assertTrue(filter.contains("colorchannelmixer=aa=0.8"))
     }
 
     @Test

@@ -3,7 +3,6 @@ package com.mymd.app
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -19,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.fragment.app.FragmentActivity
 import coil.ImageLoader
 import coil.decode.VideoFrameDecoder
 import com.mymd.app.data.AppDirs
@@ -50,7 +50,11 @@ import com.mymd.app.ui.theme.ThemeMode
 import com.mymd.app.ui.theme.ThemePrefs
 import com.mymd.app.ui.theme.resolveTheme
 
-class MainActivity : ComponentActivity() {
+/**
+ * `FragmentActivity` (not `ComponentActivity`) so the vault can host
+ * `androidx.biometric.BiometricPrompt`, whose constructors require one.
+ */
+class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

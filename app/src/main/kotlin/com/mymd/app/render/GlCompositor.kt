@@ -128,6 +128,12 @@ class GlCompositor(private val output: Surface) {
     private var contentWidth = 0
     private var contentHeight = 0
 
+    /** Preview zoom about the picture centre; 1 = fit (issue #69). */
+    private var previewZoom = 1f
+    /** Pan in viewport fractions, clamped so a zoomed picture covers the edge. */
+    private var previewPanX = 0f
+    private var previewPanY = 0f
+
     /**
      * Latest picture rectangle published for the Compose overlay layer
      * (issue #49): the real letterboxed picture in surface pixels, computed
@@ -186,6 +192,25 @@ class GlCompositor(private val output: Surface) {
         }
     }
 
+    /**
+     * Sets the preview picture transform without touching the export path:
+     * [zoom] 1..3 about the picture centre and [panX]/[panY] as fractions of
+     * the viewport, clamped so the picture still fills an axis it is larger
+     * than. Preview-only; the exporter has its own compositor instance.
+     */
+    fun setPreviewTransform(zoom: Float, panX: Float, panY: Float) {
+        if (stopped.get()) return
+        handler.post {
+            if (stopped.get()) return@post
+            val z = zoom.takeIf { it.isFinite() }?.coerceIn(1f, PREVIEW_MAX_ZOOM) ?: 1f
+            if (z == previewZoom && panX == previewPanX && panY == previewPanY) return@post
+            previewZoom = z
+            previewPanX = panX
+            previewPanY = panY
+            publishPictureRect()
+        }
+    }
+
     /** Applies a viewport size on the render thread without stretching. */
     private fun applyViewport(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
@@ -227,8 +252,14 @@ class GlCompositor(private val output: Surface) {
             viewportHeight = viewportHeight,
             // The drawn rect, with the half-pixel nudge the projection applies
             // to every layer: the overlay must see the pixels that exist.
-            picture = GlViewport.drawnPictureRect(
-                viewportWidth, viewportHeight, contentWidth, contentHeight,
+            picture = GlViewport.drawnPreviewRect(
+                viewportWidth,
+                viewportHeight,
+                contentWidth,
+                contentHeight,
+                previewZoom,
+                previewPanX,
+                previewPanY,
             ),
         )
         publishedGeometry.set(geometry)
@@ -249,10 +280,22 @@ class GlCompositor(private val output: Surface) {
         if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return GlMatrix.identity()
         // One source of truth with the overlay layer (issue #49): the fit is
         // GlViewport's, so the published picture rect and the projected quad
-        // cannot diverge.
-        val picture = GlViewport.pictureRect(vw, vh, cw, ch)
+        // cannot diverge. The preview zoom/pan (issue #69) scales and shifts
+        // that same rect; export never sets it.
+        val fit = GlViewport.pictureRect(vw, vh, cw, ch)
+        val picture = GlViewport.previewPictureRect(
+            vw,
+            vh,
+            cw,
+            ch,
+            previewZoom,
+            previewPanX,
+            previewPanY,
+        )
         val fitX = picture.width / vw
         val fitY = picture.height / vh
+        val centreShiftX = (picture.left + picture.width / 2f - vw / 2f) * 2f / vw
+        val centreShiftY = (picture.top + picture.height / 2f - vh / 2f) * 2f / vh
         // The content rectangle is centred on the viewport. Nudge it (and every
         // layer with it) by the sub-pixel amount that puts the centre on a
         // pixel centre, not a pixel boundary: without this a layer centred at
@@ -264,7 +307,7 @@ class GlCompositor(private val output: Surface) {
             fitX, 0f, 0f, 0f,
             0f, fitY, 0f, 0f,
             0f, 0f, 1f, 0f,
-            shiftX, shiftY, 0f, 1f,
+            shiftX + centreShiftX, shiftY + centreShiftY, 0f, 1f,
         )
     }
 

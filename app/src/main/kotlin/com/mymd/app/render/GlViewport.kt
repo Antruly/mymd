@@ -2,6 +2,9 @@ package com.mymd.app.render
 
 import kotlin.math.floor
 
+/** Largest preview pinch zoom (issue #69): fit = 1, zoomed in = 3. */
+const val PREVIEW_MAX_ZOOM = 3f
+
 /**
  * The letterboxed **picture** rectangle inside the GL output surface, in
  * surface pixels (issue #49).
@@ -132,6 +135,86 @@ object GlViewport {
             left = picture.left + nudge(viewportWidth),
             top = picture.top + nudge(viewportHeight),
         )
+    }
+
+    /**
+     * The picture rect after the preview's two-finger zoom (issue #69).
+     * [zoom] is clamped to 1..3 (`fit` .. `3x`), [panX]/[panY] are fractions of
+     * the viewport and are clamped so a zoomed picture can never expose a gap
+     * at the frame edge. At zoom 1 the result equals [pictureRect] (pan is
+     * ignored), so the overlay mapping is unchanged until the user zooms.
+     */
+    fun previewPictureRect(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        contentWidth: Int,
+        contentHeight: Int,
+        zoom: Float,
+        panX: Float = 0f,
+        panY: Float = 0f,
+    ): PictureViewport {
+        val base = pictureRect(viewportWidth, viewportHeight, contentWidth, contentHeight)
+        if (base.isEmpty) return base
+        val z = zoom.takeIf { it.isFinite() }?.coerceIn(1f, 3f) ?: 1f
+        if (z == 1f) return base
+        val clamped = clampPreviewPan(panX, panY, z, base, viewportWidth, viewportHeight)
+        val width = base.width * z
+        val height = base.height * z
+        val centreX = viewportWidth / 2f + clamped.first * viewportWidth
+        val centreY = viewportHeight / 2f + clamped.second * viewportHeight
+        return PictureViewport(
+            left = centreX - width / 2f,
+            top = centreY - height / 2f,
+            width = width,
+            height = height,
+        )
+    }
+
+    /**
+     * The zoomed picture rect the compositor actually draws, with the same
+     * half-pixel [nudge] as [drawnPictureRect]. Overlays map through this rect
+     * while the preview is pinched in (issue #69), and at zoom 1 it equals
+     * [drawnPictureRect].
+     */
+    fun drawnPreviewRect(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        contentWidth: Int,
+        contentHeight: Int,
+        zoom: Float,
+        panX: Float = 0f,
+        panY: Float = 0f,
+    ): PictureViewport {
+        val picture = previewPictureRect(
+            viewportWidth, viewportHeight, contentWidth, contentHeight, zoom, panX, panY,
+        )
+        if (picture.isEmpty) return picture
+        return picture.copy(
+            left = picture.left + nudge(viewportWidth),
+            top = picture.top + nudge(viewportHeight),
+        )
+    }
+
+    /**
+     * Clamps a viewport-fraction pan so the zoomed picture always covers the
+     * viewport on an axis where it is larger than the viewport. An axis whose
+     * picture is still narrower than the viewport keeps the picture centred
+     * (pan 0), matching the letterbox look at low zoom.
+     */
+    fun clampPreviewPan(
+        panX: Float,
+        panY: Float,
+        zoom: Float,
+        base: PictureViewport,
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ): Pair<Float, Float> {
+        val z = zoom.coerceIn(1f, 3f)
+        val maxX = ((base.width * z - viewportWidth) / 2f)
+            .coerceAtLeast(0f) / viewportWidth.coerceAtLeast(1)
+        val maxY = ((base.height * z - viewportHeight) / 2f)
+            .coerceAtLeast(0f) / viewportHeight.coerceAtLeast(1)
+        return panX.coerceIn(-maxX, maxX) to panY.coerceIn(-maxY, maxY)
     }
 
     /**

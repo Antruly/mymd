@@ -22,6 +22,15 @@ data class SnapResult(val timeMs: Long, val kind: SnapKind)
  */
 object SnapEngine {
 
+    /** Short Chinese label for the snap indicator (issue #69). */
+    fun label(kind: SnapKind): String = when (kind) {
+        SnapKind.PLAYHEAD -> "播放头"
+        SnapKind.CLIP_EDGE -> "边缘"
+        SnapKind.WHOLE_SECOND -> "整秒"
+        SnapKind.BEAT -> "节拍"
+    }
+
+
     /** [thresholdPx] at [pxPerSec] converted to milliseconds. */
     fun thresholdMs(thresholdPx: Float, pxPerSec: Float): Long =
         (thresholdPx / pxPerSec.coerceAtLeast(1f) * 1000f).toLong().coerceAtLeast(1L)

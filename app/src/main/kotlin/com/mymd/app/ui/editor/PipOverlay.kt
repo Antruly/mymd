@@ -172,7 +172,7 @@ fun PipOverlayLayer(
     }
 }
 
-private enum class PipDragMode { MOVE, SCALE, ROTATE }
+private enum class PipDragMode { MOVE, SCALE, SCALE_X, SCALE_Y, ROTATE }
 
 /**
  * Direct manipulation layer over the selected PIP clip (issue #11).
@@ -194,12 +194,14 @@ fun PipGestureLayer(
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
     onGuides: (PipSnap?) -> Unit,
+    /** Live-value chip while a gesture runs; null clears it (issue #69). */
+    onReadout: (String?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (clip == null || frameSize.width <= 0 || frameSize.height <= 0) return
     val density = LocalDensity.current
     val slopPx = with(density) { BODY_DRAG_SLOP_DP.dp.toPx() }
-    val handleRadiusPx = with(density) { HANDLE_HIT_DP.dp.toPx() / 2f }
+    val handleRadiusPx = HANDLE_HIT_RADIUS_DP * density.density
     val rotateOffsetPx = with(density) { ROTATE_OFFSET_DP.dp.toPx() }
     val marginPx = rotateOffsetPx + handleRadiusPx
     val clipState by rememberUpdatedState(clip)
@@ -266,12 +268,14 @@ fun PipGestureLayer(
                         box = normalizedBox(start),
                         rotationDeg = pipScreenRotation(start.rotation),
                         densityPx = density.density,
+                        handles = OverlayHandle.ALL,
                     )
                     return when (hit) {
-                        is OverlayHit.Handle -> if (hit.handle == OverlayHandle.ROTATION) {
-                            PipDragMode.ROTATE
-                        } else {
-                            PipDragMode.SCALE
+                        is OverlayHit.Handle -> when (hit.handle) {
+                            OverlayHandle.ROTATION -> PipDragMode.ROTATE
+                            OverlayHandle.TOP, OverlayHandle.BOTTOM -> PipDragMode.SCALE_Y
+                            OverlayHandle.LEFT, OverlayHandle.RIGHT -> PipDragMode.SCALE_X
+                            else -> PipDragMode.SCALE
                         }
                         OverlayHit.Body -> PipDragMode.MOVE
                         OverlayHit.None -> null
@@ -432,6 +436,30 @@ fun PipGestureLayer(
                                         ),
                                     )
                                 }
+                                PipDragMode.SCALE_X -> {
+                                    // Edge midpoints (issue #69). A PIP box is
+                                    // frame-shaped, so the horizontal ratio
+                                    // drives the uniform scale; the box stays
+                                    // proportional instead of stretching.
+                                    val distance = abs(point.x - startCenter.x)
+                                    val start = abs(downPoint.x - startCenter.x)
+                                        .coerceAtLeast(1f)
+                                    local.copy(
+                                        scale = clampPipScale(
+                                            startTransform.scale * (distance / start),
+                                        ),
+                                    )
+                                }
+                                PipDragMode.SCALE_Y -> {
+                                    val distance = abs(point.y - startCenter.y)
+                                    val start = abs(downPoint.y - startCenter.y)
+                                        .coerceAtLeast(1f)
+                                    local.copy(
+                                        scale = clampPipScale(
+                                            startTransform.scale * (distance / start),
+                                        ),
+                                    )
+                                }
                                 PipDragMode.ROTATE -> {
                                     val current = atan2(
                                         (point.y - startCenter.y).toDouble(),
@@ -450,6 +478,26 @@ fun PipGestureLayer(
                             }
                         }
                         onLiveChange(startClip.copy(transform = local))
+                        val ratio = if (startTransform.scale != 0f) {
+                            local.scale / startTransform.scale
+                        } else {
+                            1f
+                        }
+                        onReadout(
+                            when (activeMode) {
+                                PipDragMode.MOVE -> moveReadout(
+                                    (local.x - startTransform.x) / 2f,
+                                    -(local.y - startTransform.y) / 2f,
+                                )
+                                PipDragMode.SCALE,
+                                PipDragMode.SCALE_X,
+                                PipDragMode.SCALE_Y,
+                                -> scaleReadout(ratio)
+                                PipDragMode.ROTATE -> rotationReadout(
+                                    pipScreenRotation(local.rotation),
+                                )
+                            },
+                        )
                         prevCentroid = centroid
                         prevSpan = span
                         prevAngle = angle
@@ -457,6 +505,7 @@ fun PipGestureLayer(
                     }
                     if (started) {
                         onGuides(null)
+                        onReadout(null)
                         onEditEnd()
                     }
                     dragOrigin = null

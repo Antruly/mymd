@@ -23,8 +23,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -41,9 +43,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -73,8 +78,10 @@ import com.mymd.app.model.overlayClipsInDrawOrderAt
 import com.mymd.app.model.pipClipAt
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
+import com.mymd.app.model.videoClipAt
 import com.mymd.app.model.videoTransitionAt
 import com.mymd.app.render.GlGeometry
+import com.mymd.app.render.PREVIEW_MAX_ZOOM
 import com.mymd.app.render.GlPreviewView
 import com.mymd.app.render.GlViewport
 import com.mymd.app.render.RenderTimeline
@@ -82,13 +89,17 @@ import com.mymd.app.render.TransitionBlend
 import com.mymd.app.ui.components.TextFrame
 import com.mymd.app.ui.components.a11yNode
 import com.mymd.app.ui.components.drawOverlaySelection
+import com.mymd.app.ui.components.drawReadoutChip
+import com.mymd.app.ui.components.drawSnapLine
 import com.mymd.app.ui.components.drawStickerClip
 import com.mymd.app.ui.components.drawTextOverlay
 import com.mymd.app.ui.components.textFrameOf
 import com.mymd.app.ui.theme.Palette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
@@ -100,7 +111,7 @@ import kotlin.math.roundToLong
 /** Placeholder shown for a text clip whose content is empty (never exported). */
 private const val TEXT_PLACEHOLDER = "双击编辑文字"
 
-private enum class OverlayDragMode { MOVE, SCALE, ROTATE }
+private enum class OverlayDragMode { MOVE, SCALE, SCALE_X, SCALE_Y, ROTATE }
 
 /** One drag on a selected text or sticker overlay. */
 private data class OverlayDrag(
@@ -290,13 +301,50 @@ fun TimelinePreview(
     LaunchedEffect(selectedTextClipId) { selectedHandle = null }
     // PIP guide lines while a drag is snapped to a frame edge or centre.
     var pipGuide by remember { mutableStateOf<PipSnap?>(null) }
+    // Issue #69: floating value chip, frame snap line and preview pinch zoom.
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    var readout by remember { mutableStateOf<OverlayReadout?>(null) }
+    var readoutJob by remember { mutableStateOf<Job?>(null) }
+    var pipReadout by remember { mutableStateOf<OverlayReadout?>(null) }
+    var pipReadoutJob by remember { mutableStateOf<Job?>(null) }
+    var frameSnap by remember { mutableStateOf<PreviewSnap?>(null) }
+    val zoomState = remember { mutableFloatStateOf(1f) }
+    val panXState = remember { mutableFloatStateOf(0f) }
+    val panYState = remember { mutableFloatStateOf(0f) }
+
+    // Issue #69: a zoomed preview returns to fit when the playhead leaves the
+    // clip it was zoomed on, or when the selection changes.
+    val previewClipId = project.videoClipAt(playhead)?.id
+    LaunchedEffect(previewClipId, selectedTextClipId) {
+        zoomState.floatValue = 1f
+        panXState.floatValue = 0f
+        panYState.floatValue = 0f
+    }
+
+    fun showReadout(text: String, box: Rect?, source: Int = 0) {
+        val target = box ?: return
+        val job = if (source == 1) pipReadoutJob else readoutJob
+        job?.cancel()
+        val chip = OverlayReadout(text, target)
+        if (source == 1) pipReadout = chip else readout = chip
+    }
+
+    fun clearReadoutSoon(source: Int = 0) {
+        val job = if (source == 1) pipReadoutJob else readoutJob
+        job?.cancel()
+        val next = scope.launch {
+            delay(600L)
+            if (source == 1) pipReadout = null else readout = null
+        }
+        if (source == 1) pipReadoutJob = next else readoutJob = next
+    }
 
     val densityPx = density.density
-    val handleVisualRadiusPx = HANDLE_VISUAL_DP * densityPx / 2f
     val bodySlopPx = BODY_DRAG_SLOP_DP * densityPx
-    // Room around the picture for the 8 dp outset handles and their 48 dp
-    // hit targets, drawn on a canvas that is not clipped to the picture.
-    val handleMarginDp = (HANDLE_HIT_DP / 2f + HANDLE_OUTSET_DP + 4f).dp
+    // Room around the picture for the 6 dp outset handles and their 32 dp
+    // hit radius, drawn on a canvas that is not clipped to the picture.
+    val handleMarginDp = (HANDLE_HIT_RADIUS_DP + HANDLE_OUTSET_DP + 4f).dp
     val handleMarginPx = with(density) { handleMarginDp.toPx() }
     // Overlay drags snap to the picture's centre lines and edges (issue #6).
     val overlaySnapPx = with(density) { 8.dp.toPx() }
@@ -367,9 +415,19 @@ fun TimelinePreview(
         )
     }
 
+    /** Text and stickers scale uniformly, so they get corners + rotation only. */
+    fun handlesOf(clip: Clip): Set<OverlayHandle> = OverlayHandle.CORNERS_AND_ROTATION
+
     fun overlayHit(position: Offset, clip: Clip): OverlayHit {
         val box = boxOf(clip) ?: return OverlayHit.None
-        return hitTest(position, picture(), box, clip.transform.rotation, densityPx)
+        return hitTest(
+            position,
+            picture(),
+            box,
+            clip.transform.rotation,
+            densityPx,
+            handlesOf(clip),
+        )
     }
 
     fun hitOverlay(position: Offset): Clip? {
@@ -415,16 +473,30 @@ fun TimelinePreview(
         val containerSizePx = with(density) {
             Size(containerWidth.toPx(), containerHeight.toPx())
         }
+        val zoomNow = zoomState.floatValue
+        val panXNow = panXState.floatValue
+        val panYNow = panYState.floatValue
         // Issue #49: the GL compositor renders the project into a letterboxed
         // picture inside its surface, so only it knows where the picture
         // really is. Overlays map through exactly that rect. Before the first
         // geometry arrives — and for the ExoPlayer backend, which letterboxes
         // the video inside its own view — the project-aspect fit of the
-        // container is the fallback.
+        // container is the fallback, with the preview zoom applied (issue #69).
         var glGeometry by remember { mutableStateOf<GlGeometry?>(null) }
         LaunchedEffect(useGl) { if (!useGl) glGeometry = null }
-        val fallbackPicture = pictureRect(containerSizePx, aspect)
-        val glPicture = remember(useGl, glGeometry, containerSizePx) {
+        val fallbackPicture = remember(containerSizePx, aspect, zoomNow, panXNow, panYNow) {
+            GlViewport.previewPictureRect(
+                containerSizePx.width.roundToInt(),
+                containerSizePx.height.roundToInt(),
+                project.width,
+                project.height,
+                zoomNow,
+                panXNow,
+                panYNow,
+            ).toPictureRect().takeUnless { it.width <= 0f || it.height <= 0f }
+                ?: pictureRect(containerSizePx, aspect)
+        }
+        val glPicture = remember(useGl, glGeometry, containerSizePx, zoomNow, panXNow, panYNow) {
             if (!useGl) {
                 null
             } else {
@@ -447,8 +519,19 @@ fun TimelinePreview(
 
         // The rendering surface fills the whole preview; the compositor (GL)
         // or the player's RESIZE_MODE_FIT (ExoPlayer) puts black bars around
-        // the picture itself.
-        Box(Modifier.fillMaxSize()) {
+        // the picture itself. The ExoPlayer fallback cannot zoom its decoded
+        // picture itself, so the same preview transform is applied here as a
+        // graphics layer (issue #69); handles follow through pictureBox.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = if (useGl) 1f else zoomNow
+                    scaleY = if (useGl) 1f else zoomNow
+                    translationX = if (useGl) 0f else panXNow * size.width
+                    translationY = if (useGl) 0f else panYNow * size.height
+                },
+        ) {
             if (useGl) {
                 AndroidView(
                     factory = { ctx ->
@@ -492,6 +575,9 @@ fun TimelinePreview(
                         view.playing = playback.playing
                         view.proxyProjectDir = latestProxyDir
                         view.proxyEnabled = latestProxyEnabled
+                        view.previewZoom = zoomNow
+                        view.previewPanX = panXNow
+                        view.previewPanY = panYNow
                     },
                     onRelease = { view ->
                         view.onGeometry = null
@@ -753,7 +839,16 @@ fun TimelinePreview(
                             },
                             onDoubleTap = { position ->
                                 val hit = hitOverlay(position)
-                                if (hit != null && hit.text != null) startEditing(hit)
+                                if (hit != null && hit.text != null) {
+                                    startEditing(hit)
+                                } else if (hit == null) {
+                                    // Double tap on empty canvas toggles
+                                    // fit / 2x preview zoom (issue #69).
+                                    val next = if (zoomState.floatValue > 1f) 1f else 2f
+                                    zoomState.floatValue = next
+                                    panXState.floatValue = 0f
+                                    panYState.floatValue = 0f
+                                }
                             },
                         )
                     }
@@ -780,7 +875,82 @@ fun TimelinePreview(
                                     hit = overlayHit(down.position, startClip!!)
                                 }
                             }
-                            val clip = startClip ?: return@awaitEachGesture
+                            val clip = startClip
+                            if (clip == null) {
+                                // Issue #69: empty canvas. Two fingers pinch the
+                                // preview picture 1–3×; one finger pans it while
+                                // zoomed in. At fit a single finger is left alone
+                                // so the tap detector can deselect.
+                                val baseZoom = zoomState.floatValue
+                                var pinchSeen = false
+                                var pinchSpan = 1f
+                                var lastCentroid = down.position
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
+                                    if (pressed.size >= 2) {
+                                        val points = pressed.map { it.position }
+                                        val centroid = points.reduce { a, b -> a + b } /
+                                            points.size.toFloat()
+                                        val span = hypot(
+                                            (points[0].x - points[1].x).toDouble(),
+                                            (points[0].y - points[1].y).toDouble(),
+                                        ).toFloat().coerceAtLeast(1f)
+                                        if (!pinchSeen) {
+                                            pinchSeen = true
+                                            pinchSpan = span
+                                            lastCentroid = centroid
+                                        }
+                                        val ratio = (span / pinchSpan)
+                                            .takeIf { it.isFinite() } ?: 1f
+                                        zoomState.floatValue =
+                                            (baseZoom * ratio).coerceIn(1f, PREVIEW_MAX_ZOOM)
+                                        if (zoomState.floatValue > 1f) {
+                                            panXState.floatValue +=
+                                                (centroid.x - lastCentroid.x) / containerSizePx.width
+                                            panYState.floatValue +=
+                                                (centroid.y - lastCentroid.y) / containerSizePx.height
+                                        } else {
+                                            panXState.floatValue = 0f
+                                            panYState.floatValue = 0f
+                                        }
+                                        lastCentroid = centroid
+                                        event.changes.forEach { if (it.pressed) it.consume() }
+                                        continue
+                                    }
+                                    if (pinchSeen) break
+                                    if (zoomState.floatValue <= 1f) break
+                                    val point = pressed.first().position
+                                    val travelled = hypot(
+                                        (point.x - down.position.x).toDouble(),
+                                        (point.y - down.position.y).toDouble(),
+                                    ).toFloat()
+                                    if (travelled <= bodySlopPx) continue
+                                    panXState.floatValue +=
+                                        (point.x - down.position.x) / containerSizePx.width
+                                    panYState.floatValue +=
+                                        (point.y - down.position.y) / containerSizePx.height
+                                    event.changes.forEach { if (it.pressed) it.consume() }
+                                }
+                                val base = GlViewport.pictureRect(
+                                    containerSizePx.width.roundToInt(),
+                                    containerSizePx.height.roundToInt(),
+                                    projectState.width,
+                                    projectState.height,
+                                )
+                                val clamped = GlViewport.clampPreviewPan(
+                                    panXState.floatValue,
+                                    panYState.floatValue,
+                                    zoomState.floatValue,
+                                    base,
+                                    containerSizePx.width.roundToInt(),
+                                    containerSizePx.height.roundToInt(),
+                                )
+                                panXState.floatValue = clamped.first
+                                panYState.floatValue = clamped.second
+                                return@awaitEachGesture
+                            }
                             val box = boxOf(clip) ?: return@awaitEachGesture
                             val centerPx = toScreen(box.center.x, box.center.y, picture)
                             val startDistance = hypot(
@@ -792,10 +962,14 @@ fun TimelinePreview(
                                 (down.position.x - centerPx.x).toDouble(),
                             ).toFloat()
                             val handle = (hit as? OverlayHit.Handle)?.handle
-                            val mode = when (handle) {
-                                OverlayHandle.ROTATION -> OverlayDragMode.ROTATE
-                                null -> OverlayDragMode.MOVE
-                                else -> OverlayDragMode.SCALE
+                            val mode = when {
+                                handle == OverlayHandle.ROTATION -> OverlayDragMode.ROTATE
+                                handle == OverlayHandle.TOP ||
+                                    handle == OverlayHandle.BOTTOM -> OverlayDragMode.SCALE_Y
+                                handle == OverlayHandle.LEFT ||
+                                    handle == OverlayHandle.RIGHT -> OverlayDragMode.SCALE_X
+                                handle != null -> OverlayDragMode.SCALE
+                                else -> OverlayDragMode.MOVE
                             }
                             // A tap that lands on a handle selects it without
                             // moving the overlay; only travel starts an edit.
@@ -803,7 +977,7 @@ fun TimelinePreview(
                             latestOnSelect(clip.id)
                             var active = false
                             var pinchSeen = false
-                            var pinchBase = clip
+                            var pinchBase: Clip = clip
                             var pinchSpan = 1f
                             var pinchAngle = 0f
                             var pinchCentroid = Offset.Zero
@@ -867,6 +1041,14 @@ fun TimelinePreview(
                                         ),
                                     )
                                     latestLive(next)
+                                    showReadout(
+                                        if (baseText != null) {
+                                            scaleReadout(zoom)
+                                        } else {
+                                            scaleReadout(next.transform.scale / pinchBase.transform.scale)
+                                        },
+                                        boxOf(next),
+                                    )
                                     event.changes.forEach { if (it.pressed) it.consume() }
                                     continue
                                 }
@@ -884,57 +1066,81 @@ fun TimelinePreview(
                                     active = true
                                     latestEditStart()
                                 }
-                                val next = when (mode) {
+                                var next: Clip = clip
+                                var readoutText = ""
+                                when (mode) {
                                     OverlayDragMode.MOVE -> {
                                         var cx = (centerPx.x + (point.x - down.position.x))
                                             .coerceIn(0f, picture.width)
                                         var cy = (centerPx.y + (point.y - down.position.y))
                                             .coerceIn(0f, picture.height)
-                                        fun snap(
-                                            value: Float,
-                                            half: Float,
-                                            extent: Float,
-                                        ): Float {
-                                            val target = listOf(extent / 2f, half, extent - half)
-                                                .minByOrNull { abs(value - it) }
-                                            return if (target != null &&
-                                                abs(value - target) <= overlaySnapPx
-                                            ) {
-                                                target
-                                            } else {
-                                                value
+                                        val halfWidth = box.width * picture.width / 2f
+                                        val halfHeight = box.height * picture.height / 2f
+                                        val snapX = snapAxisToFrame(
+                                            cx, halfWidth, picture.width, overlaySnapPx,
+                                        )
+                                        val snapY = snapAxisToFrame(
+                                            cy, halfHeight, picture.height, overlaySnapPx,
+                                        )
+                                        if (snapX != null) cx = snapX.axis.value
+                                        if (snapY != null) cy = snapY.axis.value
+                                        if (snapX != null || snapY != null) {
+                                            if (frameSnap == null) {
+                                                haptics.performHapticFeedback(
+                                                    HapticFeedbackType.TextHandleMove,
+                                                )
                                             }
+                                            frameSnap = PreviewSnap(snapX, snapY)
+                                        } else {
+                                            frameSnap = null
                                         }
-                                        cx = snap(cx, box.width * picture.width / 2f, picture.width)
-                                        cy = snap(cy, box.height * picture.height / 2f, picture.height)
-                                        clip.copy(
+                                        readoutText = moveReadout(
+                                            (cx - centerPx.x) / picture.width,
+                                            (cy - centerPx.y) / picture.height,
+                                        )
+                                        next = clip.copy(
                                             transform = clip.transform.copy(
                                                 x = cx / picture.width - 0.5f,
                                                 y = cy / picture.height - 0.5f,
                                             ),
                                         )
                                     }
-                                    OverlayDragMode.SCALE -> {
-                                        val distance = hypot(
-                                            (point.x - centerPx.x).toDouble(),
-                                            (point.y - centerPx.y).toDouble(),
-                                        ).toFloat()
-                                        val ratio = distance / startDistance
+                                    OverlayDragMode.SCALE,
+                                    OverlayDragMode.SCALE_X,
+                                    OverlayDragMode.SCALE_Y,
+                                    -> {
+                                        val ratio = when (mode) {
+                                            OverlayDragMode.SCALE_X -> {
+                                                abs(point.x - centerPx.x) /
+                                                    abs(down.position.x - centerPx.x)
+                                                        .coerceAtLeast(1f)
+                                            }
+                                            OverlayDragMode.SCALE_Y -> {
+                                                abs(point.y - centerPx.y) /
+                                                    abs(down.position.y - centerPx.y)
+                                                        .coerceAtLeast(1f)
+                                            }
+                                            else -> hypot(
+                                                (point.x - centerPx.x).toDouble(),
+                                                (point.y - centerPx.y).toDouble(),
+                                            ).toFloat() / startDistance
+                                        }.takeIf { it.isFinite() } ?: 1f
                                         if (clip.text != null) {
-                                            clip.copy(
+                                            next = clip.copy(
                                                 text = clip.text.copy(
                                                     sizePx = (clip.text.sizePx * ratio)
                                                         .roundToInt().coerceIn(12, 120),
                                                 ),
                                             )
                                         } else {
-                                            clip.copy(
+                                            next = clip.copy(
                                                 transform = clip.transform.copy(
                                                     scale = (clip.transform.scale * ratio)
                                                         .coerceIn(MIN_STICKER_SCALE, MAX_STICKER_SCALE),
                                                 ),
                                             )
                                         }
+                                        readoutText = scaleReadout(ratio)
                                     }
                                     OverlayDragMode.ROTATE -> {
                                         val angle = atan2(
@@ -943,17 +1149,23 @@ fun TimelinePreview(
                                         ).toFloat()
                                         val degrees = clip.transform.rotation +
                                             Math.toDegrees((angle - startAngle).toDouble()).toFloat()
-                                        clip.copy(
+                                        next = clip.copy(
                                             transform = clip.transform.copy(
                                                 rotation = normalizeDegrees(degrees),
                                             ),
                                         )
+                                        readoutText = rotationReadout(next.transform.rotation)
                                     }
                                 }
                                 latestLive(next)
+                                showReadout(readoutText, boxOf(next))
                                 event.changes.forEach { if (it.pressed) it.consume() }
                             }
-                            if (active) latestEditEnd()
+                            frameSnap = null
+                            if (active) {
+                                latestEditEnd()
+                                clearReadoutSoon()
+                            }
                         }
                     }            ) {
                 if (size.width <= 0f || size.height <= 0f) return@ComposeCanvas
@@ -967,6 +1179,7 @@ fun TimelinePreview(
                         accent = Palette.Accent,
                         densityPx = densityPx,
                         selectedHandle = selectedHandle,
+                        handles = handlesOf(selected),
                     )
                 }
                 val pipLayout = pipClip?.let {
@@ -987,6 +1200,42 @@ fun TimelinePreview(
                         rotationDeg = pipLayout.rotation,
                         accent = Palette.Accent2,
                         densityPx = densityPx,
+                        handles = OverlayHandle.ALL,
+                    )
+                }
+                // Issue #69: the frame snap guides and the floating value chip.
+                frameSnap?.let { snap ->
+                    val rect = picture()
+                    snap.x?.let { axis ->
+                        drawSnapLine(
+                            xPx = rect.left + axis.axis.guide * rect.width,
+                            yPx = null,
+                            label = axis.label.text,
+                            densityPx = densityPx,
+                        )
+                    }
+                    snap.y?.let { axis ->
+                        drawSnapLine(
+                            xPx = null,
+                            yPx = rect.top + axis.axis.guide * rect.height,
+                            label = axis.label.text,
+                            densityPx = densityPx,
+                        )
+                    }
+                }
+                readout?.let { chip ->
+                    drawReadoutChip(
+                        text = chip.text,
+                        anchor = toScreen(chip.box.center.x, chip.box.top, picture()),
+                        densityPx = densityPx,
+                    )
+                }
+                pipReadout?.let { chip ->
+                    drawReadoutChip(
+                        text = chip.text,
+                        anchor = toScreen(chip.box.center.x, chip.box.top, picture()),
+                        densityPx = densityPx,
+                        accent = Palette.Accent2,
                     )
                 }
             }
@@ -1003,6 +1252,24 @@ fun TimelinePreview(
                 onEditStart = latestPipStart,
                 onEditEnd = latestPipEnd,
                 onGuides = { pipGuide = it },
+                onReadout = { text ->
+                    if (text == null) {
+                        clearReadoutSoon(source = 1)
+                    } else {
+                        val layout = pipClip?.let { PipLayout.of(it.transform, canvasSize) }
+                        val readoutBox = layout?.let {
+                            val w = canvasSize.width.coerceAtLeast(1).toFloat()
+                            val h = canvasSize.height.coerceAtLeast(1).toFloat()
+                            Rect(
+                                it.leftPx / w,
+                                it.topPx / h,
+                                (it.leftPx + it.widthPx) / w,
+                                (it.topPx + it.heightPx) / h,
+                            )
+                        }
+                        showReadout(text, readoutBox, source = 1)
+                    }
+                },
             )
 
             // Inline editor: a transparent field placed over the text so the

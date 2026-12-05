@@ -115,6 +115,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -288,6 +289,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var longPressClip by remember { mutableStateOf<Clip?>(null) }
     var export by remember { mutableStateOf<ExportState?>(null) }
     var exportResult by remember { mutableStateOf<TimelineExportResult?>(null) }
+    // Finished export offered in a snackbar with 打开 / 分享 (issue #48).
+    var exportSaved by remember { mutableStateOf<File?>(null) }
     var exportSheet by remember { mutableStateOf(false) }
     // True while the GL pipeline owns the export (runs in ExportService).
     var glExport by remember { mutableStateOf(ExportJobs.active) }
@@ -433,6 +436,63 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
 
     fun showToast(message: String) {
         scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    /**
+     * Registers a finished export with the system scanner and surfaces the
+     * 打开 / 分享 snackbar (issue #48). Called only after the exporter has
+     * completed its final rename/faststart pass, so the scan sees the file the
+     * user will actually keep.
+     */
+    fun publishExport(file: File?) {
+        if (file == null || !file.isFile) return
+        repository.registerExport(file)
+        exportSaved = file
+    }
+
+    /** Opens a finished export in the normal player. */
+    fun openExport(file: File) {
+        exportSaved = null
+        scope.launch {
+            val item = withContext(Dispatchers.IO) {
+                MediaItem(
+                    file = file,
+                    name = file.name,
+                    sizeBytes = file.length(),
+                    durationMs = repository.durationMs(file),
+                    isVideo = true,
+                    addedAt = file.lastModified(),
+                    kind = MediaKind.VIDEO,
+                )
+            }
+            appState.go(Screen.Player(item))
+        }
+    }
+
+    /** Shares a finished export through the app's FileProvider. */
+    fun shareExport(file: File) {
+        exportSaved = null
+        val uri = runCatching {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file,
+            )
+        }.getOrNull()
+        if (uri == null) {
+            showToast("分享失败")
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "分享").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { context.startActivity(chooser) }
+            .onFailure { showToast("没有可用的分享应用") }
     }
 
     /** Appends one local perf sample; filesDir only, never uploaded. */
@@ -949,6 +1009,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         when {
             result.ok -> {
                 export = null
+                publishExport(result.file)
                 exportResult = result
                 // The service stamped `exportedAt` on disk (issue #32); adopt
                 // it so a later autosave does not drag the project back to 草稿.
@@ -975,6 +1036,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 label = "",
                 error = result.error ?: "导出失败，请重试",
             )
+        }
+    }
+
+    // The 打开 / 分享 bar dismisses itself once the result dialog is gone.
+    LaunchedEffect(exportSaved, exportResult) {
+        if (exportSaved != null && exportResult == null) {
+            delay(10_000L)
+            exportSaved = null
         }
     }
 
@@ -1115,9 +1184,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    exporter.export(current, actual, onProgress = { fraction ->
-                        export = ExportState(true, fraction, "正在导出")
-                    })
+                    exporter.export(
+                        current,
+                        actual,
+                        onProgress = { fraction ->
+                            export = ExportState(true, fraction, "正在导出")
+                        },
+                        outputDir = AppDirs.exports,
+                    )
                 }.getOrElse {
                     TimelineExportResult(false, null, "导出失败，请重试")
                 }
@@ -1139,6 +1213,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 }
                 if (stamped != null) project = stamped
                 export = null
+                publishExport(result.file)
                 exportResult = result
             } else if (result.error == "已取消") {
                 export = null
@@ -2130,6 +2205,36 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 containerColor = Palette.SurfaceHi,
                 contentColor = Palette.Ink,
             )
+        }
+
+        // Issue #48: a successful export stays reachable after the result
+        // dialog closes — one tap opens the player, one shares the file.
+        val saved = exportSaved
+        if (saved != null) {
+            Snackbar(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(16.dp),
+                containerColor = Palette.SurfaceHi,
+                contentColor = Palette.Ink,
+                action = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { openExport(saved) }) {
+                            Text("打开", color = Palette.Accent)
+                        }
+                        TextButton(onClick = { shareExport(saved) }) {
+                            Text("分享", color = Palette.Accent)
+                        }
+                    }
+                },
+            ) {
+                Text(
+                    text = "已保存到导出 · ${saved.name}",
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 
@@ -4923,7 +5028,7 @@ private fun exportResultText(result: TimelineExportResult): String {
     val actualMb = (result.file?.length() ?: 0L) / (1024.0 * 1024.0)
     val estimatedMb = result.estimatedBytes / (1024.0 * 1024.0)
     return buildString {
-        append("已保存到视频文件夹\n")
+        append("已保存到导出文件夹\n")
         append(result.file?.name.orEmpty())
         if (result.estimatedBytes > 0L) {
             append(String.format(Locale.US, "\n预计 ≈ %.1f MB（按码率）", estimatedMb))
@@ -4993,6 +5098,9 @@ private fun ExportSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // A small screen cannot fit every preset row plus the button;
+                // scroll instead of clipping 开始导出 below the screen edge.
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 20.dp)
                 .navigationBarsPadding(),

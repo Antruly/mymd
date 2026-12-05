@@ -25,9 +25,9 @@ import kotlin.math.sin
  */
 
 /** Handle sizes in dp; multiplied by density at the call site. */
-const val HANDLE_VISUAL_DP = 24f
-const val HANDLE_HIT_DP = 48f
-const val HANDLE_OUTSET_DP = 8f
+const val HANDLE_VISUAL_DP = 20f
+const val HANDLE_HIT_RADIUS_DP = 32f
+const val HANDLE_OUTSET_DP = 6f
 const val ROTATE_OFFSET_DP = 28f
 /** A body drag must travel this far before it starts changing the clip. */
 const val BODY_DRAG_SLOP_DP = 10f
@@ -116,13 +116,37 @@ fun rotateAround(point: Offset, pivot: Offset, degrees: Float): Offset {
     return Offset(pivot.x + dx * c - dy * s, pivot.y + dx * s + dy * c)
 }
 
-/** The five selectable handles, in draw/hit order. */
+/** The nine selectable handles, in draw/hit order. */
 enum class OverlayHandle {
     TOP_LEFT,
     TOP_RIGHT,
     BOTTOM_RIGHT,
     BOTTOM_LEFT,
     ROTATION,
+    TOP,
+    RIGHT,
+    BOTTOM,
+    LEFT,
+    ;
+
+    /** True for the four proportional-scale corners. */
+    val isCorner: Boolean
+        get() = this == TOP_LEFT || this == TOP_RIGHT ||
+            this == BOTTOM_RIGHT || this == BOTTOM_LEFT
+
+    /** True for the four single-axis edge midpoints (issue #69). */
+    val isEdge: Boolean
+        get() = this == TOP || this == RIGHT || this == BOTTOM || this == LEFT
+
+    companion object {
+        /** Corners only: text overlays and the mosaic rect. */
+        val CORNERS_AND_ROTATION: Set<OverlayHandle> =
+            setOf(TOP_LEFT, TOP_RIGHT, BOTTOM_RIGHT, BOTTOM_LEFT, ROTATION)
+
+        /** Corners, edge midpoints and rotation: picture-in-picture. */
+        val ALL: Set<OverlayHandle> =
+            CORNERS_AND_ROTATION + setOf(TOP, RIGHT, BOTTOM, LEFT)
+    }
 }
 
 /** Where a pointer-down landed. */
@@ -134,41 +158,58 @@ sealed interface OverlayHit {
     data object None : OverlayHit
 }
 
+/** One drawn handle: which handle it is and where its centre sits. */
+data class OverlayHandlePoint(
+    val handle: OverlayHandle,
+    val point: Offset,
+)
+
 /**
- * Screen positions of the four corner handles followed by the rotation handle.
+ * Screen positions of the requested handles.
  *
  * [box] is the overlay's unrotated bounds in normalised picture coordinates;
  * [rotationDeg] rotates the whole box about its centre in screen space. Corner
- * handles sit [HANDLE_OUTSET_DP] outside the corners and the rotation handle
- * sits [ROTATE_OFFSET_DP] above the top edge centre (both scaled by
- * [densityPx] = dp-to-px factor). Callers draw and hit-test with this list so
- * the two can never disagree.
+ * handles sit [HANDLE_OUTSET_DP] outside the corners, edge handles sit the
+ * same distance outside each edge midpoint, and the rotation handle sits
+ * [ROTATE_OFFSET_DP] above the top edge centre (all scaled by [densityPx] =
+ * dp-to-px factor). [handles] selects the visible set: callers draw and
+ * hit-test with this list so the two can never disagree.
  */
 fun handlePositions(
     rect: PictureRect,
     box: Rect,
     rotationDeg: Float,
     densityPx: Float = 1f,
-): List<Offset> {
+    handles: Set<OverlayHandle> = OverlayHandle.CORNERS_AND_ROTATION,
+): List<OverlayHandlePoint> {
+    if (handles.isEmpty()) return emptyList()
     val outset = HANDLE_OUTSET_DP * densityPx
     val rotateOffset = ROTATE_OFFSET_DP * densityPx
     val topLeft = toScreen(box.left, box.top, rect)
     val topRight = toScreen(box.right, box.top, rect)
     val bottomRight = toScreen(box.right, box.bottom, rect)
     val bottomLeft = toScreen(box.left, box.bottom, rect)
+    val topCentre = toScreen(box.center.x, box.top, rect)
+    val rightCentre = toScreen(box.right, box.center.y, rect)
+    val bottomCentre = toScreen(box.center.x, box.bottom, rect)
+    val leftCentre = toScreen(box.left, box.center.y, rect)
     val pivot = toScreen(box.center.x, box.center.y, rect)
-    val corners = listOf(
-        topLeft - Offset(outset, outset),
-        topRight + Offset(outset, -outset),
-        bottomRight + Offset(outset, outset),
-        bottomLeft + Offset(-outset, outset),
-    ).map { rotateAround(it, pivot, rotationDeg) }
-    val rotateHandle = rotateAround(
-        Offset(pivot.x, topLeft.y - rotateOffset),
-        pivot,
-        rotationDeg,
+    val placed = listOf(
+        OverlayHandle.TOP_LEFT to topLeft - Offset(outset, outset),
+        OverlayHandle.TOP_RIGHT to topRight + Offset(outset, -outset),
+        OverlayHandle.BOTTOM_RIGHT to bottomRight + Offset(outset, outset),
+        OverlayHandle.BOTTOM_LEFT to bottomLeft + Offset(-outset, outset),
+        OverlayHandle.ROTATION to Offset(topCentre.x, topCentre.y - rotateOffset),
+        OverlayHandle.TOP to topCentre - Offset(0f, outset),
+        OverlayHandle.RIGHT to rightCentre + Offset(outset, 0f),
+        OverlayHandle.BOTTOM to bottomCentre + Offset(0f, outset),
+        OverlayHandle.LEFT to leftCentre - Offset(outset, 0f),
     )
-    return corners + rotateHandle
+    return placed
+        .filter { it.first in handles }
+        .map { (handle, point) ->
+            OverlayHandlePoint(handle, rotateAround(point, pivot, rotationDeg))
+        }
 }
 
 /** Screen-space unrotated corners, used by resize/containment checks. */
@@ -182,10 +223,12 @@ fun boxCorners(rect: PictureRect, box: Rect): List<Offset> = listOf(
 /**
  * Hit-tests a pointer against a rotated overlay box.
  *
- * Order is rotation handle first, then the **nearest** corner within the 48 dp
- * hit diameter, then the body. Taking the lying-overlap order (as the old
- * `corners.any { ... }` did) made small boxes pick the wrong corner; the
- * nearest-wins rule keeps every handle reachable.
+ * Order is rotation first, then the **nearest corner**, then the nearest edge
+ * midpoint, then the body. A corner always wins over an edge when both are
+ * within the [HANDLE_HIT_RADIUS_DP] radius: on a small box the nine hit
+ * circles overlap heavily, and the user tapping a corner means the corner.
+ * Nearest-wins inside a class keeps every handle reachable. A tap inside a
+ * handle never reports [OverlayHit.Body], so it can never start a body drag.
  */
 fun hitTest(
     point: Offset,
@@ -193,27 +236,24 @@ fun hitTest(
     box: Rect,
     rotationDeg: Float,
     densityPx: Float = 1f,
+    handles: Set<OverlayHandle> = OverlayHandle.CORNERS_AND_ROTATION,
 ): OverlayHit {
     if (rect.width <= 0f || rect.height <= 0f) return OverlayHit.None
-    val positions = handlePositions(rect, box, rotationDeg, densityPx)
-    val hitRadius = HANDLE_HIT_DP * densityPx / 2f
-    val rotateHandle = positions[4]
-    if (distance(point, rotateHandle) <= hitRadius) {
-        return OverlayHit.Handle(OverlayHandle.ROTATION)
+    val positions = handlePositions(rect, box, rotationDeg, densityPx, handles)
+    val hitRadius = HANDLE_HIT_RADIUS_DP * densityPx
+    fun nearest(targets: List<OverlayHandlePoint>): OverlayHandle? =
+        targets
+            .filter { distance(point, it.point) <= hitRadius }
+            .minByOrNull { distance(point, it.point) }
+            ?.handle
+    nearest(positions.filter { it.handle == OverlayHandle.ROTATION })?.let {
+        return OverlayHit.Handle(it)
     }
-    val cornerHandles = listOf(
-        OverlayHandle.TOP_LEFT,
-        OverlayHandle.TOP_RIGHT,
-        OverlayHandle.BOTTOM_RIGHT,
-        OverlayHandle.BOTTOM_LEFT,
-    )
-    val nearest = positions.take(4).indices.minByOrNull { distance(point, positions[it]) }
-    if (nearest != null && distance(point, positions[nearest]) <= hitRadius) {
-        return OverlayHit.Handle(cornerHandles[nearest])
-    }
-    val pivot = toScreen(box.center.x, box.center.y, rect)
+    nearest(positions.filter { it.handle.isCorner })?.let { return OverlayHit.Handle(it) }
+    nearest(positions.filter { it.handle.isEdge })?.let { return OverlayHit.Handle(it) }
     return if (boxContains(point, rect, box, rotationDeg)) OverlayHit.Body else OverlayHit.None
 }
+
 
 /** True when [point] (container pixels) lies inside the rotated [box]. */
 fun boxContains(
@@ -234,13 +274,16 @@ private fun distance(a: Offset, b: Offset): Float =
     hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()).toFloat()
 
 /**
- * Resizes [box] by dragging [corner] to [pointer], keeping the opposite corner
- * fixed on screen. Works for rotated boxes: the drag vector is projected onto
- * the box's own axes and the new centre is rebuilt from the anchor, so a
- * rotated box grows along its rotated edges rather than skewing.
+ * Resizes [box] by dragging [corner] to [pointer], keeping the opposite
+ * corner (or edge) fixed on screen. Works for rotated boxes: the drag vector is
+ * projected onto the box's own axes and the new centre is rebuilt from the
+ * anchor, so a rotated box grows along its rotated edges rather than skewing.
  *
- * Sizes are clamped to [minWidthPx]/[minHeightPx]. The result may extend past
- * the picture; callers clamp it to their own bounds if they need to.
+ * A corner scales both axes proportionally; an edge midpoint ([TOP], [RIGHT],
+ * [BOTTOM], [LEFT]) changes only its own axis and keeps the other one fixed
+ * (issue #69). Sizes are clamped to [minWidthPx]/[minHeightPx]. The result may
+ * extend past the picture; callers clamp it to their own bounds if they need
+ * to.
  */
 fun resizeBox(
     rect: PictureRect,
@@ -251,31 +294,123 @@ fun resizeBox(
     minWidthPx: Float = 0f,
     minHeightPx: Float = 0f,
 ): Rect {
-    val (anchorIndex, signX, signY) = when (corner) {
-        OverlayHandle.TOP_LEFT -> Triple(2, -1f, -1f)
-        OverlayHandle.TOP_RIGHT -> Triple(3, 1f, -1f)
-        OverlayHandle.BOTTOM_RIGHT -> Triple(0, 1f, 1f)
-        OverlayHandle.BOTTOM_LEFT -> Triple(1, -1f, 1f)
-        OverlayHandle.ROTATION -> Triple(0, 1f, 1f)
-    }
     val pivot = toScreen(box.center.x, box.center.y, rect)
     val corners = boxCorners(rect, box).map { rotateAround(it, pivot, rotationDeg) }
-    val anchor = corners[anchorIndex]
     val radians = Math.toRadians(rotationDeg.toDouble())
     val ux = Offset(cos(radians).toFloat(), sin(radians).toFloat())
     val uy = Offset(-sin(radians).toFloat(), cos(radians).toFloat())
+    val originalWidth = (box.width * rect.width).coerceAtLeast(1f)
+    val originalHeight = (box.height * rect.height).coerceAtLeast(1f)
+    val widthFloor = minWidthPx.coerceAtLeast(1f)
+    val heightFloor = minHeightPx.coerceAtLeast(1f)
+
+    // Screen-space anchor, drag axis and which way the box grows from it.
+    val anchor: Offset
+    val axis: Offset
+    val sign: Offset
+    val keepsWidth: Boolean
+    val keepsHeight: Boolean
+    when (corner) {
+        OverlayHandle.TOP_LEFT -> {
+            anchor = corners[2]; axis = ux; sign = Offset(-1f, -1f)
+            keepsWidth = false; keepsHeight = false
+        }
+        OverlayHandle.TOP_RIGHT -> {
+            anchor = corners[3]; axis = ux; sign = Offset(1f, -1f)
+            keepsWidth = false; keepsHeight = false
+        }
+        OverlayHandle.BOTTOM_RIGHT -> {
+            anchor = corners[0]; axis = ux; sign = Offset(1f, 1f)
+            keepsWidth = false; keepsHeight = false
+        }
+        OverlayHandle.BOTTOM_LEFT -> {
+            anchor = corners[1]; axis = ux; sign = Offset(-1f, 1f)
+            keepsWidth = false; keepsHeight = false
+        }
+        OverlayHandle.TOP -> {
+            anchor = bottomCentre(corners); axis = uy; sign = Offset(0f, -1f)
+            keepsWidth = true; keepsHeight = false
+        }
+        OverlayHandle.RIGHT -> {
+            anchor = leftCentre(corners); axis = ux; sign = Offset(1f, 0f)
+            keepsWidth = false; keepsHeight = true
+        }
+        OverlayHandle.BOTTOM -> {
+            anchor = topCentre(corners); axis = uy; sign = Offset(0f, 1f)
+            keepsWidth = true; keepsHeight = false
+        }
+        OverlayHandle.LEFT -> {
+            anchor = rightCentre(corners); axis = ux; sign = Offset(-1f, 0f)
+            keepsWidth = false; keepsHeight = true
+        }
+        OverlayHandle.ROTATION -> {
+            anchor = corners[0]; axis = ux; sign = Offset(1f, 1f)
+            keepsWidth = false; keepsHeight = false
+        }
+    }
     val dx = pointer.x - anchor.x
     val dy = pointer.y - anchor.y
-    val width = abs(dx * ux.x + dy * ux.y)
-        .coerceAtLeast(minWidthPx.coerceAtLeast(1f))
-    val height = abs(dx * uy.x + dy * uy.y)
-        .coerceAtLeast(minHeightPx.coerceAtLeast(1f))
-    val center = anchor + ux * (signX * width / 2f) + uy * (signY * height / 2f)
+    val width = if (keepsWidth) {
+        originalWidth
+    } else {
+        abs(dx * axis.x + dy * axis.y).coerceAtLeast(widthFloor)
+    }
+    val height = if (keepsHeight) {
+        originalHeight
+    } else {
+        abs(dx * uy.x + dy * uy.y).coerceAtLeast(heightFloor)
+    }
+    val center = anchor + ux * (sign.x * width / 2f) + uy * (sign.y * height / 2f)
     val left = if (rect.width != 0f) (center.x - width / 2f - rect.left) / rect.width else 0f
     val top = if (rect.height != 0f) (center.y - height / 2f - rect.top) / rect.height else 0f
     val normalizedWidth = if (rect.width != 0f) width / rect.width else 0f
     val normalizedHeight = if (rect.height != 0f) height / rect.height else 0f
     return Rect(left, top, left + normalizedWidth, top + normalizedHeight)
+}
+
+private fun topCentre(corners: List<Offset>): Offset = (corners[0] + corners[1]) / 2f
+
+private fun rightCentre(corners: List<Offset>): Offset = (corners[1] + corners[2]) / 2f
+
+private fun bottomCentre(corners: List<Offset>): Offset = (corners[2] + corners[3]) / 2f
+
+private fun leftCentre(corners: List<Offset>): Offset = (corners[3] + corners[0]) / 2f
+
+/**
+ * One axis of a snap result: the snapped value and where the guide line sits
+ * as a fraction of the frame (0 = start edge, 0.5 = centre, 1 = end edge).
+ */
+data class AxisSnap(val value: Float, val guide: Float)
+
+/** Which frame reference a snap hit, for the guide's label. */
+enum class SnapAxisLabel(val text: String) {
+    EDGE("边缘"),
+    CENTER("中心"),
+}
+
+/** [AxisSnap] plus what it landed on. */
+data class FrameSnap(val axis: AxisSnap, val label: SnapAxisLabel)
+
+/**
+ * Snaps [value] (a box centre along one axis, in pixels) to the frame's centre
+ * line or to the margins that align the box edges with the frame edges, each
+ * within [thresholdPx]. The centre wins a tie against an edge, matching the
+ * PIP rule. Returns null when nothing is close enough.
+ */
+fun snapAxisToFrame(
+    value: Float,
+    halfExtent: Float,
+    extent: Float,
+    thresholdPx: Float,
+): FrameSnap? {
+    if (extent <= 0f) return null
+    val targets = listOf(
+        FrameSnap(AxisSnap(extent / 2f, 0.5f), SnapAxisLabel.CENTER),
+        FrameSnap(AxisSnap(halfExtent, 0f), SnapAxisLabel.EDGE),
+        FrameSnap(AxisSnap(extent - halfExtent, 1f), SnapAxisLabel.EDGE),
+    )
+    val nearest = targets.minByOrNull { abs(it.axis.value - value) } ?: return null
+    return if (abs(nearest.axis.value - value) <= thresholdPx) nearest else null
 }
 
 /** Smallest box edge in normalised units for a picture [rect]. */

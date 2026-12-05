@@ -74,6 +74,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -102,6 +103,7 @@ import com.mymd.app.model.nearestFreeStart
 import com.mymd.app.model.trackOf
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yNode
+import com.mymd.app.ui.components.drawSnapLine
 import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
 import com.mymd.app.ui.theme.Radii
@@ -290,6 +292,10 @@ internal fun TimelineStrip(
     var scrollYPx by remember { mutableFloatStateOf(0f) }
     var snapGuide by remember { mutableStateOf<SnapResult?>(null) }
     var zoomLabel by remember { mutableStateOf("") }
+    // Issue #69: live value chip while a clip drag/trim runs; hidden 600 ms
+    // after release.
+    var dragReadout by remember { mutableStateOf<TimelineReadout?>(null) }
+    var dragReadoutJob by remember { mutableStateOf<Job?>(null) }
     var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
     var trimAnchor by remember { mutableStateOf<TrimAnchor?>(null) }
     /** Track row highlighted while a long-press drag hovers it (issue #51). */
@@ -576,6 +582,17 @@ internal fun TimelineStrip(
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 },
                                 onClearSnap = { snapGuide = null },
+                                onDragReadout = { next ->
+                                    dragReadoutJob?.cancel()
+                                    if (next == null) {
+                                        dragReadoutJob = scope.launch {
+                                            delay(600L)
+                                            dragReadout = null
+                                        }
+                                    } else {
+                                        dragReadout = next
+                                    }
+                                },
                                 onZoomLabel = { zoomLabel = it },
                                 selectedKeyframe = { selectedKeyframeState },
                                 onKeyframeTap = { clip, atMs ->
@@ -624,6 +641,33 @@ internal fun TimelineStrip(
                         cache = frameCache,
                         densityPx = densityPx,
                     )
+                }
+                // Issue #69: live value chip above the dragged clip. The text
+                // is monospaced 12 sp, matching the preview's chip.
+                dragReadout?.let { chip ->
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    chip.atX.roundToInt().coerceIn(4, (stripSize.width - 140).coerceAtLeast(4)),
+                                    (chip.laneY - 30f * densityPx).roundToInt().coerceAtLeast(2),
+                                )
+                            }
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Palette.Surface.copy(alpha = 0.94f))
+                            .border(1.dp, Palette.Accent.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .a11yNode(description = chip.text, live = true),
+                    ) {
+                        Text(
+                            text = chip.text,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                            ),
+                            color = Palette.Ink,
+                        )
+                    }
                 }
                 TransitionJoinLayer(
                     project = project,
@@ -1090,16 +1134,17 @@ private fun DrawScope.drawStrip(
     snapGuide?.let { guide ->
         val x = originPx + (guide.timeMs / 1000f - offsetSec) * pps
         if (x in 0f..width) {
-            drawLine(
+            drawSnapLine(
+                xPx = x,
+                yPx = null,
+                label = SnapEngine.label(guide.kind),
+                densityPx = densityPx,
                 color = when (guide.kind) {
                     SnapKind.PLAYHEAD -> Palette.Accent
                     SnapKind.CLIP_EDGE -> Palette.Accent2
                     SnapKind.WHOLE_SECOND -> Palette.Audio
                     SnapKind.BEAT -> Palette.Vault
                 },
-                start = Offset(x, rulerPx),
-                end = Offset(x, height),
-                strokeWidth = 1f * densityPx,
             )
         }
     }
@@ -1873,6 +1918,8 @@ private suspend fun PointerInputScope.timelineGestures(
     onLongPressDragStart: () -> Unit = {},
     onSnap: (SnapResult) -> Unit,
     onClearSnap: () -> Unit,
+    /** Live value chip (issue #69); null means the gesture ended. */
+    onDragReadout: (TimelineReadout?) -> Unit = {},
     onZoomLabel: (String) -> Unit,
     onPanEnd: (Float) -> Unit,
     selectedKeyframe: () -> KeyframeSelection? = { null },
@@ -2271,6 +2318,13 @@ private suspend fun PointerInputScope.timelineGestures(
                                         onClearSnap()
                                         lastSnap = null
                                     }
+                                    onDragReadout(
+                                        TimelineReadout(
+                                            timelineReadout(dragStartMs, start - dragStartMs),
+                                            originPx + (start / 1000f - offsetProvider()) * ppsProvider(),
+                                            laneTop,
+                                        ),
+                                    )
                                 }
                             }
                         }
@@ -2345,6 +2399,25 @@ private suspend fun PointerInputScope.timelineGestures(
                                 if (snap != null && snap != lastSnap) onSnap(snap)
                                 if (snap == null) onClearSnap()
                                 lastSnap = snap
+                                val readoutEdgeMs = when (trimHandle) {
+                                    TrimHandle.RIGHT -> updated.endMs()
+                                    else -> updated.timelineStartMs
+                                }
+                                val readoutAnchorMs = when (trimHandle) {
+                                    TrimHandle.RIGHT -> base.endMs()
+                                    else -> base.timelineStartMs
+                                }
+                                onDragReadout(
+                                    TimelineReadout(
+                                        timelineReadout(
+                                            readoutAnchorMs,
+                                            readoutEdgeMs - readoutAnchorMs,
+                                        ),
+                                        originPx + (readoutEdgeMs / 1000f - offsetProvider()) *
+                                            ppsProvider(),
+                                        laneTop,
+                                    ),
+                                )
                             }
                         }
                         }
@@ -2362,6 +2435,13 @@ private suspend fun PointerInputScope.timelineGestures(
                             if (step != 0L) {
                                 onMoveSelection(step)
                                 groupAppliedMs = target
+                                onDragReadout(
+                                    TimelineReadout(
+                                        groupReadout(target),
+                                        size.width / 2f,
+                                        laneTop,
+                                    ),
+                                )
                             }
                         }
                     }
@@ -2402,6 +2482,7 @@ private suspend fun PointerInputScope.timelineGestures(
         if (editStarted) onEditEnd()
         onTrimPreview(null, null)
         onClearSnap()
+        onDragReadout(null)
 
         if (longPressDrag) {
             // A long press that never moved is the multi-select entry gesture

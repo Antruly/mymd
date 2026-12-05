@@ -314,6 +314,8 @@ fun StickerCanvas(
             densityPx = density.density,
             selectedHandle = selectedHandle,
             showRotation = rotationEnabled,
+            // A sticker scales uniformly, so it gets corners plus rotation.
+            handles = OverlayHandle.CORNERS_AND_ROTATION,
         )
     }
 }
@@ -466,6 +468,7 @@ fun TextOverlay(
 ) {
     val currentState by rememberUpdatedState(state)
     val currentOnChange by rememberUpdatedState(onStateChange)
+    val density = LocalDensity.current
     Canvas(
         modifier = modifier
             .fillMaxSize()
@@ -509,16 +512,25 @@ fun TextOverlay(
         val baseline = cy - (metrics.ascent + metrics.descent) / 2f
         drawContext.canvas.nativeCanvas.drawText(state.text, cx, baseline, paint)
 
-        // Thin selection frame around the text bounds.
+        // Selection frame and the corner handles. Text scales uniformly, so it
+        // gets corners only and no rotation handle (issue #69).
         val bounds = android.graphics.Rect()
         paint.getTextBounds(state.text, 0, state.text.length, bounds)
         val halfW = bounds.width() / 2f + 6.dp.toPx()
         val halfH = (bounds.height() / 2f + 4.dp.toPx())
-        drawRect(
-            color = Palette.Accent.copy(alpha = 0.85f),
-            topLeft = Offset(cx - halfW, cy - halfH),
-            size = Size(halfW * 2f, halfH * 2f),
-            style = Stroke(width = 1.5.dp.toPx()),
+        drawOverlaySelection(
+            picture = PictureRect(0f, 0f, w, h),
+            box = Rect(
+                (cx - halfW) / w,
+                (cy - halfH) / h,
+                (cx + halfW) / w,
+                (cy + halfH) / h,
+            ),
+            rotationDeg = 0f,
+            accent = Palette.Accent,
+            densityPx = density.density,
+            showRotation = false,
+            handles = OverlayHandle.CORNERS_AND_ROTATION,
         )
     }
 }

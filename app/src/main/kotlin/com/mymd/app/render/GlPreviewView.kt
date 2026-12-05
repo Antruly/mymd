@@ -103,6 +103,41 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             requestFrame()
         }
 
+    /**
+     * Preview-only pinch zoom (issue #69), 1 = fit. Applies to the rendered
+     * picture and to the overlay geometry together; export is untouched.
+     */
+    var previewZoom: Float = 1f
+        set(value) {
+            val next = value.takeIf { it.isFinite() }?.coerceIn(1f, PREVIEW_MAX_ZOOM) ?: 1f
+            if (field == next) return
+            field = next
+            compositor?.setPreviewTransform(field, previewPanX, previewPanY)
+            requestFrame()
+        }
+
+    /** Pan in viewport fractions; clamped by the compositor. */
+    var previewPanX: Float = 0f
+        set(value) {
+            if (field == value) return
+            field = value
+            compositor?.setPreviewTransform(previewZoom, field, previewPanY)
+            requestFrame()
+        }
+
+    var previewPanY: Float = 0f
+        set(value) {
+            if (field == value) return
+            field = value
+            compositor?.setPreviewTransform(previewZoom, previewPanX, field)
+            requestFrame()
+        }
+
+    /** Pushes the current preview transform into a fresh compositor. */
+    private fun applyPreviewTransform() {
+        compositor?.setPreviewTransform(previewZoom, previewPanX, previewPanY)
+    }
+
     /** `projects/<id>`; a `proxy/` cache is kept inside it. Null disables proxies. */
     var proxyProjectDir: File? = null
         set(value) {
@@ -239,6 +274,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         this.compositor = compositor
         compositor.setGeometryListener(::deliverGeometry)
         project?.let { compositor.setContentSize(it.width, it.height) }
+        applyPreviewTransform()
         resize(holder)
         fallbackTriggered = false
         forceDraw = true

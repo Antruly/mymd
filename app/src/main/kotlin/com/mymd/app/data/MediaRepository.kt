@@ -34,6 +34,17 @@ data class StickerImportResult(
     val ok: Boolean get() = path != null
 }
 
+/** Outcome of [MediaRepository.rename] (issue #36). */
+sealed interface RenameResult {
+    data class Success(val item: MediaItem) : RenameResult
+    /** The editable stem failed validation; [message] is user-facing. */
+    data class Invalid(val message: String) : RenameResult
+    /** The source file vanished (deleted/moved) between listing and rename. */
+    data object Missing : RenameResult
+    /** `renameTo` failed (permissions, read-only volume). */
+    data object Failed : RenameResult
+}
+
 /**
  * Plaintext media library: imports from SAF URIs into the app-private media
  * dirs and lists what is there. All disk work runs on [Dispatchers.IO].
@@ -114,6 +125,56 @@ class MediaRepository(private val context: Context) {
             throw IOException("could not delete ${item.file.name}")
         }
         Unit
+    }
+
+    /**
+     * Renames [item] to [newName] inside its current folder (issue #36). The
+     * extension of the original file is always preserved, collisions get a
+     * ` (2)`, ` (3)`, … suffix and the move is a single [File.renameTo] on the
+     * same volume, so the bytes never leave the app-private media dir.
+     *
+     * [newName] is the stem the user typed (the dialog keeps the extension
+     * outside the field); passing the full name is accepted too.
+     */
+    suspend fun rename(item: MediaItem, newName: String): RenameResult = withContext(Dispatchers.IO) {
+        val source = item.file
+        val extension = MediaNaming.extensionOf(source.name)
+        val typedExtension = MediaNaming.extensionOf(newName)
+        val stem = MediaNaming.stemOf(newName.trim())
+        // Typing the extension again in the field must not double it.
+        val effectiveStem = if (
+            typedExtension.isNotEmpty() &&
+            typedExtension.equals(extension, ignoreCase = true)
+        ) {
+            stem
+        } else {
+            newName.trim()
+        }
+        MediaNaming.validationError(effectiveStem, extension)?.let {
+            return@withContext RenameResult.Invalid(it)
+        }
+        if (!source.isFile) return@withContext RenameResult.Missing
+        val cleaned = MediaNaming.sanitiseStem(
+            effectiveStem,
+            MediaNaming.maxStemLength(extension),
+        ).trim()
+        if (cleaned.isEmpty()) return@withContext RenameResult.Invalid("名称不能为空")
+        val folder = source.parentFile ?: return@withContext RenameResult.Failed
+        val target = MediaNaming.uniqueName(folder, cleaned, extension)
+        if (target.absolutePath == source.absolutePath) {
+            return@withContext RenameResult.Success(item)
+        }
+        if (!source.renameTo(target) || !target.isFile) {
+            return@withContext RenameResult.Failed
+        }
+        RenameResult.Success(
+            item.copy(
+                file = target,
+                name = target.name,
+                sizeBytes = target.length(),
+                addedAt = target.lastModified(),
+            ),
+        )
     }
 
     // ---- recycle bin (issue #33) ----------------------------------------

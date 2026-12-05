@@ -212,6 +212,23 @@ class VaultStore(private val context: Context) {
             return if (candidate.startsWith(root)) candidate.toFile() else mediaRoot
         }
 
+        /**
+         * Grid rows for one folder ([folderId] null = vault root), newest
+         * first. Entries in the recycle bin never appear here.
+         */
+        internal fun visibleVaultEntries(entries: List<VaultEntry>, folderId: String?): List<VaultEntry> =
+            entries.filter { it.folderId == folderId && it.trashedAt == null }
+                .sortedByDescending { it.addedAt }
+
+        /** Folder-card badge count; trashed children are not counted. */
+        internal fun liveFolderEntryCount(entries: List<VaultEntry>, folderId: String): Int =
+            entries.count { it.folderId == folderId && it.trashedAt == null }
+
+        /** Recycle bin rows, most recently trashed first. */
+        internal fun trashedVaultEntries(entries: List<VaultEntry>): List<VaultEntry> =
+            entries.filter { it.trashedAt != null }
+                .sortedByDescending { it.trashedAt ?: 0L }
+
         private const val PREFS_NAME = "vault"
         private const val KEY_MASTER_WRAPPED = "master_wrapped"
         private const val KEY_RING = "keyring"
@@ -401,8 +418,7 @@ class VaultStore(private val context: Context) {
     suspend fun trashedEntries(): List<VaultEntry> = withContext(Dispatchers.IO) {
         if (sessionState == null) return@withContext emptyList()
         val (master, kek) = requireKeys()
-        readIndexFromDisk(master, kek).entries.filter { it.trashedAt != null }
-            .sortedByDescending { it.trashedAt ?: 0L }
+        trashedVaultEntries(readIndexFromDisk(master, kek).entries)
     }
 
     suspend fun entries(): List<VaultEntry> = withContext(Dispatchers.IO) {

@@ -17,13 +17,21 @@ import java.nio.file.Files
  */
 class VaultStoreTest {
 
-    private fun entry(blob: String, origin: String? = null) = VaultEntry(
+    private fun entry(
+        blob: String,
+        origin: String? = null,
+        folderId: String? = null,
+        addedAt: Long = 1L,
+        trashedAt: Long? = null,
+    ) = VaultEntry(
         blobName = blob,
         alias = "保险箱视频 01",
         sizeBytes = 10L,
         durationMs = 0L,
         isVideo = true,
-        addedAt = 1L,
+        addedAt = addedAt,
+        folderId = folderId,
+        trashedAt = trashedAt,
         originDir = origin,
     )
 
@@ -75,6 +83,37 @@ class VaultStoreTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun gridAndCountsHideTrashedEntriesWhileTrashKeepsThem() {
+        val entries = listOf(
+            entry("root-new", addedAt = 300L),
+            entry("root-old", addedAt = 100L),
+            entry("root-trashed", addedAt = 400L, trashedAt = 500L),
+            entry("folder-live", folderId = "f_1", addedAt = 200L),
+            entry("folder-other", folderId = "f_2", addedAt = 150L),
+            entry("folder-trashed", folderId = "f_1", addedAt = 350L, trashedAt = 600L),
+        )
+
+        // Root: only live entries, newest first.
+        assertEquals(
+            listOf("root-new", "root-old"),
+            VaultStore.visibleVaultEntries(entries, null).map { it.blobName },
+        )
+        // One folder: only its live children.
+        assertEquals(
+            listOf("folder-live"),
+            VaultStore.visibleVaultEntries(entries, "f_1").map { it.blobName },
+        )
+        // Folder badge count ignores trashed children.
+        assertEquals(1, VaultStore.liveFolderEntryCount(entries, "f_1"))
+        assertEquals(1, VaultStore.liveFolderEntryCount(entries, "f_2"))
+        // Recycle bin keeps trashed entries from every folder, newest first.
+        assertEquals(
+            listOf("folder-trashed", "root-trashed"),
+            VaultStore.trashedVaultEntries(entries).map { it.blobName },
+        )
     }
 
     @Test

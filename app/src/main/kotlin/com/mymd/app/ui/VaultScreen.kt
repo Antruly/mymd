@@ -1141,7 +1141,7 @@ fun VaultScreen(store: VaultStore, repository: MediaRepository) {
     }
 
     pendingFolderDelete?.let { folder ->
-        val count = entries.count { it.folderId == folder.id }
+        val count = VaultStore.liveFolderEntryCount(entries, folder.id)
         AlertDialog(
             onDismissRequest = { pendingFolderDelete = null },
             containerColor = Palette.Surface,
@@ -1696,9 +1696,8 @@ private fun UnlockedVaultContent(
     onDeleteEntry: (VaultEntry) -> Unit,
 ) {
     val visibleFolders = if (currentFolderId == null) folders else emptyList()
-    val visibleEntries = entries
-        .filter { it.folderId == currentFolderId }
-        .sortedByDescending { it.addedAt }
+    // Recycle-bin entries stay out of the grid and every folder count.
+    val visibleEntries = VaultStore.visibleVaultEntries(entries, currentFolderId)
     val currentFolder = folders.firstOrNull { it.id == currentFolderId }
     val isEmpty = visibleFolders.isEmpty() && visibleEntries.isEmpty()
 
@@ -1759,7 +1758,7 @@ private fun UnlockedVaultContent(
                         items(visibleFolders, key = { "f:${it.id}" }) { folder ->
                             FolderCard(
                                 folder = folder,
-                                count = entries.count { it.folderId == folder.id },
+                                count = VaultStore.liveFolderEntryCount(entries, folder.id),
                                 onClick = { onOpenFolder(folder) },
                                 onRename = { onRenameFolder(folder) },
                                 onDelete = { onDeleteFolder(folder) },

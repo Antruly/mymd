@@ -26,6 +26,17 @@ android {
         }
     }
 
+    // Issue #76 spike only: throwaway native compositor prototype used by the
+    // hidden DebugNativeCompare screen. Nothing in the preview/export path
+    // links against it; delete this block and src/main/cpp to remove it.
+    ndkVersion = "26.1.10909125"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
     // The release keystore is git-ignored; CI builds without it and falls back to
     // the standard debug signing so unit tests and debug APKs still build.
     val mymdKeystore = file(System.getenv("MYMD_KEYSTORE") ?: "keystore/mymd-release.jks")

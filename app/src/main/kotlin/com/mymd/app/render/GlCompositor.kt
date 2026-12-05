@@ -119,6 +119,8 @@ class GlCompositor(private val output: Surface) {
     private val handler = Handler(thread.looper)
 
     private val stopped = AtomicBoolean(false)
+    /** Issue #76 harness only; see [setDebugGpuFinishSync]. */
+    private val awaitGpuOnReturn = AtomicBoolean(false)
     private val frameQueued = AtomicBoolean(false)
     private val pendingFrame = AtomicReference<FrameRequest?>(null)
 
@@ -403,12 +405,17 @@ class GlCompositor(private val output: Surface) {
         val snapshot = snapshot(layers)
         val latch = CountDownLatch(1)
         val rendered = AtomicBoolean(false)
+        // Issue #76 harness: after the swap, wait for the GPU to drain so a
+        // timing loop can treat the call as "submit + GPU done", the same
+        // contract as the native prototype's glFinish. No-op in production.
+        val debugFinish = awaitGpuOnReturn.get()
         val posted = handler.post {
             if (!stopped.get() && ensureEgl()) {
                 // A queued asynchronous frame would otherwise render after
                 // this one and leave a stale image on the encoder surface.
                 pendingFrame.set(null)
                 render(FrameRequest(snapshot, timeMs, presentationTimeNs))
+                if (debugFinish) GLES30.glFinish()
                 rendered.set(true)
             }
             latch.countDown()
@@ -440,6 +447,15 @@ class GlCompositor(private val output: Surface) {
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
         return drawFrameSync(layers, timeMs, presentationTimeNs)
+    }
+
+    /**
+     * Debug-harness hook (issue #76): make [drawFrameSync] issue a `glFinish`
+     * after the swap, so a timing loop sees "submit + GPU done" like the
+     * native prototype's contract. No production caller enables this.
+     */
+    fun setDebugGpuFinishSync(enabled: Boolean) {
+        awaitGpuOnReturn.set(enabled)
     }
 
     /** Deep-copies a layer list so the render thread sees a stable snapshot. */

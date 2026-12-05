@@ -320,6 +320,10 @@ fun SettingsScreen(
                 hiddenMenu = false
                 state.go(Screen.DebugRender)
             },
+            onNativeCompare = {
+                hiddenMenu = false
+                state.go(Screen.DebugNativeCompare)
+            },
             onDismiss = { hiddenMenu = false },
         )
     }
@@ -331,6 +335,7 @@ private fun HiddenMenuDialog(
     showVault: Boolean,
     onVault: () -> Unit,
     onRenderTest: () -> Unit,
+    onNativeCompare: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
@@ -345,6 +350,7 @@ private fun HiddenMenuDialog(
                     HiddenMenuRow(text = "保险箱", onClick = onVault)
                 }
                 HiddenMenuRow(text = "渲染测试", onClick = onRenderTest)
+                HiddenMenuRow(text = "原生合成对比", onClick = onNativeCompare)
             }
         },
         confirmButton = {

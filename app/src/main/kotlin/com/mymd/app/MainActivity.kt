@@ -148,6 +148,8 @@ class MainActivity : FragmentActivity() {
                             Screen.MediaTrash -> MediaTrashScreen(repository)
                             Screen.About -> AboutScreen()
                             Screen.DebugRender -> com.mymd.app.ui.DebugRenderScreen()
+                            Screen.DebugNativeCompare ->
+                                com.mymd.app.ui.DebugNativeCompareScreen()
                         }
                     }
                 }

@@ -39,6 +39,8 @@ sealed interface Screen {
     data object About : Screen
     /** Hidden GPU-compositor test page (issue #8); no user-facing entry. */
     data object DebugRender : Screen
+    /** Issue #76 spike: Kotlin vs native GL compositing, hidden like DebugRender. */
+    data object DebugNativeCompare : Screen
 }
 
 /** Screens that live inside the vault and must keep its session alive. */

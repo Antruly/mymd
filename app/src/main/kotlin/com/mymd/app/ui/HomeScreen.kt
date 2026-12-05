@@ -205,6 +205,8 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var videos by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var photos by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var audio by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    // Timeline exports (issue #48); also part of `videos` via listVideos().
+    var exports by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var recent by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
@@ -260,6 +262,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         videos = v
         photos = p
         audio = a
+        exports = repository.listExports()
         stats = mapOf(
             MediaKind.VIDEO to KindStat(v.size, v.sumOf { it.sizeBytes }),
             MediaKind.PHOTO to KindStat(p.size, p.sumOf { it.sizeBytes }),
@@ -282,6 +285,8 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var sort by remember { mutableStateOf(workbenchPrefs.sort()) }
     var sortMenu by remember { mutableStateOf(false) }
     var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
+    // Issue #48: the 导出 chip narrows the workbench to timeline exports.
+    var exportOnly by remember { mutableStateOf(false) }
     var longOnly by remember { mutableStateOf(false) }
     var dateRange by remember { mutableStateOf(MediaDateRange.ANY) }
     var progressVersion by remember { mutableStateOf(0) }
@@ -774,15 +779,19 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     )
     // The 最近素材 shelf stays newest-first; sort only shapes the result list
     // once a query/chip narrows the library.
-    val filtering = filter.active
-    val libraryResults = remember(videos, photos, audio, filter, sort) {
-        if (!filtering) emptyList()
-        else MediaSearch.filter(videos + photos + audio, filter, sort)
+    val filtering = filter.active || exportOnly
+    val libraryResults = remember(videos, photos, audio, exports, filter, sort, exportOnly) {
+        when {
+            exportOnly -> MediaSearch.filter(exports, filter, sort)
+            filter.active -> MediaSearch.filter(videos + photos + audio, filter, sort)
+            else -> emptyList()
+        }
     }
     fun clearFilters() {
         searchText = ""
         searchQuery = ""
         kindFilter = null
+        exportOnly = false
         longOnly = false
         dateRange = MediaDateRange.ANY
     }
@@ -901,9 +910,14 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                                 video = video.count,
                                 photo = photo.count,
                                 audio = audioStat.count,
+                                exported = exports.size,
                                 onVideo = { state.go(Screen.Folder(MediaKind.VIDEO)) },
                                 onPhoto = { state.go(Screen.Folder(MediaKind.PHOTO)) },
                                 onAudio = { state.go(Screen.Folder(MediaKind.AUDIO)) },
+                                onExport = {
+                                    exportOnly = true
+                                    searchOpen = false
+                                },
                                 onWorkDirTap = { snack(workDir) },
                                 onWorkDirCopy = {
                                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -920,7 +934,11 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     item(key = "search-header") {
                         FadeRise(visible = true, delayMs = 160) {
                             SectionHeader(
-                                title = "结果 · ${libraryResults.size} 项",
+                                title = if (exportOnly) {
+                                    "导出 · ${libraryResults.size} 项"
+                                } else {
+                                    "结果 · ${libraryResults.size} 项"
+                                },
                                 action = "清除筛选",
                                 onAction = ::clearFilters,
                             )
@@ -1873,9 +1891,11 @@ private fun LibraryChips(
     video: Int,
     photo: Int,
     audio: Int,
+    exported: Int,
     onVideo: () -> Unit,
     onPhoto: () -> Unit,
     onAudio: () -> Unit,
+    onExport: () -> Unit,
     onWorkDirTap: () -> Unit,
     onWorkDirCopy: () -> Unit,
 ) {
@@ -1889,6 +1909,8 @@ private fun LibraryChips(
         CountChip("视频", video, Palette.Video, onVideo)
         CountChip("照片", photo, Palette.Photo, onPhoto)
         CountChip("音频", audio, Palette.Audio, onAudio)
+        // Issue #48: only offered once the exports folder actually has files.
+        if (exported > 0) CountChip("导出", exported, Palette.Accent, onExport)
         WorkDirChip(onTap = onWorkDirTap, onCopy = onWorkDirCopy)
     }
 }
@@ -2089,6 +2111,9 @@ private fun RecentCard(
 ) {
     val progressFraction = progress?.fraction(item.durationMs) ?: 0f
     val gradient = RecentGradients[index % RecentGradients.size]
+    // Issue #48: exported files carry a small tag so they are recognisable in
+    // 最近素材 without opening the 导出 filter.
+    val exported = item.file.parentFile?.absolutePath == AppDirs.exports.absolutePath
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2157,7 +2182,14 @@ private fun RecentCard(
             )
             if (item.kind != MediaKind.PHOTO && item.durationMs > 0L) {
                 Text(
-                    text = "▶ ${formatDuration(item.durationMs)}",
+                    text = buildString {
+                        append("▶ ")
+                        append(formatDuration(item.durationMs))
+                        if (exported) {
+                            append(" · ")
+                            append(formatSize(item.sizeBytes))
+                        }
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
                     color = Color.White.copy(alpha = 0.92f),
                     modifier = Modifier
@@ -2165,6 +2197,23 @@ private fun RecentCard(
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            if (exported) {
+                // Small 导出 tag, clear of the multi-select checkbox.
+                Text(
+                    text = "导出",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = Palette.OnAccent,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = if (selectMode) 40.dp else 8.dp, top = 8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Palette.Accent.copy(alpha = 0.9f))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }

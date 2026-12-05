@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -59,8 +60,40 @@ class MediaRepository(private val context: Context) {
     private val photoExtensions = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
     private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
 
+    /**
+     * Source videos plus timeline exports. Exports live in `media/导出/`
+     * (issue #48); without joining that folder they never reach the workbench,
+     * the 视频 folder or 最近素材.
+     */
     suspend fun listVideos(): List<MediaItem> = withContext(Dispatchers.IO) {
-        list(AppDirs.videos, videoExtensions, MediaKind.VIDEO)
+        (list(AppDirs.videos, videoExtensions, MediaKind.VIDEO) +
+            list(AppDirs.exports, videoExtensions, MediaKind.VIDEO))
+            .sortedByDescending { it.addedAt }
+    }
+
+    /** Timeline exports only, for the workbench's 导出 filter (issue #48). */
+    suspend fun listExports(): List<MediaItem> = withContext(Dispatchers.IO) {
+        list(AppDirs.exports, videoExtensions, MediaKind.VIDEO)
+    }
+
+    /**
+     * Tells the system scanner about a finished export (issue #48). Only files
+     * inside external storage need a MediaStore row; app-private internal files
+     * are reached through the repository directly.
+     */
+    fun registerExport(file: File) {
+        if (!file.isFile) return
+        val externalRoot = runCatching { context.getExternalFilesDir(null) }
+            .getOrNull()?.absolutePath ?: return
+        if (!file.absolutePath.startsWith(externalRoot + File.separator)) return
+        runCatching {
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(file.absolutePath),
+                arrayOf(videoMime(file)),
+                null,
+            )
+        }
     }
 
     suspend fun listPhotos(): List<MediaItem> = withContext(Dispatchers.IO) {
@@ -73,8 +106,10 @@ class MediaRepository(private val context: Context) {
 
     /** Every plaintext item, for the folder-overview counters. */
     suspend fun counts(): Map<MediaKind, Pair<Int, Long>> = withContext(Dispatchers.IO) {
+        val videos = tally(AppDirs.videos, videoExtensions)
+        val exports = tally(AppDirs.exports, videoExtensions)
         mapOf(
-            MediaKind.VIDEO to tally(AppDirs.videos, videoExtensions),
+            MediaKind.VIDEO to (videos.first + exports.first to videos.second + exports.second),
             MediaKind.PHOTO to tally(AppDirs.photos, photoExtensions),
             MediaKind.AUDIO to tally(AppDirs.audio, audioExtensions),
         )
@@ -314,6 +349,15 @@ class MediaRepository(private val context: Context) {
     fun thumbnailSource(file: File): Any = file
 
     // ---- internals -------------------------------------------------------
+
+    private fun videoMime(file: File): String = when (file.extension.lowercase(Locale.ROOT)) {
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "3gp" -> "video/3gpp"
+        "ts" -> "video/mp2t"
+        else -> "video/mp4"
+    }
 
     private fun list(dir: File, extensions: Set<String>, kind: MediaKind): List<MediaItem> {
         val files = dir.listFiles() ?: return emptyList()

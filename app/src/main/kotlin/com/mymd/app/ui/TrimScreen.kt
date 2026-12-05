@@ -22,10 +22,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Pause
@@ -84,7 +84,9 @@ import com.mymd.app.ui.components.ExportState
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
 import com.mymd.app.ui.components.GlassRangeSlider
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -442,8 +444,8 @@ private fun PreviewBox(
                 if (!isPlaying) {
                     Box(
                         modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
+                            .size(ControlHeight.lg)
+                            .clip(Radii.controlShape)
                             .background(
                                 Brush.verticalGradient(
                                     listOf(
@@ -452,7 +454,7 @@ private fun PreviewBox(
                                     ),
                                 ),
                             )
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), Radii.controlShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -546,7 +548,7 @@ private fun TrimTopBar(onBack: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         GlassIconButton(
-            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            icon = Icons.AutoMirrored.Outlined.ArrowBack,
             description = "返回",
             onClick = onBack,
         )

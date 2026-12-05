@@ -2,6 +2,7 @@ package com.mymd.app.ui.components
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -35,8 +37,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -54,96 +54,78 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mymd.app.ui.theme.ControlHeight
+import com.mymd.app.ui.theme.GlassTokens
+import com.mymd.app.ui.theme.IconSize
+import com.mymd.app.ui.theme.Motion
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.round
 
 /**
- * SPEC §3 glass card: vertical surface gradient, hairline line border, a 1dp
- * top inner highlight and a soft ambient shadow. No hard black drop shadow.
+ * The one glass style (issue #55): a 12 % white surface with a 1 px 18 %
+ * white border and a 16 dp radius in dark mode; a near-opaque white card in
+ * light mode. No mixed elevation styles — separation comes from the hairline.
  */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
-    corner: Dp = 22.dp,
+    corner: Dp = GlassTokens.radius,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(corner)
     val dark = Palette.dark
-    val fill = if (dark) {
-        Brush.verticalGradient(
-            listOf(Palette.Surface, Palette.Surface.copy(alpha = 0.78f)),
-        )
-    } else {
-        Brush.verticalGradient(
-            listOf(Color.White.copy(alpha = 0.96f), Color.White.copy(alpha = 0.90f)),
-        )
-    }
+    val fill = GlassTokens.surface(dark)
+    val border = GlassTokens.border(dark)
     Column(
         modifier = modifier
-            .shadow(
-                elevation = if (dark) 18.dp else 8.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = if (dark) Color.Black.copy(alpha = 0.5f) else Color(0xFF0C1626).copy(alpha = 0.10f),
-                spotColor = if (dark) Color.Black.copy(alpha = 0.6f) else Color(0xFF0C1626).copy(alpha = 0.12f),
-            )
             .clip(shape)
             .background(fill)
-            .drawWithContent {
-                // 1dp inner highlight along the top edge, dark glass only.
-                if (dark) {
-                    drawLine(
-                        color = Color.White.copy(alpha = 0.06f),
-                        start = Offset(0f, 0.5.dp.toPx()),
-                        end = Offset(size.width, 0.5.dp.toPx()),
-                        strokeWidth = 1.dp.toPx(),
-                    )
-                }
-                drawContent()
-            }
-            .border(1.dp, Palette.Line, shape),
+            .border(1.dp, border, shape),
         content = content,
     )
 }
 
-/** 48dp glass square for header actions (SPEC §16 hit area). */
+/**
+ * 40 dp glass icon button (12 dp radius, 18 dp icon) with a 48 dp hit area, so
+ * header actions read compact without losing the accessibility target.
+ */
 @Composable
 fun GlassIconButton(icon: ImageVector, description: String, onClick: () -> Unit) {
     val dark = Palette.dark
     PressableScale {
         Box(
             modifier = it
-                .size(MIN_TOUCH_DP.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            if (dark) Palette.Surface.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.94f),
-                            if (dark) Palette.Surface.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.84f),
-                        ),
-                    ),
-                )
-                .border(1.dp, Palette.Line, RoundedCornerShape(14.dp))
+                .sizeIn(minWidth = MIN_TOUCH_DP.dp, minHeight = MIN_TOUCH_DP.dp)
                 .clickable(onClick = onClick)
                 .a11yButton(description, onTap = onClick),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = Palette.Ink.copy(alpha = 0.82f),
-                modifier = Modifier.size(19.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(Radii.controlShape)
+                    .background(GlassTokens.surface(dark))
+                    .border(1.dp, GlassTokens.border(dark), Radii.controlShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = Palette.Ink.copy(alpha = 0.82f),
+                    modifier = Modifier.size(IconSize.sm),
+                )
+            }
         }
     }
 }
 
 /**
- * Supplies a press-scale modifier (0.97) to its content. The modifier should be
- * applied to the clickable surface so the press and the ripple agree.
+ * Supplies a press-scale modifier (0.97) to its content. 160 ms ease-out, no
+ * bounce (issue #56 motion tokens).
  */
 @Composable
 fun PressableScale(
@@ -153,7 +135,7 @@ fun PressableScale(
     var pressed by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
         targetValue = if (pressed && enabled) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 700f),
+        animationSpec = tween(durationMillis = Motion.pressMs, easing = Motion.easeOut),
         label = "pressScale",
     )
     val pressModifier = Modifier
@@ -174,7 +156,7 @@ fun PressableScale(
     content(pressModifier)
 }
 
-/** 52dp accent pill with a soft teal glow behind it. */
+/** Primary floating import action: a 52 dp rounded rect (12 dp) with a glow. */
 @Composable
 fun AccentFab(
     text: String,
@@ -183,7 +165,7 @@ fun AccentFab(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(percent = 50)
+    val shape = Radii.controlShape
     val dark = Palette.dark
     PressableScale(enabled = enabled) {
         Box(
@@ -199,21 +181,21 @@ fun AccentFab(
                     .matchParentSize()
                     .graphicsLayer {
                         scaleX = 1.06f
-                        scaleY = 1.18f
+                        scaleY = 1.14f
                     }
                     .background(
                         if (dark) {
                             Brush.horizontalGradient(
                                 listOf(
-                                    Palette.Accent.copy(alpha = 0.35f),
-                                    Palette.Accent2.copy(alpha = 0.35f),
+                                    Palette.Accent.copy(alpha = 0.30f),
+                                    Palette.Accent2.copy(alpha = 0.30f),
                                 ),
                             )
                         } else {
                             Brush.horizontalGradient(
                                 listOf(
-                                    Color.Black.copy(alpha = 0.06f),
-                                    Color.Black.copy(alpha = 0.06f),
+                                    Color.Black.copy(alpha = 0.05f),
+                                    Color.Black.copy(alpha = 0.05f),
                                 ),
                             )
                         },
@@ -222,32 +204,18 @@ fun AccentFab(
             )
             Row(
                 modifier = Modifier
-                    .height(52.dp)
-                    .shadow(
-                        elevation = if (dark) 16.dp else 8.dp,
-                        shape = shape,
-                        ambientColor = if (dark) {
-                            Palette.Accent.copy(alpha = 0.30f)
-                        } else {
-                            Color.Black.copy(alpha = 0.18f)
-                        },
-                        spotColor = if (dark) {
-                            Palette.Accent2.copy(alpha = 0.35f)
-                        } else {
-                            Color.Black.copy(alpha = 0.20f)
-                        },
-                    )
+                    .height(ControlHeight.fab)
                     .background(Palette.AccentBrush, shape)
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
                     tint = Palette.OnAccent,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(IconSize.sm),
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Text(
                     text = text,
                     color = Palette.OnAccent,

@@ -138,7 +138,9 @@ import com.mymd.app.ui.components.AccentFab
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yLabel
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.CancellationException
@@ -279,8 +281,8 @@ internal fun KeyExportDialog(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(50),
+                        .height(ControlHeight.md),
+                    shape = Radii.controlShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Palette.Accent,
                         contentColor = Palette.OnAccent,
@@ -293,8 +295,8 @@ internal fun KeyExportDialog(
                     onClick = { shareKey() },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(50),
+                        .height(ControlHeight.md),
+                    shape = Radii.controlShape,
                     border = BorderStroke(1.dp, Palette.Line),
                 ) {
                     Text("分享", color = Palette.Ink)
@@ -1722,7 +1724,7 @@ private fun LockedVaultContent(
             OutlinedButton(
                 onClick = onChooseKeyFile,
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(50),
+                shape = Radii.controlShape,
                 border = BorderStroke(1.dp, Palette.Line),
             ) {
                 Text("选择密钥文件", color = Palette.Ink)
@@ -2697,7 +2699,7 @@ private fun LibraryPickerDialog(
                         Button(
                             onClick = onConfirm,
                             enabled = selected.isNotEmpty(),
-                            shape = RoundedCornerShape(50),
+                            shape = Radii.controlShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Palette.Accent,
                                 contentColor = Palette.OnAccent,
@@ -2957,8 +2959,8 @@ private fun BackupReadyDialog(
                     onClick = onSave,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(50),
+                        .height(ControlHeight.md),
+                    shape = Radii.controlShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Palette.Accent,
                         contentColor = Palette.OnAccent,
@@ -2971,8 +2973,8 @@ private fun BackupReadyDialog(
                     onClick = onShare,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(50),
+                        .height(ControlHeight.md),
+                    shape = Radii.controlShape,
                     border = BorderStroke(1.dp, Palette.Line),
                 ) {
                     Text("分享", color = Palette.Ink)
@@ -3227,7 +3229,7 @@ private fun CreateKeyDialog(exported: Boolean, onExport: () -> Unit, onDismiss: 
                     Button(
                         onClick = onDismiss,
                         enabled = exported,
-                        shape = RoundedCornerShape(50),
+                        shape = Radii.controlShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Palette.Accent,
                             contentColor = Palette.OnAccent,
@@ -3321,8 +3323,8 @@ private fun PrimaryButton(text: String, enabled: Boolean, onClick: () -> Unit) {
         enabled = enabled,
         modifier = Modifier
             .fillMaxWidth()
-            .height(48.dp),
-        shape = RoundedCornerShape(50),
+            .height(ControlHeight.md),
+        shape = Radii.controlShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = Palette.Accent,
             contentColor = Palette.OnAccent,

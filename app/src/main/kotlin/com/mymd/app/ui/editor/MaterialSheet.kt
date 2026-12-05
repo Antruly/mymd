@@ -68,7 +68,10 @@ import com.mymd.app.model.TrackKind
 import com.mymd.app.model.VaultEntry
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.a11yButton
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
@@ -535,49 +538,65 @@ fun MaterialSheet(
 
 @Composable
 private fun MaterialChip(label: String, active: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
-            // 48 dp hit target; chips stay visually compact (SPEC §16).
+            // 48 dp hit target; the chip itself draws 32 dp (SPEC §16).
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.Surface.copy(alpha = 0.6f))
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
-                shape = shape,
-            )
             .clickable(onClick = onClick)
-            .a11yButton(label, selected = active, onTap = onClick)
-            .padding(horizontal = 11.dp, vertical = 5.dp),
+            .a11yButton(label, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (active) Palette.Accent else Palette.Muted,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(
+                    if (active) Palette.Accent.copy(alpha = 0.18f)
+                    else Palette.Surface.copy(alpha = 0.6f),
+                )
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent.copy(alpha = 0.7f) else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) Palette.Accent else Palette.Muted,
+            )
+        }
     }
 }
 
 @Composable
 private fun AddButton(enabled: Boolean, label: String, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(if (enabled) Palette.AccentBrush else androidx.compose.ui.graphics.SolidColor(Palette.Surface))
             .clickable(enabled = enabled, onClick = onClick)
-            .a11yButton(label, enabled = enabled, onTap = onClick)
-            .padding(horizontal = 22.dp, vertical = 9.dp),
+            .a11yButton(label, enabled = enabled, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (enabled) Palette.OnAccent else Palette.Muted,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.md)
+                .clip(Radii.controlShape)
+                .background(
+                    if (enabled) Palette.AccentBrush
+                    else androidx.compose.ui.graphics.SolidColor(Palette.Surface),
+                )
+                .padding(horizontal = Spacing.lg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (enabled) Palette.OnAccent else Palette.Muted,
+            )
+        }
     }
 }
 

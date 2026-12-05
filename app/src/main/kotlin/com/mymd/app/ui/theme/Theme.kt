@@ -91,13 +91,16 @@ private fun mymdColorScheme(dark: Boolean): ColorScheme {
     )
 }
 
-/** 22dp big card, 18dp medium card, 16dp row card, 14dp icon block / thumbnail. */
+/**
+ * Issue #55/#56: controls are 12 dp rounded rectangles, cards 16 dp and
+ * sheets 22 dp. Pills are not part of the Material shape scale.
+ */
 private val MyMDShapes = Shapes(
-    extraSmall = RoundedCornerShape(14.dp),
-    small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(18.dp),
-    extraLarge = RoundedCornerShape(22.dp),
+    extraSmall = RoundedCornerShape(Radii.control),
+    small = RoundedCornerShape(Radii.control),
+    medium = RoundedCornerShape(Radii.card),
+    large = RoundedCornerShape(Radii.card),
+    extraLarge = RoundedCornerShape(Radii.sheet),
 )
 
 private val MyMDTypography = Typography(
@@ -131,7 +134,7 @@ private val MyMDTypography = Typography(
     bodySmall = TextStyle(fontSize = 12.sp, letterSpacing = 0.1.sp),
     labelLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
     labelMedium = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp),
-    labelSmall = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp),
+    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp),
 )
 
 @Composable

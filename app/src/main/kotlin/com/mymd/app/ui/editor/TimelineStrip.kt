@@ -93,7 +93,10 @@ import com.mymd.app.model.endMs
 import com.mymd.app.model.trackOf
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yNode
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -599,8 +602,8 @@ private fun DrawScope.drawStrip(
         else -> 5f
     }
     val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF93A4BE.toInt()
-        textSize = 10.sp.toPx()
+        color = Palette.Muted.toArgb()
+        textSize = 11.sp.toPx()
     }
     drawRect(
         color = Palette.SurfaceHi.copy(alpha = 0.35f),
@@ -651,19 +654,19 @@ private fun DrawScope.drawStrip(
     }
 
     val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFECF4FF.toInt()
-        textSize = 10.sp.toPx()
+        color = Palette.Ink.toArgb()
+        textSize = 11.sp.toPx()
     }
     // `♪` badge on a video clip's own audio; dimmed when 原声 is off or the
     // clip is muted (spec §10, issue #19).
     val soundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFECF4FF.toInt()
-        textSize = 10.sp.toPx()
+        color = Palette.Ink.toArgb()
+        textSize = 11.sp.toPx()
     }
     // 素材已移动 caption on a missing clip; readable over the hatch.
     val missingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFC9C4.toInt()
-        textSize = 9.sp.toPx()
+        color = Palette.Danger.toArgb()
+        textSize = 11.sp.toPx()
     }
     // 锁 badge on clips decrypted out of the vault (issue #24).
     val vaultPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -674,7 +677,8 @@ private fun DrawScope.drawStrip(
         val top = rulerPx + index * (lanePx + gapPx)
         val laneColor = laneColor(track.kind)
         drawRoundRect(
-            color = Palette.Surface.copy(alpha = 0.28f),
+            color = if (Palette.dark) Palette.Surface.copy(alpha = 0.28f)
+            else Palette.SurfaceHi.copy(alpha = 0.55f),
             topLeft = Offset(0f, top),
             size = Size(width, lanePx),
             cornerRadius = CornerRadius(6f * densityPx),
@@ -1101,22 +1105,21 @@ private fun TrackHeaderCell(
 private fun HeaderToggle(label: String, active: Boolean, description: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            // 48 dp target (EDITOR-SPEC §16); the glyph stays small inside.
+            // 48 dp target (EDITOR-SPEC §16); the 28 dp control stays compact.
             .size(48.dp)
-            .clip(RoundedCornerShape(50))
             .clickable(onClickLabel = description, onClick = onClick)
             .a11yButton(description, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier
-                .size(24.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .size(28.dp)
+                .clip(RoundedCornerShape(8.dp))
                 // Selection border, not colour alone (SPEC §16).
                 .border(
                     width = if (active) 2.dp else 1.dp,
                     color = if (active) Palette.Accent else Color.Transparent,
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(8.dp),
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -1129,29 +1132,36 @@ private fun HeaderToggle(label: String, active: Boolean, description: String, on
     }
 }
 
+/** 32 dp rounded-rect toggle (12 dp radius) used by 磁吸 / 原声 / 节拍. */
 @Composable
 private fun SnapChip(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(percent = 50))
-            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
-            // Active state adds a 2 dp outline, not just colour (SPEC §16).
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = RoundedCornerShape(percent = 50),
-            )
             .clickable(onClickLabel = label, onClick = onClick)
-            .a11yButton(label, selected = active, onTap = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .a11yButton(label, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (active) Palette.Accent else Palette.Muted,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+                // Active state adds a 2 dp outline, not just colour (SPEC §16).
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) Palette.Accent else Palette.Muted,
+            )
+        }
     }
 }
 
@@ -1358,8 +1368,8 @@ private fun TransitionJoinLayer(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(percent = 50))
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(8.dp))
                         .background(
                             when {
                                 existing != null -> Palette.Accent
@@ -1369,7 +1379,7 @@ private fun TransitionJoinLayer(
                         .border(
                             width = 1.dp,
                             color = if (existing != null) Palette.Accent else Palette.Line,
-                            shape = RoundedCornerShape(percent = 50),
+                            shape = RoundedCornerShape(8.dp),
                         )
                         .pointerInput(incoming.id, incoming.transitionIn, pps, offsetSec) {
                             detectTapGestures(

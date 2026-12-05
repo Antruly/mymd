@@ -39,6 +39,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
@@ -144,7 +146,12 @@ import com.mymd.app.ui.components.PressableScale
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yLabel
 import com.mymd.app.ui.components.minTouchTarget
+import com.mymd.app.ui.theme.ControlHeight
+import com.mymd.app.ui.theme.GlassTokens
+import com.mymd.app.ui.theme.IconSize
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatRelative
 import com.mymd.app.ui.util.formatSize
@@ -813,9 +820,9 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                     .fillMaxSize()
                     .statusBarsPadding(),
                 contentPadding = PaddingValues(
-                    start = 18.dp,
-                    end = 18.dp,
-                    top = 4.dp,
+                    start = Spacing.workbenchGutter,
+                    end = Spacing.workbenchGutter,
+                    top = Spacing.xs,
                     bottom = 148.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1628,13 +1635,13 @@ private fun HomeHeader(
         }
         Spacer(Modifier.width(4.dp))
         GlassIconButton(
-            icon = Icons.Filled.Search,
+            icon = Icons.Outlined.Search,
             description = "搜索素材",
             onClick = onSearch,
         )
         Spacer(Modifier.width(4.dp))
         GlassIconButton(
-            icon = Icons.Filled.Settings,
+            icon = Icons.Outlined.Settings,
             description = "设置",
             onClick = onSettings,
         )
@@ -1700,7 +1707,7 @@ private fun SelectionHeader(
 @Composable
 private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
     val dark = Palette.dark
-    val shape = RoundedCornerShape(24.dp)
+    val shape = Radii.cardShape
     PressableScale { press ->
         Box(
             modifier = press
@@ -1756,15 +1763,15 @@ private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
                             ),
                             color = Palette.Accent,
                             modifier = Modifier
-                                .padding(start = 8.dp)
-                                .clip(RoundedCornerShape(percent = 50))
+                                .padding(start = Spacing.sm)
+                                .clip(Radii.controlShape)
                                 .background(Palette.Accent.copy(alpha = 0.14f))
                                 .border(
                                     1.dp,
                                     Palette.Accent.copy(alpha = 0.30f),
-                                    RoundedCornerShape(percent = 50),
+                                    Radii.controlShape,
                                 )
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                .padding(horizontal = Spacing.sm, vertical = 3.dp),
                         )
                     }
                 }
@@ -1778,8 +1785,8 @@ private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .size(40.dp)
+                    .clip(Radii.controlShape)
                     .background(Palette.AccentBrush),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1787,7 +1794,7 @@ private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
                     imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                     contentDescription = "选择素材",
                     tint = Palette.OnAccent,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(IconSize.md),
                 )
             }
         }
@@ -1915,18 +1922,18 @@ private fun LibraryChips(
     }
 }
 
+/** Small badge holding a single label: 12 dp rect, not a pill. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CountChip(label: String, count: Int, dot: Color, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(Palette.Surface)
-            .border(1.dp, Palette.Line, shape)
+            .height(ControlHeight.sm)
+            .clip(Radii.controlShape)
+            .background(GlassTokens.surface(Palette.dark))
+            .border(1.dp, GlassTokens.border(Palette.dark), Radii.controlShape)
             .combinedClickable(onClick = onClick, onLongClick = null)
-            .padding(horizontal = 13.dp),
+            .padding(horizontal = Spacing.md),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -1935,7 +1942,7 @@ private fun CountChip(label: String, count: Int, dot: Color, onClick: () -> Unit
                 .clip(RoundedCornerShape(3.dp))
                 .background(dot),
         )
-        Spacer(Modifier.width(7.dp))
+        Spacer(Modifier.width(Spacing.sm))
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
@@ -1948,7 +1955,7 @@ private fun CountChip(label: String, count: Int, dot: Color, onClick: () -> Unit
                 fontFeatureSettings = "tnum",
             ),
             color = Palette.Ink,
-            modifier = Modifier.padding(start = 6.dp),
+            modifier = Modifier.padding(start = Spacing.xs),
         )
     }
 }
@@ -1956,24 +1963,23 @@ private fun CountChip(label: String, count: Int, dot: Color, onClick: () -> Unit
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun WorkDirChip(onTap: () -> Unit, onCopy: () -> Unit) {
-    val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(Palette.Surface)
-            .border(1.dp, Palette.Line, shape)
+            .height(ControlHeight.sm)
+            .clip(Radii.controlShape)
+            .background(GlassTokens.surface(Palette.dark))
+            .border(1.dp, GlassTokens.border(Palette.dark), Radii.controlShape)
             .combinedClickable(onClick = onTap, onLongClick = onCopy)
-            .padding(horizontal = 13.dp),
+            .padding(horizontal = Spacing.md),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = Icons.Filled.Folder,
             contentDescription = null,
             tint = Palette.Muted,
-            modifier = Modifier.size(13.dp),
+            modifier = Modifier.size(14.dp),
         )
-        Spacer(Modifier.width(7.dp))
+        Spacer(Modifier.width(Spacing.sm))
         Text(
             text = "工作目录",
             style = MaterialTheme.typography.labelMedium,
@@ -2381,7 +2387,7 @@ private fun SearchField(
     )
 }
 
-/** `Mi`-style chip used by the workbench filter row (issue #45). */
+/** `Mi`-style 32 dp chip (12 dp radius) used by the workbench filter row (#45). */
 @Composable
 private fun FilterChip(
     label: String,
@@ -2389,20 +2395,21 @@ private fun FilterChip(
     leadingIcon: ImageVector? = null,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(if (selected) Palette.Accent.copy(alpha = 0.18f) else Palette.Surface)
+            .height(ControlHeight.sm)
+            .clip(Radii.controlShape)
+            .background(
+                if (selected) Palette.Accent.copy(alpha = 0.18f) else GlassTokens.surface(Palette.dark),
+            )
             .border(
                 width = 1.dp,
-                color = if (selected) Palette.Accent.copy(alpha = 0.6f) else Palette.Line,
-                shape = shape,
+                color = if (selected) Palette.Accent.copy(alpha = 0.6f) else GlassTokens.border(Palette.dark),
+                shape = Radii.controlShape,
             )
             .clickable(onClick = onClick)
             .a11yButton(label, selected = selected, onTap = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = Spacing.md),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (leadingIcon != null) {
@@ -2412,7 +2419,7 @@ private fun FilterChip(
                 tint = if (selected) Palette.Accent else Palette.Muted,
                 modifier = Modifier.size(14.dp),
             )
-            Spacer(Modifier.width(5.dp))
+            Spacer(Modifier.width(Spacing.xs))
         }
         Text(
             text = label,

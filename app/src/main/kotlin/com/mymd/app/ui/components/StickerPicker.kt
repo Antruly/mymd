@@ -60,7 +60,10 @@ import com.mymd.app.model.BUILTIN_STICKERS
 import com.mymd.app.model.STICKER_CATEGORIES
 import com.mymd.app.model.StickerCategory
 import com.mymd.app.model.builtinSticker
+import com.mymd.app.ui.theme.ControlHeight
 import com.mymd.app.ui.theme.Palette
+import com.mymd.app.ui.theme.Radii
+import com.mymd.app.ui.theme.Spacing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -189,33 +192,39 @@ fun BuiltinStickerPicker(
     }
 }
 
-/** Pill in the tab row; selected state uses an outline, not colour alone. */
+/** 32 dp chip in the tab row; selected state uses an outline, not colour alone. */
 @Composable
 private fun CategoryTab(label: String, active: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(50)
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(
-                if (active) Palette.Accent.copy(alpha = 0.16f)
-                else Palette.SurfaceHi.copy(alpha = 0.7f),
-            )
-            .border(
-                width = if (active) 2.dp else 1.dp,
-                color = if (active) Palette.Accent else Palette.Line,
-                shape = shape,
-            )
             .clickable(onClick = onClick)
             .a11yButton(label, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (active) Palette.Accent else Palette.Muted,
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier
+                .height(ControlHeight.sm)
+                .clip(Radii.controlShape)
+                .background(
+                    if (active) Palette.Accent.copy(alpha = 0.16f)
+                    else Palette.SurfaceHi.copy(alpha = 0.7f),
+                )
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                )
+                .padding(horizontal = Spacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) Palette.Accent else Palette.Muted,
+                maxLines = 1,
+            )
+        }
     }
 }
 

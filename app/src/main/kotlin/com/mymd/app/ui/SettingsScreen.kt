@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Key
@@ -228,6 +229,13 @@ fun SettingsScreen(
                         clipboard.setPrimaryClip(ClipData.newPlainText("path", path))
                         scope.launch { snackbarHostState.showSnackbar("已复制") }
                     },
+                )
+                // Full plaintext library (issue #50).
+                SettingRow(
+                    icon = Icons.Filled.FolderOpen,
+                    title = "文件管理",
+                    value = "浏览、移动、重命名与删除",
+                    onClick = { state.go(Screen.FileManager) },
                 )
                 // Plaintext recycle bin: deleted media waits here for 7 days (#33).
                 var trashCounts by remember { mutableStateOf<Map<MediaKind, Int>>(emptyMap()) }

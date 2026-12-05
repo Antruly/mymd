@@ -46,6 +46,25 @@ sealed interface RenameResult {
     data object Failed : RenameResult
 }
 
+/** Outcome of [MediaRepository.move] (issue #50). */
+sealed interface MoveResult {
+    data class Success(val item: MediaItem) : MoveResult
+    /** The destination is invalid (outside the media root, hidden, …). */
+    data class Invalid(val message: String) : MoveResult
+    /** The source file vanished between listing and move. */
+    data object Missing : MoveResult
+    /** `renameTo` failed (permissions, read-only volume). */
+    data object Failed : MoveResult
+}
+
+/** Outcome of [MediaRepository.createFolder] (issue #50). */
+sealed interface FolderResult {
+    data class Success(val dir: File) : FolderResult
+    /** The typed name is unusable; [message] is user-facing. */
+    data class Invalid(val message: String) : FolderResult
+    data object Failed : FolderResult
+}
+
 /**
  * Plaintext media library: imports from SAF URIs into the app-private media
  * dirs and lists what is there. All disk work runs on [Dispatchers.IO].
@@ -61,19 +80,18 @@ class MediaRepository(private val context: Context) {
     private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
 
     /**
-     * Source videos plus timeline exports. Exports live in `media/导出/`
-     * (issue #48); without joining that folder they never reach the workbench,
-     * the 视频 folder or 最近素材.
+     * Every video under `media/`, including timeline exports (`media/导出/`)
+     * and files the user moved into their own folders (issue #50). Scanning
+     * the root keeps a moved file in the workbench, the 视频 folder and
+     * 最近素材; hidden dirs such as `.trash` are skipped.
      */
     suspend fun listVideos(): List<MediaItem> = withContext(Dispatchers.IO) {
-        (list(AppDirs.videos, videoExtensions, MediaKind.VIDEO) +
-            list(AppDirs.exports, videoExtensions, MediaKind.VIDEO))
-            .sortedByDescending { it.addedAt }
+        list(AppDirs.mediaRoot, videoExtensions, MediaKind.VIDEO, recursive = true)
     }
 
     /** Timeline exports only, for the workbench's 导出 filter (issue #48). */
     suspend fun listExports(): List<MediaItem> = withContext(Dispatchers.IO) {
-        list(AppDirs.exports, videoExtensions, MediaKind.VIDEO)
+        list(AppDirs.exports, videoExtensions, MediaKind.VIDEO, recursive = true)
     }
 
     /**
@@ -97,22 +115,48 @@ class MediaRepository(private val context: Context) {
     }
 
     suspend fun listPhotos(): List<MediaItem> = withContext(Dispatchers.IO) {
-        list(AppDirs.photos, photoExtensions, MediaKind.PHOTO)
+        list(AppDirs.mediaRoot, photoExtensions, MediaKind.PHOTO, recursive = true)
     }
 
     suspend fun listAudio(): List<MediaItem> = withContext(Dispatchers.IO) {
-        list(AppDirs.audio, audioExtensions, MediaKind.AUDIO)
+        list(AppDirs.mediaRoot, audioExtensions, MediaKind.AUDIO, recursive = true)
+    }
+
+    /**
+     * Every plaintext media file anywhere under `media/` (issue #50). This is
+     * the 全部 tab of the file manager: imports, exports and anything moved
+     * into a user folder. `media/.trash` and other hidden dirs are skipped.
+     */
+    suspend fun listAll(): List<MediaItem> = withContext(Dispatchers.IO) {
+        val files = ArrayList<File>()
+        collectFiles(AppDirs.mediaRoot, files)
+        files.mapNotNull { file ->
+            kindOf(file)?.let { mediaItem(file, it) }
+        }.sortedByDescending { it.addedAt }
+    }
+
+    /** Every visible folder under `media/`, root first, for the move picker. */
+    suspend fun listFolders(): List<File> = withContext(Dispatchers.IO) {
+        val dirs = ArrayList<File>()
+        collectFolders(AppDirs.mediaRoot, dirs)
+        dirs.sortedBy { relativeFolder(it) }
     }
 
     /** Every plaintext item, for the folder-overview counters. */
     suspend fun counts(): Map<MediaKind, Pair<Int, Long>> = withContext(Dispatchers.IO) {
-        val videos = tally(AppDirs.videos, videoExtensions)
-        val exports = tally(AppDirs.exports, videoExtensions)
-        mapOf(
-            MediaKind.VIDEO to (videos.first + exports.first to videos.second + exports.second),
-            MediaKind.PHOTO to tally(AppDirs.photos, photoExtensions),
-            MediaKind.AUDIO to tally(AppDirs.audio, audioExtensions),
-        )
+        val files = ArrayList<File>()
+        collectFiles(AppDirs.mediaRoot, files)
+        val counts = HashMap<MediaKind, LongArray>()
+        for (file in files) {
+            val kind = kindOf(file) ?: continue
+            val row = counts.getOrPut(kind) { LongArray(2) }
+            row[0] = row[0] + 1
+            row[1] = row[1] + file.length()
+        }
+        MediaKind.entries.associateWith { kind ->
+            val row = counts[kind]
+            if (row == null) 0 to 0L else row[0].toInt() to row[1]
+        }
     }
 
     suspend fun import(
@@ -210,6 +254,85 @@ class MediaRepository(private val context: Context) {
                 addedAt = target.lastModified(),
             ),
         )
+    }
+
+    // ---- folders and moves (issue #50) -----------------------------------
+
+    /**
+     * Moves [item] into [targetDir], which must live inside `media/`. A
+     * same-folder move is a no-op; name collisions get the usual ` (2)` suffix
+     * so nothing is overwritten. The returned item carries the new path, and
+     * projects that referenced the old one will show 素材已移动 and can be
+     * re-linked through the regular relink sheet.
+     */
+    suspend fun move(item: MediaItem, targetDir: File): MoveResult = withContext(Dispatchers.IO) {
+        val source = item.file
+        if (!source.isFile) return@withContext MoveResult.Missing
+        val root = AppDirs.mediaRoot.canonicalFile
+        val destinationDir = targetDir.canonicalFile
+        if (!isInside(root, destinationDir) || isHiddenFolder(root, destinationDir)) {
+            return@withContext MoveResult.Invalid("只能移动到媒体目录里的文件夹")
+        }
+        if (!destinationDir.isDirectory && !destinationDir.mkdirs() && !destinationDir.isDirectory) {
+            return@withContext MoveResult.Failed
+        }
+        val extension = MediaNaming.extensionOf(source.name)
+        val stem = MediaNaming.stemOf(source.name)
+        val destination = MediaNaming.uniqueName(destinationDir, stem, extension)
+        if (destination.absolutePath == source.absolutePath) {
+            return@withContext MoveResult.Success(item)
+        }
+        if (!source.renameTo(destination) || !destination.isFile) {
+            return@withContext MoveResult.Failed
+        }
+        MoveResult.Success(
+            item.copy(
+                file = destination,
+                name = destination.name,
+                sizeBytes = destination.length(),
+                addedAt = destination.lastModified(),
+            ),
+        )
+    }
+
+    /** Moves a batch, returning one result per item in the same order. */
+    suspend fun moveAll(items: List<MediaItem>, targetDir: File): List<MoveResult> =
+        items.map { move(it, targetDir) }
+
+    /**
+     * Creates a visible folder under [parent] (always inside `media/`). The
+     * name follows [MediaNaming] rules; an existing folder is reported as
+     * invalid rather than silently reused.
+     */
+    suspend fun createFolder(parent: File, name: String): FolderResult = withContext(Dispatchers.IO) {
+        val root = AppDirs.mediaRoot.canonicalFile
+        val base = parent.canonicalFile
+        if (!isInside(root, base)) return@withContext FolderResult.Invalid("文件夹必须位于媒体目录内")
+        val illegal = MediaNaming.illegalCharacters(name.trim())
+        if (name.isBlank()) return@withContext FolderResult.Invalid("名称不能为空")
+        if (illegal.isNotEmpty()) {
+            return@withContext FolderResult.Invalid("名称不能包含 \\ / : * ? \" < > |")
+        }
+        val cleaned = MediaNaming.sanitiseStem(name.trim())
+            .trim()
+            .trimStart('.')
+        if (cleaned.isEmpty()) return@withContext FolderResult.Invalid("名称不能为空")
+        if (cleaned == "." || cleaned == "..") return@withContext FolderResult.Invalid("名称无效")
+        if (!base.isDirectory && !base.mkdirs() && !base.isDirectory) {
+            return@withContext FolderResult.Failed
+        }
+        val dir = File(base, cleaned)
+        if (dir.exists()) return@withContext FolderResult.Invalid("同名文件夹已存在")
+        if (!dir.mkdirs()) return@withContext FolderResult.Failed
+        FolderResult.Success(dir)
+    }
+
+    /** Folder of [dir] relative to `media/`, for display (`""` for the root). */
+    fun relativeFolder(dir: File): String {
+        val root = AppDirs.mediaRoot.absoluteFile.toPath().normalize()
+        val target = dir.absoluteFile.toPath().normalize()
+        if (!target.startsWith(root)) return ""
+        return root.relativize(target).toString().replace(File.separatorChar, '/')
     }
 
     // ---- recycle bin (issue #33) ----------------------------------------
@@ -359,37 +482,63 @@ class MediaRepository(private val context: Context) {
         else -> "video/mp4"
     }
 
-    private fun list(dir: File, extensions: Set<String>, kind: MediaKind): List<MediaItem> {
-        val files = dir.listFiles() ?: return emptyList()
+    private fun list(
+        dir: File,
+        extensions: Set<String>,
+        kind: MediaKind,
+        recursive: Boolean = false,
+    ): List<MediaItem> {
+        val files = ArrayList<File>()
+        if (recursive) collectFiles(dir, files) else dir.listFiles()?.let(files::addAll)
         return files.asSequence()
             .filter { it.isFile && it.extension.lowercase(Locale.ROOT) in extensions }
-            .map { file ->
-                MediaItem(
-                    file = file,
-                    name = file.name,
-                    sizeBytes = file.length(),
-                    durationMs = if (kind == MediaKind.VIDEO || kind == MediaKind.AUDIO) durationMs(file) else 0L,
-                    isVideo = kind == MediaKind.VIDEO,
-                    addedAt = file.lastModified(),
-                    kind = kind,
-                )
-            }
+            .map { mediaItem(it, kind) }
             .sortedByDescending { it.addedAt }
             .toList()
     }
 
-    private fun tally(dir: File, extensions: Set<String>): Pair<Int, Long> {
-        val files = dir.listFiles() ?: return 0 to 0L
-        var count = 0
-        var bytes = 0L
-        for (f in files) {
-            if (f.isFile && f.extension.lowercase(Locale.ROOT) in extensions) {
-                count++
-                bytes += f.length()
+    /** Recursively lists media files, skipping hidden dirs such as `.trash`. */
+    private fun collectFiles(dir: File, out: MutableList<File>) {
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            when {
+                child.isDirectory -> if (!child.name.startsWith(".")) collectFiles(child, out)
+                child.isFile -> out += child
             }
         }
-        return count to bytes
     }
+
+    private fun collectFolders(dir: File, out: MutableList<File>) {
+        out += dir
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            if (child.isDirectory && !child.name.startsWith(".")) collectFolders(child, out)
+        }
+    }
+
+    private fun kindOf(file: File): MediaKind? = when (file.extension.lowercase(Locale.ROOT)) {
+        in videoExtensions -> MediaKind.VIDEO
+        in photoExtensions -> MediaKind.PHOTO
+        in audioExtensions -> MediaKind.AUDIO
+        else -> null
+    }
+
+    private fun mediaItem(file: File, kind: MediaKind): MediaItem = MediaItem(
+        file = file,
+        name = file.name,
+        sizeBytes = file.length(),
+        durationMs = if (kind == MediaKind.VIDEO || kind == MediaKind.AUDIO) durationMs(file) else 0L,
+        isVideo = kind == MediaKind.VIDEO,
+        addedAt = file.lastModified(),
+        kind = kind,
+    )
+
+    private fun isInside(root: File, candidate: File): Boolean =
+        candidate.toPath().startsWith(root.toPath())
+
+    /** True when [candidate] or one of its parents under [root] is hidden. */
+    private fun isHiddenFolder(root: File, candidate: File): Boolean =
+        root.toPath().relativize(candidate.toPath()).any { it.toString().startsWith(".") }
 
     private fun importOne(
         uri: Uri,

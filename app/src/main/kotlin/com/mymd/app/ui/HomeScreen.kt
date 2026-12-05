@@ -3,10 +3,8 @@ package com.mymd.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.webkit.MimeTypeMap
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -54,6 +52,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
@@ -111,7 +110,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -154,6 +152,7 @@ import com.mymd.app.ui.theme.Radii
 import com.mymd.app.ui.theme.Spacing
 import com.mymd.app.ui.util.formatDuration
 import com.mymd.app.ui.util.formatRelative
+import com.mymd.app.ui.util.MediaShare
 import com.mymd.app.ui.util.formatSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -257,7 +256,6 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
 
     // Issue #36: share + rename from the workbench.
     var renameTarget by remember { mutableStateOf<MediaItem?>(null) }
-    var renameStem by remember { mutableStateOf("") }
 
     suspend fun refresh() {
         val (v, p, a) = coroutineScope {
@@ -531,85 +529,16 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     }
 
     /**
-     * Shares [items] through the system chooser (issue #36). Files are exposed
-     * via the app's [FileProvider] with a read grant; the Intent carries no
-     * world-readable copy, so revoking the grant (chooser dismissed) leaves
-     * nothing behind.
+     * Shares [items] through the system chooser (issue #36); [MediaShare]
+     * owns the FileProvider URIs and the chooser probe.
      */
     fun shareMedia(items: List<MediaItem>) {
-        val existing = items.filter { it.file.isFile }
-        if (existing.isEmpty()) {
-            snack("文件不存在")
-            return
-        }
-        val uris = ArrayList<Uri>(existing.size)
-        val failures = existing.count { item ->
-            val uri = runCatching {
-                FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    item.file,
-                )
-            }.getOrNull()
-            if (uri != null) uris += uri
-            uri == null
-        }
-        if (uris.isEmpty()) {
-            snack("分享失败")
-            return
-        }
-        val types = existing.map { item ->
-            when (item.kind) {
-                MediaKind.VIDEO -> "video/*"
-                MediaKind.PHOTO -> "image/*"
-                MediaKind.AUDIO -> "audio/*"
-            }
-        }.toSet()
-        val mime = if (types.size == 1) types.first() else "*/*"
-        val send = if (uris.size == 1) {
-            Intent(Intent.ACTION_SEND).apply {
-                type = mime
-                putExtra(Intent.EXTRA_STREAM, uris.first())
-            }
-        } else {
-            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = mime
-                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            }
-        }
-        send.clipData = ClipData.newRawUri(
-            "MyMD",
-            uris.first(),
-        ).apply {
-            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
-        }
-        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        // A chooser always launches, so probe for a real handler first.
-        val handler = context.packageManager
-            .queryIntentActivities(send, 0)
-            .any { it.activityInfo.packageName != context.packageName }
-        if (!handler) {
-            Toast.makeText(context, "没有可用的分享应用", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val chooser = Intent.createChooser(send, "分享").apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val launched = runCatching {
-            context.startActivity(chooser)
-        }.isSuccess
-        if (!launched) {
-            Toast.makeText(context, "没有可用的分享应用", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (failures > 0) {
-            Toast.makeText(context, "部分文件无法分享", Toast.LENGTH_SHORT).show()
-        }
+        val result = MediaShare.share(context, items)
+        if (!result.shared) snack(result.message ?: "分享失败")
     }
 
     fun openRename(item: MediaItem) {
         renameTarget = item
-        renameStem = MediaNaming.stemOf(item.name)
     }
 
     /**
@@ -851,6 +780,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                                     selectedKeys = emptySet()
                                 },
                                 onSettings = { state.go(Screen.Settings) },
+                                onFiles = { state.go(Screen.FileManager) },
                                 onSearch = {
                                     searchOpen = !searchOpen
                                     if (!searchOpen) {
@@ -1164,69 +1094,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     }
 
     renameTarget?.let { item ->
-        val extension = MediaNaming.extensionOf(item.name)
-        val maxStem = MediaNaming.maxStemLength(extension)
-        val trimmed = renameStem.trim()
-        val error = MediaNaming.validationError(renameStem, extension)
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            containerColor = Palette.SurfaceHi,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("重命名") },
-            text = {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = renameStem,
-                            onValueChange = {
-                                renameStem = MediaNaming.limitStem(it, extension)
-                            },
-                            singleLine = true,
-                            isError = error != null && trimmed.isNotEmpty(),
-                            label = { Text("名称") },
-                            modifier = Modifier
-                                .weight(1f)
-                                .a11yLabel("文件名称，最多 $maxStem 个字符"),
-                        )
-                        if (extension.isNotEmpty()) {
-                            Text(
-                                text = extension,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Palette.Muted,
-                                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                            )
-                        }
-                    }
-                    val hint = when {
-                        error != null && trimmed.isNotEmpty() -> error
-                        trimmed.isEmpty() -> "名称不能为空"
-                        else -> "扩展名 $extension 保持不变 · 最多 $maxStem 个字符"
-                    }
-                    Text(
-                        text = hint,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (error != null) Palette.Danger else Palette.Muted,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { commitRename(item, renameStem) },
-                    enabled = error == null,
-                ) {
-                    Text(
-                        "保存",
-                        color = if (error == null) Palette.Accent else Palette.Muted,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) {
-                    Text("取消", color = Palette.Muted)
-                }
-            },
+        MediaRenameDialog(
+            item = item,
+            onDismiss = { renameTarget = null },
+            onConfirm = { commitRename(item, it) },
         )
     }
 
@@ -1596,6 +1467,7 @@ private fun HomeHeader(
     onSelect: () -> Unit,
     onSettings: () -> Unit,
     onSearch: () -> Unit,
+    onFiles: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val titleStyle = if (Palette.dark) {
@@ -1633,6 +1505,12 @@ private fun HomeHeader(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
+        Spacer(Modifier.width(4.dp))
+        GlassIconButton(
+            icon = Icons.Filled.FolderOpen,
+            description = "文件管理",
+            onClick = onFiles,
+        )
         Spacer(Modifier.width(4.dp))
         GlassIconButton(
             icon = Icons.Outlined.Search,

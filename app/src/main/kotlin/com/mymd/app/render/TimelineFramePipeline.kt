@@ -62,6 +62,15 @@ class TimelineFramePipeline(
 
     private var released = false
 
+    /** Decoded LUTs already uploaded to the compositor this run (issue #84). */
+    private val uploadedLuts = HashSet<String>()
+
+    /**
+     * Decodes an imported LUT by content hash for the export's effect passes
+     * (issue #84). Null makes a LUT pass read the identity cube.
+     */
+    var lutLoader: ((String) -> com.mymd.app.model.LutCube?)? = null
+
     /**
      * Draws the timeline frame at [timelineMs] into the compositor and blocks
      * until it has been submitted. [presentationTimeNs] is forwarded to EGL so
@@ -181,6 +190,15 @@ class TimelineFramePipeline(
             )
         }
         bindings[RenderPlanBuilder.BLACK_SOURCE] = DrawTexture(ensureBlackTexture())
+        // 3D LUTs an effect pass samples (issue #84): decode each once.
+        plan.effects.filter { it.isLut }.forEach { effect ->
+            val hash = effect.lutHash ?: return@forEach
+            if (hash in uploadedLuts) return@forEach
+            lutLoader?.invoke(hash)?.let { cube ->
+                uploadedLuts += hash
+                compositor.prepareLut(cube)
+            }
+        }
         return compositor.drawOpsSync(
             ops = ops,
             frameWidth = project.width,
@@ -188,6 +206,7 @@ class TimelineFramePipeline(
             textures = bindings,
             timeMs = ms,
             presentationTimeNs = presentationTimeNs,
+            effects = plan.effects,
         )
     }
 

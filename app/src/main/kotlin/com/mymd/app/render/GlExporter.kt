@@ -31,6 +31,7 @@ import com.mymd.app.edit.videoBitrateBps
 import com.mymd.app.edit.withoutMissingSources
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Project
+import com.mymd.app.model.isEffectTrack
 import com.mymd.app.model.effectiveDurationMs
 import java.io.File
 import java.io.FileFilter
@@ -63,6 +64,12 @@ class GlExporter(
      * be tested without an encoder.
      */
     private val compatibilityExporter: TimelineExporter = TimelineExporter(),
+    /**
+     * Decodes an imported LUT by content hash for the effect passes (issue
+     * #84). Null makes a LUT pass read the identity cube; the compatibility
+     * ffmpeg exporter cannot render effect tracks at all.
+     */
+    private val lutLoader: ((String) -> com.mymd.app.model.LutCube?)? = null,
 ) {
 
     /** Progress sink; [fraction] is 0..1 and [label] is Chinese UI copy. */
@@ -327,6 +334,7 @@ class GlExporter(
                     renderer.start(width, height)
                     renderer.setContentSize(project.width, project.height)
                     val frames = TimelineFramePipeline(renderer, project)
+                    frames.lutLoader = lutLoader
                     pipeline = frames
 
                     val startFrame = range?.let { frameOf(it.startMs, fps) } ?: 0
@@ -838,7 +846,8 @@ class GlExporter(
     private fun Project.usesGlOnlyEffects(): Boolean =
         !colorAdjust.isNeutral ||
             tracks.any { track ->
-                track.clips.any { clip -> clip.blend != BlendMode.NORMAL || clip.mask != null }
+                track.kind.isEffectTrack ||
+                    track.clips.any { clip -> clip.blend != BlendMode.NORMAL || clip.mask != null }
             }
 
     private fun uniqueOutput(

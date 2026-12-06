@@ -94,6 +94,16 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             requestFrame()
         }
 
+    /**
+     * Decodes an imported LUT by content hash for the effect passes (issue
+     * #84). Set by the editor because the view has no cache/context wiring of
+     * its own; null disables LUT passes (they fall back to identity).
+     */
+    var lutLoader: ((String) -> com.mymd.app.model.LutCube?)? = null
+
+    /** Hashes already handed to the compositor; avoids re-reading the file. */
+    private val uploadedLuts = HashSet<String>()
+
     /** `代理预览` auto mode: prefer a generated 540p proxy when one exists. */
     var proxyEnabled: Boolean = true
         set(value) {
@@ -299,6 +309,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         releasePipeline()
         compositor?.stop()
         compositor = null
+        uploadedLuts.clear()
         RenderArbiter.setPreviewOpenSlots(0)
         lastRenderedPositionMs = Long.MIN_VALUE
     }
@@ -316,6 +327,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         releasePipeline()
         compositor?.stop()
         compositor = null
+        uploadedLuts.clear()
         RenderArbiter.setPreviewOpenSlots(0)
         if (callbacksRegistered) {
             context.applicationContext.unregisterComponentCallbacks(this)
@@ -570,12 +582,14 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         // The compositor binds the plan's ops itself; it never recomputes
         // geometry (issue #73).
         bindings[RenderPlanBuilder.BLACK_SOURCE] = DrawTexture(ensureBlackTexture(compositor))
+        uploadPlanLuts(compositor, plan.effects)
         compositor.drawOps(
             ops = plan.composeAt(ms).filter { it.needsTexture },
             frameWidth = project.width,
             frameHeight = project.height,
             textures = bindings,
             timeMs = ms,
+            effects = plan.effects,
         )
         lastRenderedPositionMs = ms
         forceDraw = false
@@ -584,6 +598,22 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         }
         if (playing) countFrame(nowNs)
         checkAudioDrift(nowNs, project)
+    }
+
+    /**
+     * Uploads the 3D LUT textures the frame's effect passes will sample
+     * (issue #84). [GlPreviewView.lutLoader] decodes the cached `.cube`; a
+     * missing file logs once and the compositor substitutes an identity cube.
+     */
+    private fun uploadPlanLuts(compositor: GlCompositor, effects: List<com.mymd.app.model.EffectSpec>) {
+        val loader = lutLoader ?: return
+        effects.filter { it.isLut }.forEach { effect ->
+            val hash = effect.lutHash ?: return@forEach
+            if (hash in uploadedLuts) return@forEach
+            val cube = loader(hash) ?: return@forEach
+            uploadedLuts += hash
+            compositor.prepareLut(cube)
+        }
     }
 
     // ---- decoders ------------------------------------------------------------

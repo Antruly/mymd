@@ -20,6 +20,9 @@ enum class EditorTool(val label: String) {
     ADJUST("调节"),
     BLEND("混合"),
     MASK("蒙版"),
+    /** 特效 / 滤镜 tracks (issue #84). */
+    EFFECT("特效"),
+    FILTER("滤镜"),
     RATIO("比例"),
     EXPORT("导出"),
 
@@ -56,6 +59,8 @@ object EditorToolRows {
         TrackKind.VIDEO, TrackKind.AUDIO -> EditorToolRow.CLIP
         TrackKind.TEXT -> EditorToolRow.TEXT
         TrackKind.STICKER -> EditorToolRow.STICKER
+        // An effect item is selected: its row is the strength/clip row.
+        TrackKind.EFFECT, TrackKind.FILTER -> EditorToolRow.CLIP
     }
 
     /** Contextual actions of [kind], in display order. */
@@ -75,6 +80,8 @@ object EditorToolRows {
             EditorTool.ADJUST,
             EditorTool.BLEND,
             EditorTool.MASK,
+            EditorTool.EFFECT,
+            EditorTool.FILTER,
             EditorTool.RATIO,
             EditorTool.EXPORT,
         )

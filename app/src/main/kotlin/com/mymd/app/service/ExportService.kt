@@ -15,6 +15,7 @@ import android.util.Log
 import com.mymd.app.MainActivity
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.ExportStateStore
+import com.mymd.app.data.LutStore
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.edit.CoverSelection
 import com.mymd.app.edit.ExportCodec
@@ -186,7 +187,10 @@ class ExportService : Service() {
 
     private fun launchExport(project: Project, settings: ExportSettings, resume: ExportState?) {
         val store = ExportStateStore(projectStore)
-        val runner = GlExporter()
+        // Imported LUTs live in the app cache; the exporter decodes one per
+        // content hash on first use (issue #84).
+        val luts = LutStore(this)
+        val runner = GlExporter(lutLoader = luts::loadCube)
         exporter = runner
         val stageListener = GlExporter.StageListener { stage, output, audioDir, resumed ->
             activeStage = stage

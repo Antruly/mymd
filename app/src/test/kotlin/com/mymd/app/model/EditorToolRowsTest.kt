@@ -23,6 +23,8 @@ class EditorToolRowsTest {
                 EditorTool.ADJUST,
                 EditorTool.BLEND,
                 EditorTool.MASK,
+                EditorTool.EFFECT,
+                EditorTool.FILTER,
                 EditorTool.RATIO,
                 EditorTool.EXPORT,
             ),

@@ -164,6 +164,12 @@ fun TimelinePreview(
     onUsingProxy: (Boolean) -> Unit = {},
     /** Fired once when the measured preview rate stays below 20 fps (#22). */
     onSlowFrameRate: () -> Unit = {},
+    /**
+     * Decodes an imported LUT by content hash for the effect passes (issue
+     * #84). Null makes a LUT pass read the identity, which only happens in
+     * the debug harness.
+     */
+    lutLoader: ((String) -> com.mymd.app.model.LutCube?)? = null,
 ) {
     val player = playback.player
     val bitmaps = remember { mutableStateMapOf<String, androidx.compose.ui.graphics.ImageBitmap>() }
@@ -182,6 +188,7 @@ fun TimelinePreview(
     val latestOnSlowFrameRate by rememberUpdatedState(onSlowFrameRate)
     val latestProxyDir by rememberUpdatedState(proxyProjectDir)
     val latestProxyEnabled by rememberUpdatedState(proxyEnabled)
+    val latestLutLoader by rememberUpdatedState(lutLoader)
     LaunchedEffect(previewBackend) { glFailed = false }
 
     // Inline editing is local to the preview: double tap starts it, back or a
@@ -544,6 +551,7 @@ fun TimelinePreview(
                             this.onSlowFrameRate = { latestOnSlowFrameRate() }
                             this.proxyProjectDir = latestProxyDir
                             this.proxyEnabled = latestProxyEnabled
+                            this.lutLoader = { hash -> latestLutLoader?.invoke(hash) }
                             // The compositor publishes the letterboxed
                             // picture rect whenever the surface or the project
                             // aspect changes (issue #49).

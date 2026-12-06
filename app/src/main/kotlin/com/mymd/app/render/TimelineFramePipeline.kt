@@ -75,8 +75,17 @@ class TimelineFramePipeline(
      * Draws the timeline frame at [timelineMs] into the compositor and blocks
      * until it has been submitted. [presentationTimeNs] is forwarded to EGL so
      * the encoder sees the timeline timestamp. Returns false on pipeline loss.
+     *
+     * [readback] is true only when the caller will read the pixels back to the
+     * CPU (the consistency harness). That is the only place a `glFinish` runs
+     * (issue #85): the export's encoder surface and the preview's display
+     * surface never need one.
      */
-    fun renderAt(timelineMs: Long, presentationTimeNs: Long? = null): Boolean {
+    fun renderAt(
+        timelineMs: Long,
+        presentationTimeNs: Long? = null,
+        readback: Boolean = false,
+    ): Boolean {
         if (released) return false
         val ms = timelineMs.coerceAtLeast(0L)
         syncSlots(ms)
@@ -207,6 +216,7 @@ class TimelineFramePipeline(
             timeMs = ms,
             presentationTimeNs = presentationTimeNs,
             effects = plan.effects,
+            readback = readback,
         )
     }
 

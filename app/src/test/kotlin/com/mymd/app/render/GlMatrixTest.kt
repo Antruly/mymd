@@ -147,4 +147,16 @@ class GlMatrixTest {
         val st = GlMatrix.multiply(scale, translate)
         assertPoint(3f, 0f, st, 1f, 0f)
     }
+
+    @Test
+    fun multiplyIntoMatchesAllocatingMultiply() {
+        val translate = GlMatrix.modelMatrix(0.5f, -0.25f, 1f, 1f, 12f)
+        val scale = GlMatrix.pixelMatrix(1920, 1080, 640f, 360f, -15f)
+        // Reused buffers keep their identity across calls (#85).
+        val out = FloatArray(16)
+        GlMatrix.multiplyInto(out, translate, scale)
+        assertArrayEquals(GlMatrix.multiply(translate, scale), out, 0f)
+        GlMatrix.multiplyInto(out, scale, translate)
+        assertArrayEquals(GlMatrix.multiply(scale, translate), out, 0f)
+    }
 }

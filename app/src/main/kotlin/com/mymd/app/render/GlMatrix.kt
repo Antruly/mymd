@@ -125,6 +125,19 @@ object GlMatrix {
     fun multiply(a: FloatArray, b: FloatArray): FloatArray {
         require(a.size == 16 && b.size == 16) { "4x4 matrices expected" }
         val out = FloatArray(16)
+        multiplyInto(out, a, b)
+        return out
+    }
+
+    /**
+     * `out = a · b`, written into [out] without allocating (issue #85). [out]
+     * may alias neither [a] nor [b].
+     */
+    fun multiplyInto(out: FloatArray, a: FloatArray, b: FloatArray) {
+        require(a.size == 16 && b.size == 16 && out.size == 16) {
+            "4x4 matrices expected"
+        }
+        require(out !== a && out !== b) { "out must be a distinct buffer" }
         for (column in 0 until 4) {
             for (row in 0 until 4) {
                 var sum = 0f
@@ -134,7 +147,6 @@ object GlMatrix {
                 out[column * 4 + row] = sum
             }
         }
-        return out
     }
 
     /** Transforms the 2D point `(x, y)` and returns homogeneous `(x', y', z', w')`. */

@@ -135,7 +135,7 @@ object ConsistencyCheck {
             compositor.start(width, height)
             compositor.setContentSize(project.width, project.height)
             pipeline = TimelineFramePipeline(compositor, project)
-            if (!pipeline.renderAt(timeMs)) return null
+            if (!pipeline.renderAt(timeMs, readback = true)) return null
             var image: Image? = null
             val deadline = System.nanoTime() + 2_000_000_000L
             while (image == null && System.nanoTime() < deadline) {

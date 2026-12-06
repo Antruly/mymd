@@ -20,21 +20,29 @@ class EditorToolRowsTest {
                 EditorTool.TEXT,
                 EditorTool.STICKER,
                 EditorTool.PIP,
-                EditorTool.ADJUST,
-                EditorTool.BLEND,
-                EditorTool.MASK,
                 EditorTool.EFFECT,
                 EditorTool.FILTER,
-                EditorTool.RATIO,
-                EditorTool.EXPORT,
+                EditorTool.MORE,
             ),
             EditorToolRows.contextualTools(null),
         )
-        // History closes every row, so undo/redo stay reachable (#68 §3).
-        assertEquals(
-            listOf(EditorTool.UNDO, EditorTool.REDO),
-            EditorToolRows.toolsFor(null).takeLast(2),
-        )
+        // Eight primary slots is the cap (#94): history lives in the header,
+        // and 导出 lives in the header, so neither takes a row slot.
+        assertEquals(8, EditorToolRows.toolsFor(null).size)
+        assertEquals(EditorToolRows.contextualTools(null), EditorToolRows.toolsFor(null))
+        assertTrue(EditorTool.UNDO !in EditorToolRows.toolsFor(null))
+        assertTrue(EditorTool.REDO !in EditorToolRows.toolsFor(null))
+    }
+
+    @Test
+    fun moreIsTheOnlyWayToProjectPanelsInTheSecondarySheet() {
+        val row = EditorToolRows.contextualTools(null)
+        // 调节 / 比例 / 蒙版 / 混合 are reachable from the 更多 sheet only.
+        assertTrue(EditorTool.MORE in row)
+        assertTrue(EditorTool.ADJUST !in row)
+        assertTrue(EditorTool.RATIO !in row)
+        assertTrue(EditorTool.MASK !in row)
+        assertTrue(EditorTool.BLEND !in row)
     }
 
     @Test
@@ -74,6 +82,8 @@ class EditorToolRowsTest {
     fun rowsReplaceInsteadOfAppend() {
         val projectRow = EditorToolRows.contextualTools(null).toSet()
         val clipRow = EditorToolRows.contextualTools(TrackKind.VIDEO).toSet()
-        assertTrue(projectRow.intersect(clipRow).isEmpty())
+        // 更多 is shared by both rows: it opens the project sheet on the
+        // primary row and the clip action dialog on the clip row (#94).
+        assertEquals(setOf(EditorTool.MORE), projectRow.intersect(clipRow))
     }
 }

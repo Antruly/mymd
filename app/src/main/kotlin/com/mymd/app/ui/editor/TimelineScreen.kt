@@ -206,6 +206,7 @@ import com.mymd.app.model.LutRef
 import com.mymd.app.model.clipEffectLabel
 import com.mymd.app.model.isEffectItem
 import com.mymd.app.model.EditorTool
+import com.mymd.app.model.EditorToolRow
 import com.mymd.app.model.EditorToolRows
 import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
@@ -395,6 +396,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var batchSpeedDialog by remember { mutableStateOf(false) }
     var batchSpeedValue by remember { mutableFloatStateOf(1f) }
     var addSheet by remember { mutableStateOf(false) }
+    // 更多 on the primary tool row: 调节 / 比例 / 蒙版 / 混合 live here (#94).
+    var moreSheet by remember { mutableStateOf(false) }
     var stickerSheetFor by remember { mutableStateOf<String?>(null) }
     var pendingStickerClipId by remember { mutableStateOf<String?>(null) }
     var longPressClip by remember { mutableStateOf<Clip?>(null) }
@@ -2450,8 +2453,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             EditorTool.SPLIT -> current.hasSplittableClipAt(playback.playheadMs)
                             EditorTool.EXPORT -> export?.running != true
                             EditorTool.SPEED, EditorTool.VOLUME, EditorTool.ANIMATION,
-                            EditorTool.COPY, EditorTool.DELETE, EditorTool.MORE,
+                            EditorTool.COPY, EditorTool.DELETE,
                             EditorTool.STYLE, EditorTool.POSITION -> clip != null
+                            // 更多 is project-row (opens the sheet) or clip-row
+                            // (clip actions dialog); only the latter needs a clip.
+                            EditorTool.MORE -> EditorToolRows.rowFor(kind) ==
+                                EditorToolRow.PROJECT || clip != null
                             else -> true
                         }
                     },
@@ -2528,7 +2535,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             }
                             EditorTool.COPY -> clip?.let { duplicateClip(it) }
                             EditorTool.DELETE -> clip?.let { deleteClip(it) }
-                            EditorTool.MORE -> clip?.let { longPressClip = it }
+                            EditorTool.MORE -> if (EditorToolRows.rowFor(kind) ==
+                                EditorToolRow.PROJECT
+                            ) {
+                                moreSheet = true
+                            } else {
+                                clip?.let { longPressClip = it }
+                            }
 
                             // Text / sticker row.
                             EditorTool.STYLE -> openPanel(
@@ -2558,6 +2571,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     }
     val headerSlot: @Composable () -> Unit = {
         if (current != null) {
+            // History moved from the tool row to the header (#94), so eight
+            // primary tools fit without scrolling.
+            val canUndo = remember(historyVersion) { history.canUndo }
+            val canRedo = remember(historyVersion) { history.canRedo }
             EditorHeader(
                 title = current.name,
                 onBack = ::handleBack,
@@ -2565,6 +2582,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 exportEnabled = export?.running != true,
                 onTitleClick = ::beginRename,
                 onCleanupVault = ::requestVaultCleanup,
+                canUndo = canUndo,
+                canRedo = canRedo,
+                onUndo = { undo() },
+                onRedo = { redo() },
                 selectionCount = if (multiSelect) selectedClipIds.size else null,
                 onSelectAll = ::selectAllOnCurrentTrack,
                 onCancelSelection = {
@@ -3135,6 +3156,31 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         )
     }
 
+    if (moreSheet) {
+        MoreToolsSheet(
+            active = { tool ->
+                when (tool) {
+                    EditorTool.ADJUST -> panelKind == EditorPanelKind.ADJUST
+                    EditorTool.RATIO -> panelKind == EditorPanelKind.RATIO
+                    EditorTool.MASK -> panelKind == EditorPanelKind.MASK
+                    EditorTool.BLEND -> panelKind == EditorPanelKind.BLEND
+                    else -> false
+                }
+            },
+            onDismiss = { moreSheet = false },
+            onPick = { tool ->
+                moreSheet = false
+                when (tool) {
+                    EditorTool.ADJUST -> openPanel(EditorPanelKind.ADJUST)
+                    EditorTool.RATIO -> openPanel(EditorPanelKind.RATIO)
+                    EditorTool.MASK -> openPanel(EditorPanelKind.MASK)
+                    EditorTool.BLEND -> openPanel(EditorPanelKind.BLEND)
+                    else -> Unit
+                }
+            },
+        )
+    }
+
     val pickerTarget = stickerSheetFor
     if (pickerTarget != null) {
         val target = pickerTarget.takeIf { it.isNotBlank() }
@@ -3565,8 +3611,11 @@ private fun TrackAddRow(onAdd: (TrackKind) -> Unit) {
 
 /**
  * Contextual tool row (issue #68). [tools] comes from [EditorToolRows], so the
- * row is replaced — not appended — when the selection changes. Eight project
- * items at 36 dp still fit portrait: narrow screens scroll horizontally.
+ * row is replaced — not appended — when the selection changes.
+ *
+ * Portrait: one equal-width slot per tool (issue #94). Eight slots at 1f
+ * weight share the full width, so the row never scrolls sideways and the last
+ * slot is never clipped. Landscape keeps the vertical 56×40 rail.
  */
 @Composable
 private fun ContextualToolRow(
@@ -3575,9 +3624,9 @@ private fun ContextualToolRow(
     active: (EditorTool) -> Boolean,
     onTool: (EditorTool) -> Unit,
 ) {
-    // Fills the 56 dp bottom bar. Portrait scrolls sideways; the landscape
-    // rail is narrower than its column, so the row turns into a scrolling
-    // column instead (doc rule 4, #90).
+    // Fills the 56 dp bottom bar. Portrait gives every slot an equal share;
+    // the landscape rail is narrower than its column, so the row turns into a
+    // scrolling column instead (doc rule 4, #90).
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val vertical = maxWidth < maxHeight
         if (vertical) {
@@ -3598,23 +3647,168 @@ private fun ContextualToolRow(
                 }
             }
         } else {
-            val gap = Spacing.xs
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(EditorLayout.TOOL_ROW_DP.dp)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(gap),
+                    .padding(horizontal = Spacing.md),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tools.forEach { tool ->
-                    EditorToolButton(
+                    ToolRowSlot(
                         tool = tool,
                         enabled = enabled(tool),
                         active = active(tool),
                         onClick = { onTool(tool) },
+                        modifier = Modifier.weight(1f),
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One primary-row slot (issue #94): equal width, 56 dp high, a 20 dp icon over
+ * a 10 sp label, and a 2 dp accent underline while its panel is open. There is
+ * no pill background, so eight slots fit a 360 dp wide screen at ≥ 44 dp each.
+ */
+@Composable
+private fun ToolRowSlot(
+    tool: EditorTool,
+    enabled: Boolean,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tint = when {
+        !enabled -> Palette.Muted.copy(alpha = 0.4f)
+        active -> Palette.Accent
+        else -> Palette.Ink
+    }
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .then(
+                if (enabled) Modifier.clickable(onClickLabel = tool.label, onClick = onClick) else Modifier,
+            )
+            .a11yButton(
+                tool.label,
+                selected = active,
+                enabled = enabled,
+                onTap = onClick,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = toolIcon(tool),
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = tool.label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Spacer(Modifier.height(2.dp))
+        Box(
+            Modifier
+                .width(24.dp)
+                .height(2.dp)
+                .background(if (active) Palette.Accent else Color.Transparent),
+        )
+    }
+}
+
+/**
+ * 更多 sheet of the primary tool row (issue #94): keeps 调节 / 比例 / 蒙版 /
+ * 混合 one tap away without spending four of the row's eight slots. Picking an
+ * entry closes the sheet and opens the same secondary panel the row used to.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MoreToolsSheet(
+    active: (EditorTool) -> Boolean,
+    onDismiss: () -> Unit,
+    onPick: (EditorTool) -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Palette.SurfaceHi,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                "更多",
+                style = MaterialTheme.typography.titleLarge,
+                color = Palette.Ink,
+            )
+            Text(
+                "调节 · 比例 · 蒙版 · 混合",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    EditorTool.ADJUST,
+                    EditorTool.RATIO,
+                    EditorTool.MASK,
+                    EditorTool.BLEND,
+                ).forEach { tool ->
+                    val selected = active(tool)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(72.dp)
+                            .clip(Radii.controlShape)
+                            .background(
+                                if (selected) Palette.Accent.copy(alpha = 0.16f)
+                                else Palette.Surface.copy(alpha = 0.6f),
+                            )
+                            .border(
+                                1.dp,
+                                if (selected) Palette.Accent else Palette.Line,
+                                Radii.controlShape,
+                            )
+                            .clickable(
+                                onClickLabel = tool.label,
+                                onClick = { onPick(tool) },
+                            )
+                            .a11yButton(tool.label, selected = selected) {
+                                onPick(tool)
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = toolIcon(tool),
+                            contentDescription = null,
+                            tint = if (selected) Palette.Accent else Palette.Ink,
+                            modifier = Modifier.size(IconSize.md),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = tool.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) Palette.Accent else Palette.Ink,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -4424,6 +4618,14 @@ private fun EditorHeader(
      * band, so it drops its own status-bar inset and vertical padding.
      */
     compact: Boolean = false,
+    /**
+     * History pair (issue #94). The primary tool row is capped at eight slots,
+     * so 撤销/重做 sit beside the title instead of taking two row slots.
+     */
+    canUndo: Boolean = false,
+    canRedo: Boolean = false,
+    onUndo: (() -> Unit)? = null,
+    onRedo: (() -> Unit)? = null,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Row(
@@ -4488,6 +4690,20 @@ private fun EditorHeader(
                 .padding(vertical = 4.dp),
         )
         Spacer(Modifier.width(8.dp))
+        if (onUndo != null && onRedo != null && (canUndo || canRedo)) {
+            GlassIconButton(
+                icon = Icons.AutoMirrored.Outlined.Undo,
+                description = "撤销",
+                onClick = { if (canUndo) onUndo() },
+            )
+            Spacer(Modifier.width(4.dp))
+            GlassIconButton(
+                icon = Icons.AutoMirrored.Outlined.Redo,
+                description = "重做",
+                onClick = { if (canRedo) onRedo() },
+            )
+            Spacer(Modifier.width(4.dp))
+        }
         if (onCleanupVault != null) {
             Box {
                 GlassIconButton(

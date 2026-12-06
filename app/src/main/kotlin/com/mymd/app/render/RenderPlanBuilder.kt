@@ -4,6 +4,7 @@ import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.Project
+import com.mymd.app.model.SpeedCurve
 import com.mymd.app.model.TextAnimFrame
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.TransitionOverlap
@@ -11,6 +12,7 @@ import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.effectiveClips
 import com.mymd.app.model.endMs
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.stickerSidePx
@@ -78,7 +80,49 @@ object RenderPlanBuilder {
             fps = project.fps,
             durationMs = project.effectiveDurationMs(),
             layers = layers,
+            audio = audioLayers(project),
         )
+    }
+
+    // ---- audio ---------------------------------------------------------------
+
+    /**
+     * Audio entries of every clip that can make sound (issue #70): VIDEO and
+     * AUDIO clips with a real source. Images are skipped. Muting is folded in
+     * here, so `audioLayer.volumeAt` is the one gain query for both preview
+     * and export; the keyframe list itself stays exactly the clip's.
+     */
+    private fun audioLayers(project: Project): List<AudioLayer> {
+        val result = mutableListOf<AudioLayer>()
+        project.tracks.forEachIndexed { index, track ->
+            if (track.kind != TrackKind.VIDEO && track.kind != TrackKind.AUDIO) {
+                return@forEachIndexed
+            }
+            track.effectiveClips().forEach { placed ->
+                val clip = placed.clip
+                if (clip.sourcePath.isBlank() || isImagePath(clip.sourcePath)) {
+                    return@forEach
+                }
+                val muted = track.muted || clip.muted ||
+                    (!project.originalAudio && track.kind == TrackKind.VIDEO)
+                result += AudioLayer(
+                    clipId = clip.id,
+                    trackIndex = index,
+                    startMs = placed.startMs,
+                    endMs = placed.endMs,
+                    sourceSpanMs = (clip.outMs - clip.inMs).coerceAtLeast(0L),
+                    speed = clip.speed,
+                    speedCurve = clip.speedCurve,
+                    staticVolume = clip.volume,
+                    volumeKeyframes = clip.keyframes.filter {
+                        it.property == KeyframeEval.VOLUME
+                    },
+                    isVideo = track.kind == TrackKind.VIDEO,
+                    muted = muted,
+                )
+            }
+        }
+        return result
     }
 
     /**
@@ -177,6 +221,9 @@ object RenderPlanBuilder {
             source = sourceOf(clip),
             clipId = clip.id,
             sourceKey = sourceKey,
+            sourceSpanMs = (clip.outMs - clip.inMs).coerceAtLeast(0L),
+            speed = clip.speed,
+            speedCurve = clip.speedCurve,
         )
     }
 
@@ -410,8 +457,10 @@ object RenderPlanBuilder {
 
     private fun localMs(clip: Clip, timelineMs: Long, startMs: Long): Long {
         val offset = (timelineMs - startMs).coerceAtLeast(0L)
+        val span = KeyframeEval.clipSpanMs(clip)
+        clip.speedCurve?.let { return it.sourceOffsetMs(span, offset) }
         val speed = clip.speed.toDouble().takeIf { it > 0.0 } ?: 1.0
-        return (offset * speed).toLong().coerceIn(0L, KeyframeEval.clipSpanMs(clip))
+        return (offset * speed).toLong().coerceIn(0L, span)
     }
 
     private fun kindOf(project: Project, track: Track, clip: Clip): LayerKind {

@@ -233,6 +233,98 @@ object EditPlan {
     /** 3500 -> "3.500" */
     fun seconds(ms: Long): String = String.format(Locale.US, "%.3f", ms / 1000.0)
 
+    /**
+     * `setpts` retiming for a 曲线变速 clip (issue #70). Both preview and
+     * export read the curve's own [SpeedCurve.retimeSegments]; this function
+     * only turns those windows into an ffmpeg expression, so the export cannot
+     * drift from the preview's mapping.
+     *
+     * `PTS*TB` is source seconds. Inside a window the speed changes linearly,
+     * so the timeline time is the integral of `1/v`: `t0 + ln(v/v0) / k`.
+     * Windows are emitted as a nested `if` on the source time; the last one is
+     * the else branch. A uniform curve degenerates to `1/v*PTS`.
+     */
+    fun speedCurveSetpts(curve: com.mymd.app.model.SpeedCurve, sourceSpanMs: Long): String {
+        val span = sourceSpanMs.coerceAtLeast(1L)
+        val segments = curve.retimeSegments(span)
+        if (segments.size == 1 && segments.first().isFlat) {
+            val speed = segments.first().speedFrom.coerceAtLeast(0.01)
+            return "setpts=${decimal((1.0 / speed).toFloat())}*PTS"
+        }
+        fun inner(segment: com.mymd.app.model.SpeedRetimeSegment): String {
+            val t0 = decimal((segment.timelineFromMs / 1000.0).toFloat())
+            val src0 = segment.sourceFromMs / 1000.0
+            val src1 = segment.sourceToMs / 1000.0
+            val v0 = segment.speedFrom
+            val v1 = segment.speedTo
+            val du = src1 - src0
+            if (segment.isFlat || du <= 1e-9 || v0 <= 0.0) {
+                return "($t0+(PTS*TB-${decimal(src0.toFloat())})/${decimal(v0.toFloat())})"
+            }
+            val k = (v1 - v0) / du
+            return "($t0+log((${decimal(v0.toFloat())}+${decimal(k.toFloat())}*" +
+                "(PTS*TB-${decimal(src0.toFloat())}))/${decimal(v0.toFloat())})/" +
+                decimal(k.toFloat()) + ")"
+        }
+        val nested = StringBuilder()
+        var depth = 0
+        segments.dropLast(1).forEach { segment ->
+            nested.append("if(lt(PTS*TB,${decimal((segment.sourceToMs / 1000.0).toFloat())}),")
+            nested.append(inner(segment)).append(',')
+            depth++
+        }
+        nested.append(inner(segments.last()))
+        repeat(depth) { nested.append(')') }
+        return "setpts=($nested)/TB"
+    }
+
+    /**
+     * `volume='…':eval=frame` for a clip's volume keyframes (issue #70). The
+     * keyframes are source-local, so the expression uses the filter's `t` after
+     * `atrim+asetpts`. Returns null when the clip has no volume keys; the
+     * envelope then needs no filter and `Clip.volume` is applied as before.
+     */
+    fun volumeEnvelopeFilter(
+        keyframes: List<com.mymd.app.model.Keyframe>,
+        fallback: Float,
+        sourceSpanMs: Long,
+    ): String? {
+        val keys = keyframes
+            .filter { it.property == com.mymd.app.model.KeyframeEval.VOLUME }
+            .sortedBy { it.atMs }
+        if (keys.isEmpty()) return null
+        val span = sourceSpanMs.coerceAtLeast(0L)
+        val points = mutableListOf<Pair<Double, Float>>()
+        val first = keys.first()
+        if (first.atMs > 0L) points += 0.0 to first.value
+        keys.forEach { points += (it.atMs / 1000.0) to it.value.coerceIn(0f, 2f) }
+        val last = keys.last()
+        if (last.atMs < span) points += (span / 1000.0) to last.value.coerceIn(0f, 2f)
+        if (points.size == 1) {
+            return "volume=${decimal(points.first().second)}:eval=frame"
+        }
+        fun segmentValue(a: Pair<Double, Float>, b: Pair<Double, Float>): String {
+            val dt = b.first - a.first
+            if (dt <= 1e-9) return decimal(b.second)
+            return "(${decimal(a.second)}+(${decimal(b.second)}-${decimal(a.second)})*" +
+                "(t-${decimal(a.first.toFloat())})/${decimal(dt.toFloat())})"
+        }
+        val nested = StringBuilder()
+        var depth = 0
+        for (index in 0 until points.size - 1) {
+            val a = points[index]
+            val b = points[index + 1]
+            if (index == points.size - 2) break
+            nested.append("if(lt(t,${decimal(b.first.toFloat())}),")
+            nested.append(segmentValue(a, b)).append(',')
+            depth++
+        }
+        nested.append(segmentValue(points[points.size - 2], points.last()))
+        repeat(depth) { nested.append(')') }
+        val expr = nested.toString().replace(",", "\\,")
+        return "volume='$expr':eval=frame"
+    }
+
     /** x, y, w, h in pixels: clamped to the frame, forced even, w/h >= 2. */
     fun pixelRect(rect: MosaicRect, videoWidth: Int, videoHeight: Int): IntArray {
         require(rect.left.isFinite() && rect.top.isFinite() &&

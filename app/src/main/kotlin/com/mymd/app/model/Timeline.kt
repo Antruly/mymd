@@ -17,9 +17,17 @@ const val MAX_ZOOM_PX_PER_SEC = 640f
 /** Shortest clip a trim or split may leave behind (spec §3, §5.2). */
 const val MIN_CLIP_MS = 100L
 
-/** Slowest and fastest playback a clip accepts (EDITOR-SPEC §5.3). */
-const val MIN_CLIP_SPEED = 0.25f
-const val MAX_CLIP_SPEED = 4f
+/**
+ * Slowest and fastest playback a clip accepts (EDITOR-SPEC §5.3). Raised from
+ * 0.25–4× to 0.1–8× for the 曲线变速 editor (issue #70); the regular slider
+ * still exposes the 0.25–4× presets.
+ */
+const val MIN_CLIP_SPEED = MIN_CURVE_SPEED
+const val MAX_CLIP_SPEED = MAX_CURVE_SPEED
+
+/** Lower/upper bounds of the regular 变速 slider (EDITOR-SPEC §5.3). */
+const val REGULAR_MIN_SPEED = 0.25f
+const val REGULAR_MAX_SPEED = 4f
 
 /** Longest audio fade the inspector accepts (spec §10: 0–5 s). */
 const val MAX_FADE_MS = 5_000
@@ -184,6 +192,12 @@ data class Clip(
     val outMs: Long,
     val timelineStartMs: Long,
     val speed: Float = 1f,
+    /**
+     * Optional 曲线变速 (issue #70). Null means the regular, constant [speed].
+     * When present the curve defines duration and source/time mapping and
+     * [speed] caches its average rate for code that only knows one number.
+     */
+    val speedCurve: SpeedCurve? = null,
     /** 0..2, i.e. 0–200 % (EDITOR-SPEC §10). Kept per clip, not per track. */
     val volume: Float = 1f,
     /** Mutes this clip's audio without losing its [volume] setting. */
@@ -486,7 +500,13 @@ fun wrapTextLines(text: String, maxWidthPx: Float, measure: (String) -> Float): 
 }
 
 /** Timeline length of one clip after speed: `(out - in) / speed`. */
-fun Clip.durationMs(): Long = ((outMs - inMs) / speed.toDouble()).toLong().coerceAtLeast(0L)
+fun Clip.durationMs(): Long {
+    val span = (outMs - inMs).coerceAtLeast(0L)
+    val curve = speedCurve
+    if (curve != null) return curve.durationMs(span)
+    val rate = speed.toDouble().takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+    return (span / rate).toLong().coerceAtLeast(0L)
+}
 
 /**
  * Source span this clip plays at 1×, i.e. the length it would have without the
@@ -498,6 +518,9 @@ fun Clip.sourceSpanMs(): Long = (outMs - inMs).coerceAtLeast(0L)
  * Returns a copy with [speed] clamped to [MIN_CLIP_SPEED]..[MAX_CLIP_SPEED]
  * and keyframe times retimed so their on-timeline positions follow the new
  * rate (EDITOR-SPEC §5.3). All writes to `Clip.speed` should go through here.
+ *
+ * A curve (issue #70) is cleared: setting a regular speed makes the clip
+ * flat again, so the cached average and the curve cannot disagree.
  */
 fun Clip.withSpeed(value: Float): Clip {
     val clamped = if (value.isFinite()) {
@@ -505,12 +528,28 @@ fun Clip.withSpeed(value: Float): Clip {
     } else {
         speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
     }
-    if (clamped == speed) return this
+    if (clamped == speed && speedCurve == null) return this
     return copy(
         speed = clamped,
+        speedCurve = null,
         keyframes = KeyframeEval.retimeKeyframes(this, oldSpeed = speed, newSpeed = clamped),
     )
 }
+
+/**
+ * Replaces [clip]'s speed with [curve] (issue #70). `Clip.speed` becomes the
+ * curve's average rate over the source span so audio tempo and every consumer
+ * that only knows one speed stay consistent. Keyframes are left alone: they
+ * are positioned in source-local time and remain where they were.
+ */
+fun Clip.withSpeedCurve(curve: SpeedCurve): Clip {
+    val span = (outMs - inMs).coerceAtLeast(0L)
+    val rate = curve.averageSpeed(span).coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+    return copy(speed = rate, speedCurve = curve)
+}
+
+/** Removes the curve, restoring the regular [speed]. */
+fun Clip.clearSpeedCurve(): Clip = copy(speedCurve = null)
 
 /**
  * Changes [clipId]'s speed, moving its right edge while keeping the start.
@@ -523,11 +562,28 @@ fun Project.respeedClip(clipId: String, speed: Float): Project {
     val clip = track.clips.firstOrNull { it.id == clipId } ?: return this
     val updated = clip.withSpeed(speed)
     if (updated == clip) return this
+    return replaceWithRespeed(track, clip, updated)
+}
+
+/**
+ * Applies a 曲线变速 (issue #70) with the same ripple rules as [respeedClip]:
+ * the clip's right edge moves, and with `磁吸` on the following clips slide by
+ * the same delta. `Clip.speed` is set to the curve's average rate.
+ */
+fun Project.respeedCurveClip(clipId: String, curve: SpeedCurve): Project {
+    val track = trackOf(clipId) ?: return this
+    val clip = track.clips.firstOrNull { it.id == clipId } ?: return this
+    val updated = clip.withSpeedCurve(curve)
+    if (updated == clip) return this
+    return replaceWithRespeed(track, clip, updated)
+}
+
+private fun Project.replaceWithRespeed(track: Track, clip: Clip, updated: Clip): Project {
     val delta = updated.durationMs() - clip.durationMs()
     val oldEnd = clip.endMs()
     val clips = track.clips.map { other ->
         when {
-            other.id == clipId -> updated
+            other.id == clip.id -> updated
             snapEnabled && delta != 0L && other.timelineStartMs >= oldEnd ->
                 other.copy(
                     timelineStartMs = (other.timelineStartMs + delta).coerceAtLeast(0L),
@@ -539,6 +595,7 @@ fun Project.respeedClip(clipId: String, speed: Float): Project {
         tracks = tracks.map { if (it.id == track.id) it.copy(clips = clips) else it },
     )
 }
+
 
 /** End of the clip on the timeline. */
 fun Clip.endMs(): Long = timelineStartMs + durationMs()
@@ -645,16 +702,25 @@ fun Project.splitClipDetailed(
     // Both sides must stay on the timeline for at least MIN_CLIP_MS.
     if (atMs - clip.timelineStartMs < MIN_CLIP_MS) return Triple(this, null, 0)
     if (clip.endMs() - atMs < MIN_CLIP_MS) return Triple(this, null, 0)
-    val speed = clip.speed.coerceAtLeast(0.25f)
+    val span = (clip.outMs - clip.inMs).coerceAtLeast(1L)
+    val curve = clip.speedCurve
     val offsetMs = if (clip.sourcePath.isBlank()) {
         atMs - clip.timelineStartMs
+    } else if (curve != null) {
+        curve.sourceOffsetMs(span, atMs - clip.timelineStartMs)
     } else {
+        val speed = clip.speed.coerceAtLeast(MIN_CLIP_SPEED)
         ((atMs - clip.timelineStartMs) * speed).roundToLong()
     }
     val splitOut = clip.inMs + offsetMs
     if (splitOut - clip.inMs < MIN_CLIP_MS || clip.outMs - splitOut < MIN_CLIP_MS) {
         return Triple(this, null, 0)
     }
+    // A curve is split at the same source ratio, so each half keeps its own
+    // tempo shape instead of inheriting the whole curve (issue #70).
+    val splitRatio = ((splitOut - clip.inMs).toFloat() / span).coerceIn(0f, 1f)
+    val leftCurve = curve?.subCurve(0f, splitRatio)
+    val rightCurve = curve?.subCurve(splitRatio, 1f)
     // Keys are clip-relative source time, not timeline time: a 2× clip's key
     // at local 1000 ms sits 500 ms into the clip on the timeline. Split at the
     // source offset so the cut lands on the same frames the preview showed.
@@ -668,13 +734,17 @@ fun Project.splitClipDetailed(
     val rightKeys = usable
         .filter { it.atMs >= cutLocalMs }
         .map { it.copy(atMs = it.atMs - cutLocalMs) }
-    val left = clip.copy(outMs = splitOut, keyframes = leftKeys)
+    val left = clip.copy(outMs = splitOut, keyframes = leftKeys).let { half ->
+        if (leftCurve != null) half.withSpeedCurve(leftCurve) else half
+    }
     val right = clip.copy(
         id = newId,
         inMs = splitOut,
         timelineStartMs = atMs,
         keyframes = rightKeys,
-    )
+    ).let { half ->
+        if (rightCurve != null) half.withSpeedCurve(rightCurve) else half
+    }
     val index = track.clips.indexOfFirst { it.id == clipId }
     val clips = track.clips.toMutableList().apply {
         this[index] = left
@@ -1171,6 +1241,16 @@ object TimelineJson {
         put("outMs", clip.outMs)
         put("timelineStartMs", clip.timelineStartMs)
         put("speed", clip.speed.toDouble())
+        clip.speedCurve?.let { curve ->
+            put("speedCurve", JSONArray().apply {
+                curve.points.forEach { point ->
+                    put(JSONObject().apply {
+                        put("timeRatio", point.timeRatio.toDouble())
+                        put("speed", point.speed.toDouble())
+                    })
+                }
+            })
+        }
         put("volume", clip.volume.toDouble())
         put("muted", clip.muted)
         put("fadeInMs", clip.fadeInMs)
@@ -1241,6 +1321,18 @@ object TimelineJson {
             timelineStartMs = json.optLong("timelineStartMs", 0L),
             speed = json.optDouble("speed", 1.0).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED) else 1f },
+            speedCurve = json.optJSONArray("speedCurve")?.takeIf { it.length() > 0 }?.let { array ->
+                SpeedCurve.of(
+                    (0 until array.length()).mapNotNull { i ->
+                        val point = array.optJSONObject(i) ?: return@mapNotNull null
+                        val ratio = point.optDouble("timeRatio", Double.NaN).toFloat()
+                        val speed = point.optDouble("speed", Double.NaN).toFloat()
+                        if (!ratio.isFinite() || !speed.isFinite()) null else {
+                            SpeedPoint(ratio, speed)
+                        }
+                    },
+                )
+            },
             volume = json.optDouble("volume", 1.0).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(0f, 2f) else 1f },
             muted = json.optBoolean("muted", false),

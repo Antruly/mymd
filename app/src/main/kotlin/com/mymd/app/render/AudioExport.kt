@@ -364,6 +364,8 @@ internal object AudioExport {
         RandomAccessFile(decoded.file, "r").use { raw ->
             val reader = RawPcmReader(raw, decoded.channels, totalRaw)
             val speed = clip.speed.takeIf { it.isFinite() && it > 0f }?.toDouble() ?: 1.0
+            val span = (clip.outMs - clip.inMs).coerceAtLeast(0L)
+            val curve = clip.speedCurve
             BufferedOutputStream(FileOutputStream(outFile), 1 shl 16).use { output ->
                 val chunkFrames = 8192
                 val bytes = ByteBuffer.allocate(chunkFrames * CHANNELS * 4)
@@ -375,7 +377,14 @@ internal object AudioExport {
                     val end = min(frames, j + chunkFrames)
                     while (j < end) {
                         val timelineUs = j * 1_000_000.0 / SAMPLE_RATE
-                        val sourceUs = clip.inMs * 1_000.0 + timelineUs * speed
+                        val sourceUs = if (curve != null) {
+                            clip.inMs * 1_000.0 + curve.sourceOffsetMs(
+                                span,
+                                (timelineUs / 1_000.0).toLong(),
+                            ) * 1_000.0
+                        } else {
+                            clip.inMs * 1_000.0 + timelineUs * speed
+                        }
                         val position = (sourceUs - decoded.startUs) *
                             decoded.sampleRate / 1_000_000.0
                         val left = reader.sample(position, 0)

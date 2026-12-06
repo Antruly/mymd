@@ -151,6 +151,9 @@ private const val THUMB_CACHE_LIMIT = 24
 private const val KEYFRAME_RADIUS_DP = 4f
 /** 24 dp radius = 48 dp hit circle around each diamond (SPEC §16). */
 private const val KEYFRAME_TAP_DP = 24f
+
+/** Hit radius of an audio envelope point (issue #70). */
+private const val VOLUME_POINT_TAP_DP = 22f
 internal const val MIN_CLIP_DURATION_MS = MIN_CLIP_MS
 
 internal enum class DragMode {
@@ -163,6 +166,8 @@ internal enum class DragMode {
     TRIM_LEFT,
     TRIM_RIGHT,
     KEYFRAME,
+    /** Dragging one audio envelope point (issue #70). */
+    VOLUME_POINT,
 }
 
 /** Which keyframe diamond the curve panel and strip highlight (clip-local time). */
@@ -274,6 +279,12 @@ internal fun TimelineStrip(
     onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
     /** Dragged a diamond: [fromMs]/[toMs] are clip-local, snapped to 10 ms. */
     onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
+    /** Dragged an audio envelope point (issue #70); times clip-local. */
+    onVolumePointDrag: (Clip, Long, Long, Float) -> Unit = { _, _, _, _ -> },
+    /** Long-pressed the audio lane: add or remove the point at this time. */
+    onVolumePointToggle: (Clip, Long) -> Unit = { _, _ -> },
+    /** Double-tapped an envelope point: reset its gain to 100 %. */
+    onVolumePointReset: (Clip, Long) -> Unit = { _, _ -> },
     /** Tapped a transition join badge (or its `+` bubble) to edit it. */
     onTransitionTap: (Clip) -> Unit = {},
     /** Long-pressed an existing transition badge on the incoming clip. */
@@ -350,6 +361,9 @@ internal fun TimelineStrip(
     val selectedKeyframeState by rememberUpdatedState(selectedKeyframe)
     val onKeyframeTapState by rememberUpdatedState(onKeyframeTap)
     val onKeyframeDragState by rememberUpdatedState(onKeyframeDrag)
+    val onVolumePointDragState by rememberUpdatedState(onVolumePointDrag)
+    val onVolumePointToggleState by rememberUpdatedState(onVolumePointToggle)
+    val onVolumePointResetState by rememberUpdatedState(onVolumePointReset)
     val beatsState by rememberUpdatedState(beats)
 
     // Restore the persisted zoom when the project is (re)opened.
@@ -595,6 +609,15 @@ internal fun TimelineStrip(
                                 },
                                 onZoomLabel = { zoomLabel = it },
                                 selectedKeyframe = { selectedKeyframeState },
+                                onVolumePointDrag = { clip, from, to, gain ->
+                                    onVolumePointDragState(clip, from, to, gain)
+                                },
+                                onVolumePointToggle = { clip, localMs ->
+                                    onVolumePointToggleState(clip, localMs)
+                                },
+                                onVolumePointReset = { clip, localMs ->
+                                    onVolumePointResetState(clip, localMs)
+                                },
                                 onKeyframeTap = { clip, atMs ->
                                     onKeyframeTapState(clip, atMs)
                                 },
@@ -1052,6 +1075,61 @@ private fun DrawScope.drawStrip(
                         )
                     }
                 }
+                // Volume envelope (issue #70): the same keyframe list the 音频
+                // panel edits, drawn as a draggable line with round handles.
+                val volumeKeys = clip.keyframes
+                    .filter { it.property == KeyframeEval.VOLUME }
+                    .sortedBy { it.atMs }
+                val envelopeTop = top
+                val envelopeH = lanePx
+                fun envelopeY(gain: Float): Float =
+                    envelopeTop + envelopeH * (1f - gain.coerceIn(0f, 2f) / 2f)
+                val aa = 0.95f * trackAlpha
+                if (volumeKeys.isNotEmpty()) {
+                    val keyPoints = volumeKeys.map { key ->
+                        Offset(
+                            originPx +
+                                (KeyframeEval.timelineMsAt(clip, key.atMs) / 1000f -
+                                    offsetSec) * pps,
+                            envelopeY(key.value),
+                        )
+                    }
+                    val baselineY = envelopeY(
+                        KeyframeEval.valueAt(clip, KeyframeEval.VOLUME, 0L),
+                    )
+                    drawLine(
+                        color = Palette.Audio.copy(alpha = aa * 0.7f),
+                        start = Offset(x, baselineY),
+                        end = keyPoints.first(),
+                        strokeWidth = 1.5f * densityPx,
+                    )
+                    keyPoints.zipWithNext { a, b ->
+                        drawLine(
+                            color = Palette.Audio.copy(alpha = aa),
+                            start = a,
+                            end = b,
+                            strokeWidth = 1.5f * densityPx,
+                        )
+                    }
+                    drawLine(
+                        color = Palette.Audio.copy(alpha = aa * 0.7f),
+                        start = keyPoints.last(),
+                        end = Offset(x + clipWidth, keyPoints.last().y),
+                        strokeWidth = 1.5f * densityPx,
+                    )
+                    keyPoints.forEach { point ->
+                        drawCircle(
+                            color = Color(0xFF0C1626),
+                            radius = 4.5f * densityPx,
+                            center = point,
+                        )
+                        drawCircle(
+                            color = Palette.Audio,
+                            radius = 3.2f * densityPx,
+                            center = point,
+                        )
+                    }
+                }
             } else if (track.kind == TrackKind.VIDEO && clipWidth > 22f * densityPx) {
                 val audible = originalAudio && !track.muted && !clip.muted && clip.volume > 0f
                 soundPaint.alpha = if (audible) 255 else 70
@@ -1100,7 +1178,9 @@ private fun DrawScope.drawStrip(
             }
             // Keyframe diamonds on the selected clip (issue #14). One diamond
             // per distinct local time, even when several properties share it.
-            if (selected && clip.keyframes.isNotEmpty() && !multiSelect) {
+            if (selected && clip.keyframes.isNotEmpty() && !multiSelect &&
+                track.kind != TrackKind.AUDIO
+            ) {
                 val diamondHalf = KEYFRAME_RADIUS_DP * densityPx
                 val centerY = clipTop + clipHeight * 0.5f
                 val highlighted = selectedKeyframe?.takeIf { it.clipId == clip.id }
@@ -1925,6 +2005,10 @@ private suspend fun PointerInputScope.timelineGestures(
     selectedKeyframe: () -> KeyframeSelection? = { null },
     onKeyframeTap: (Clip, Long) -> Unit = { _, _ -> },
     onKeyframeDrag: (Clip, Long, Long) -> Unit = { _, _, _ -> },
+    /** Audio envelope gestures (issue #70); times are clip-local. */
+    onVolumePointDrag: (Clip, Long, Long, Float) -> Unit = { _, _, _, _ -> },
+    onVolumePointToggle: (Clip, Long) -> Unit = { _, _ -> },
+    onVolumePointReset: (Clip, Long) -> Unit = { _, _ -> },
     beatsProvider: () -> List<Long> = { emptyList() },
     largeTouch: Boolean = false,
 ) {
@@ -1947,6 +2031,12 @@ private suspend fun PointerInputScope.timelineGestures(
     // its current position so each step moves the diamond from where it is.
     var keyframeDragStart: Pair<Clip, Long>? = null
     var keyframeDragCurrent: Long? = null
+    // Audio envelope drag (issue #70): the point's local time and its current
+    // gain, so every step updates the same key.
+    var volumeDragStart: Pair<Clip, Long>? = null
+    var volumeDragCurrent: Long? = null
+    var lastVolumeTapMs = 0L
+    var lastVolumeTapKey: String? = null
 
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
@@ -2024,7 +2114,8 @@ private suspend fun PointerInputScope.timelineGestures(
         // Keyframe diamonds are hit before trim edges and clip moves, but only
         // on the selected clip: every other clip keeps its normal gestures.
         val keyframeHit: Pair<Clip, Long>? = if (hit != null && !locked && !multiMode &&
-            hit.id == selectedClipId() && hit.keyframes.isNotEmpty()
+            track?.kind != TrackKind.AUDIO && hit.id == selectedClipId() &&
+            hit.keyframes.isNotEmpty()
         ) {
             val centerY = laneTop + trackPx / 2f
             val tapPx = KEYFRAME_TAP_DP.dp.toPx()
@@ -2039,7 +2130,37 @@ private suspend fun PointerInputScope.timelineGestures(
         } else {
             null
         }
-        val zone: Zone? = if (hit != null && !locked && !multiMode && keyframeHit == null) {
+        // Volume envelope points on a selected AUDIO clip (issue #70). They are
+        // hit before clips and trim edges, like keyframe diamonds.
+        fun volumeY(gain: Float): Float =
+            laneTop + trackPx * (1f - gain.coerceIn(0f, 2f) / 2f)
+        val volumeHit: Pair<Clip, Long>? = if (
+            hit != null && !locked && !multiMode && track?.kind == TrackKind.AUDIO &&
+            hit.id == selectedClipId()
+        ) {
+            val tapPx = VOLUME_POINT_TAP_DP.dp.toPx()
+            KeyframeEval.times(hit)
+                .map { atMs ->
+                    val key = hit.keyframes.firstOrNull {
+                        it.property == KeyframeEval.VOLUME && it.atMs == atMs
+                    }
+                    val gain = key?.value ?: hit.volume
+                    val point = Offset(
+                        originPx + (KeyframeEval.timelineMsAt(hit, atMs) / 1000f - offsetAtDown) *
+                            ppsAtDown,
+                        volumeY(gain),
+                    )
+                    atMs to point
+                }
+                .filter { (_, point) -> (down.position - point).getDistance() <= tapPx }
+                .minByOrNull { (_, point) -> (down.position - point).getDistance() }
+                ?.let { (atMs, _) -> hit to atMs }
+        } else {
+            null
+        }
+        val zone: Zone? = if (hit != null && !locked && !multiMode &&
+            keyframeHit == null && volumeHit == null
+        ) {
             val left = edgeX(track, hit, TrimHandle.LEFT)
             val right = edgeX(track, hit, TrimHandle.RIGHT)
             // Visible 24 dp handle plus 8 dp invisible expansion past the edge.
@@ -2058,6 +2179,7 @@ private suspend fun PointerInputScope.timelineGestures(
         }
         var mode: DragMode = when {
             ruler -> DragMode.SEEK
+            volumeHit != null -> DragMode.VOLUME_POINT
             keyframeHit != null -> DragMode.KEYFRAME
             zone == Zone.LEFT -> DragMode.TRIM_LEFT
             zone == Zone.RIGHT -> DragMode.TRIM_RIGHT
@@ -2099,7 +2221,8 @@ private suspend fun PointerInputScope.timelineGestures(
         // finger past the timeout arms the long-press drag; anything earlier
         // is a tap or a normal drag. This keeps the up event for the idle path.
         val first = withTimeoutOrNull(LONG_PRESS_MS) { awaitPointerEvent() }
-        val canArmDrag = hit != null && !locked && !multiMode && keyframeHit == null
+        val canArmDrag = hit != null && !locked && !multiMode &&
+            keyframeHit == null && volumeHit == null
         if (first == null && canArmDrag) {
             val pressedClip = hit!!
             val pressedTrack = track!!
@@ -2124,7 +2247,19 @@ private suspend fun PointerInputScope.timelineGestures(
                 // In multi-select a long press must not toggle the pressed
                 // clip the way a tap does; only the first press selects.
                 if (!multiMode) onSelect(hit)
-                onLongPressClip(hit)
+                if (track?.kind == TrackKind.AUDIO && !multiMode && !locked) {
+                    // Audio lane: long-press adds a volume point, or removes
+                    // the one under the finger (issue #70). It never opens the
+                    // clip menu, which is a video-row gesture.
+                    onVolumePointToggle(
+                        hit,
+                        KeyframeEval.snapKeyframeMs(
+                            KeyframeEval.localMsAt(hit, timeAt(down.position.x)),
+                        ).coerceIn(0L, KeyframeEval.clipSpanMs(hit)),
+                    )
+                } else {
+                    onLongPressClip(hit)
+                }
             }
             return@awaitEachGesture
         }
@@ -2196,11 +2331,16 @@ private suspend fun PointerInputScope.timelineGestures(
                 }
                 if ((mode == DragMode.MOVE || mode == DragMode.MOVE_GROUP ||
                         mode == DragMode.LONG_MOVE || trimHandle != null ||
-                        mode == DragMode.KEYFRAME) && origin != null
+                        mode == DragMode.KEYFRAME || mode == DragMode.VOLUME_POINT) &&
+                    origin != null
                 ) {
                     if (mode == DragMode.KEYFRAME) {
                         keyframeDragStart = keyframeHit
                         keyframeDragCurrent = keyframeHit?.second
+                    }
+                    if (mode == DragMode.VOLUME_POINT) {
+                        volumeDragStart = volumeHit
+                        volumeDragCurrent = volumeHit?.second
                     }
                     editStarted = true
                     onEditStart()
@@ -2462,6 +2602,27 @@ private suspend fun PointerInputScope.timelineGestures(
                             }
                         }
                     }
+                    DragMode.VOLUME_POINT -> {
+                        // Envelope point (issue #70): x retimes the key on the
+                        // 10 ms grid, y sets gain 0–200 %. The callback keeps
+                        // the key's identity through `from`.
+                        val start = volumeDragStart
+                        val current = volumeDragCurrent
+                        if (start != null && current != null) {
+                            val clip = start.first
+                            val span = KeyframeEval.clipSpanMs(clip)
+                            val targetMs = KeyframeEval.snapKeyframeMs(
+                                KeyframeEval.localMsAt(
+                                    clip,
+                                    timeAt(change.position.x),
+                                ),
+                            ).coerceIn(0L, span)
+                            val gain = ((1f - (change.position.y - laneTop) / trackPx) * 2f)
+                                .coerceIn(0f, 2f)
+                            onVolumePointDrag(clip, current, targetMs, gain)
+                            volumeDragCurrent = targetMs
+                        }
+                    }
                 }
                 change.consume()
             }
@@ -2497,19 +2658,34 @@ private suspend fun PointerInputScope.timelineGestures(
                 mode == DragMode.SEEK ->
                     onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().effectiveDurationMs()))
                 hit != null -> {
-                    // Double tap on a handle opens the numeric trim dialog
-                    // (spec §5.2); a single tap just selects the clip.
+                    // Double tap on an envelope point resets it to 100 %
+                    // (issue #70); on a trim handle it opens the numeric
+                    // editor (spec §5.2). A single tap just selects the clip.
                     val tapKey = trimHandle?.let { "${hit.id}:$it" }
                     val now = down.uptimeMillis
-                    val doubleTap = tapKey != null && lastHandleTapKey == tapKey &&
-                        now - lastHandleTapMs <= 320L
-                    if (doubleTap) {
-                        lastHandleTapKey = null
-                        onEdgeDoubleTap(hit, trimHandle!!)
+                    if (volumeHit != null) {
+                        val volumeKey = "${hit.id}:vol:${volumeHit.second}"
+                        if (lastVolumeTapKey == volumeKey &&
+                            now - lastVolumeTapMs <= 320L
+                        ) {
+                            lastVolumeTapKey = null
+                            onVolumePointReset(hit, volumeHit.second)
+                        } else {
+                            lastVolumeTapKey = volumeKey
+                            lastVolumeTapMs = now
+                            onSelect(hit)
+                        }
                     } else {
-                        lastHandleTapKey = tapKey
-                        lastHandleTapMs = now
-                        onSelect(hit)
+                        val doubleTap = tapKey != null && lastHandleTapKey == tapKey &&
+                            now - lastHandleTapMs <= 320L
+                        if (doubleTap) {
+                            lastHandleTapKey = null
+                            onEdgeDoubleTap(hit, trimHandle!!)
+                        } else {
+                            lastHandleTapKey = tapKey
+                            lastHandleTapMs = now
+                            onSelect(hit)
+                        }
                     }
                 }
                 else -> {
@@ -2523,6 +2699,8 @@ private suspend fun PointerInputScope.timelineGestures(
         }
         keyframeDragStart = null
         keyframeDragCurrent = null
+        volumeDragStart = null
+        volumeDragCurrent = null
     }
 }
 

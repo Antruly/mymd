@@ -1,6 +1,7 @@
 package com.mymd.app.edit
 
 import com.mymd.app.model.Clip
+import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.endMs
@@ -36,7 +37,7 @@ object AudioMix {
         if (timelineMs < start || timelineMs >= end) return 0f
         if (!originalAudio) return 0f
 
-        val base = clip.volume.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 1f
+        val base = AudioMix.volumeAt(clip, timelineMs)
         if (base <= 0f) return 0f
 
         val local = (timelineMs - start).coerceAtLeast(0L)
@@ -52,6 +53,27 @@ object AudioMix {
             gain *= ((duration - local).toFloat() / fadeOut).coerceIn(0f, 1f)
         }
         return gain
+    }
+
+    /**
+     * Volume keyframe value of [clip] at [timelineMs] (issue #70). The keyframe
+     * list is the same one the timeline envelope editor writes; with no keys
+     * the static [Clip.volume] is returned, so this is the single gain source
+     * for preview, GL audio export and ffmpeg.
+     */
+    fun volumeAt(clip: Clip, timelineMs: Long): Float {
+        val span = (clip.outMs - clip.inMs).coerceAtLeast(0L)
+        val offset = (timelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+        val local = clip.speedCurve?.sourceOffsetMs(span, offset)
+            ?: (offset * (clip.speed.takeIf { it.isFinite() && it > 0f } ?: 1f).toDouble()).toLong()
+                .coerceIn(0L, span)
+        val value = KeyframeEval.valueAt(
+            keyframes = clip.keyframes,
+            property = KeyframeEval.VOLUME,
+            fallback = clip.volume,
+            localMs = local,
+        )
+        return value.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 1f
     }
 
     /**
@@ -75,6 +97,12 @@ object AudioMix {
         /** Speed applied with `atempo`; 1 leaves the tempo alone. */
         val speed: Float = 1f,
         /**
+         * A per-frame gain expression (issue #70), e.g.
+         * `volume='if(...)':eval=frame`. Replaces the constant [volume] stage
+         * when present; the keyframe values already include the base gain.
+         */
+        val volumeExpr: String? = null,
+        /**
          * The stream is already timeline-aligned and trimmed (the video-sound
          * concat bed), so it gets only a volume stage and no delay.
          */
@@ -94,10 +122,14 @@ object AudioMix {
             graph.append("[${input.label}]")
             if (!input.timed) {
                 val speed = input.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
-                if (speed != 1f) graph.append("${TimelineExportPlan.atempoChain(speed)},")
                 graph.append("asetpts=PTS-STARTPTS,")
+                // The envelope is in source time (issue #70), so it runs
+                // before `atempo` changes the stream's time base.
+                graph.append(input.volumeExpr ?: "volume=${decimal(gain)}")
+                if (speed != 1f) graph.append(",${TimelineExportPlan.atempoChain(speed)}")
+            } else {
+                graph.append(input.volumeExpr ?: "volume=${decimal(gain)}")
             }
-            graph.append("volume=${decimal(gain)}")
             if (!input.timed) {
                 val duration = input.durationMs.coerceAtLeast(1L)
                 val fadeIn = input.fadeInMs.coerceIn(0, MAX_FADE_MS)

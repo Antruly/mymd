@@ -62,13 +62,30 @@ object KeyframeEval {
      * Keys are sorted by [Keyframe.atMs]; for equal times the input order is
      * kept (stable), so the last written key wins for that property.
      */
-    fun valueAt(clip: Clip, property: String, localMs: Long): Float {
-        val keys = clip.keyframes
+    fun valueAt(clip: Clip, property: String, localMs: Long): Float = valueAt(
+        keyframes = clip.keyframes,
+        property = property,
+        fallback = staticValue(clip, property),
+        localMs = localMs,
+    )
+
+    /**
+     * [valueAt] for a bare keyframe list and a caller-supplied static value
+     * (issue #70). Audio envelope evaluation reads a clip's `volume` keys from
+     * the render plan without needing the whole clip.
+     */
+    fun valueAt(
+        keyframes: List<Keyframe>,
+        property: String,
+        fallback: Float,
+        localMs: Long,
+    ): Float {
+        val keys = keyframes
             .filter { it.property == property }
             .sortedBy { it.atMs }
-        if (keys.isEmpty()) return staticValue(clip, property)
+        if (keys.isEmpty()) return fallback
 
-        val at = localMs.coerceIn(0L, spanMs(clip))
+        val at = localMs.coerceAtLeast(0L)
         val first = keys.first()
         val last = keys.last()
 
@@ -99,10 +116,12 @@ object KeyframeEval {
      * `0..(outMs - inMs)`.
      */
     fun localMsAt(clip: Clip, timelineMs: Long): Long {
+        val span = spanMs(clip)
+        val offset = (timelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+        val curve = clip.speedCurve
+        if (curve != null) return curve.sourceOffsetMs(span, offset)
         val speed = clip.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
-        return ((timelineMs - clip.timelineStartMs) * speed.toDouble())
-            .roundToLong()
-            .coerceIn(0L, spanMs(clip))
+        return (offset * speed.toDouble()).roundToLong().coerceIn(0L, span)
     }
 
     /**
@@ -110,6 +129,11 @@ object KeyframeEval {
      * A key at local 1000 ms on a 2× clip starting at 3000 ms sits at 3500 ms.
      */
     fun timelineMsAt(clip: Clip, localMs: Long): Long {
+        val span = spanMs(clip)
+        val curve = clip.speedCurve
+        if (curve != null) {
+            return clip.timelineStartMs + curve.timelineOffsetMs(span, localMs)
+        }
         val speed = clip.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
         return clip.timelineStartMs +
             (localMs.toDouble() / speed).roundToLong()

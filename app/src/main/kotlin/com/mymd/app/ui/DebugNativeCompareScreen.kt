@@ -299,19 +299,46 @@ private class KotlinHarness(private val width: Int, private val height: Int) {
         acquireImage()?.close()
     }
 
-    /** Draws one frame and returns it, without going through [draw]'s discard. */
+    /** Draws one frame and returns it, outside every timed region. */
     fun drawAndCapture(
         ops: List<DrawOp>,
         textures: Map<String, DrawTexture>,
+        bitmaps: Map<String, Bitmap>,
     ): Bitmap? {
-        // The pixels are read back on the CPU, so this is the one place a
-        // glFinish is correct (issue #85).
-        compositor.drawOpsSync(ops, width, height, textures, 0L, readback = true)
-        val image = acquireImage() ?: return null
+        // A capture-only reader: the timing loop keeps drawing 2- and 4-layer
+        // frames through the harness's queue, so a frame still in flight there
+        // could otherwise be handed back as this capture (issue #85 made the
+        // direct path fast enough that the race showed up reliably). Timed
+        // regions below are untouched — this runs after them.
+        val captureReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val capture = GlCompositor(captureReader.surface, direct = true)
         return try {
-            imageToBitmap(image)
+            capture.start(width, height)
+            capture.setContentSize(width, height)
+            val ids = textures.mapValues { (key, _) -> capture.upload(bitmaps.getValue(key)) }
+            if (ids.values.any { it <= 0 }) return null
+            val captureTextures = textures.mapValues { (key, tex) ->
+                DrawTexture(ids[key]!!, tex.external, tex.texMatrix)
+            }
+            // The pixels are read back on the CPU, so this is the one place a
+            // glFinish is correct (issue #85).
+            capture.drawOpsSync(ops, width, height, captureTextures, 0L, readback = true)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            var image: android.media.Image? = null
+            while (System.nanoTime() < deadline && image == null) {
+                image = captureReader.acquireLatestImage()
+                if (image == null) Thread.sleep(1)
+            }
+            image?.let { img ->
+                try {
+                    imageToBitmap(img)
+                } finally {
+                    img.close()
+                }
+            }
         } finally {
-            image.close()
+            capture.stop()
+            captureReader.close()
         }
     }
 
@@ -573,7 +600,14 @@ private fun runSpike(
                 val key = op.sourceKey ?: "t0"
                 key to DrawTexture(ids[key.removePrefix("t").toInt()])
             }
-            kotlinImage = harness.drawAndCapture(opsVisual, tex)
+            kotlinImage = harness.drawAndCapture(
+                opsVisual,
+                tex,
+                opsVisual.associate { op ->
+                    val key = op.sourceKey ?: "t0"
+                    key to bitmaps[key.removePrefix("t").toInt()]
+                },
+            )
         }
         val visualTextures = opsVisual.map { op ->
             nativeIds[op.sourceKey?.removePrefix("t")?.toIntOrNull() ?: 0]

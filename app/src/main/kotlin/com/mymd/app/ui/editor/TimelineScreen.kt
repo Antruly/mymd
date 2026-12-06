@@ -174,6 +174,8 @@ import com.mymd.app.debug.PerfLog
 import com.mymd.app.audio.AudioAnalyzer
 import com.mymd.app.audio.BeatAnalysis
 import com.mymd.app.audio.BeatDetector
+import com.mymd.app.audio.VoiceRecorder
+import com.mymd.app.audio.VoiceRecordService
 import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.AudioMix
 import com.mymd.app.edit.CoverSelection
@@ -245,6 +247,7 @@ import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.VaultClipSupport
 import com.mymd.app.model.VaultEntry
 import com.mymd.app.model.addClip
+import com.mymd.app.model.addClipToTrack
 import com.mymd.app.model.addEffectItem
 import com.mymd.app.model.addTrack
 import com.mymd.app.model.addVideoClip
@@ -440,6 +443,23 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var keyframeSheetAt by remember { mutableStateOf<Long?>(null) }
     // RMS envelopes for AUDIO clips, cached in `projects/<id>/waveform/`.
     var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
+    // 录音/配音 (issue #86). The take runs in a microphone foreground service;
+    // its progress and result arrive through this in-process flow.
+    val recorderState by VoiceRecorder.state.collectAsState()
+    var recordSheetOpen by remember { mutableStateOf(false) }
+    // Runtime microphone grant, refreshed when the editor resumes so a return
+    // from system settings re-enables 录音 without restarting the app.
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    // True after the user declined the request: the 录音 entry stays disabled
+    // and shows a 去设置 hint instead of asking again.
+    var recordDenied by remember { mutableStateOf(false) }
+    // Rationale dialog shown before the first system permission prompt.
+    var recordRationale by remember { mutableStateOf(false) }
     // Transition picker for the join before one clip (issue #16), and the
     // action sheet opened by long-pressing an existing badge.
     var transitionSheetFor by remember { mutableStateOf<String?>(null) }
@@ -1731,6 +1751,118 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         }
     }
 
+    /**
+     * Starts a 录音/配音 take at the playhead (issue #86). Playback keeps
+     * rolling so the user narrates over the video; the microphone capture
+     * never contains the timeline audio (see [VoiceRecordService]).
+     */
+    fun startVoiceTake() {
+        val base = project ?: return
+        if (!playback.playing) playback.play(base)
+        recordSheetOpen = true
+        VoiceRecorder.reset()
+        VoiceRecordService.start(context, playback.playheadMs)
+    }
+
+    /**
+     * Places a finished take at [startMs]. The first AUDIO track with a free
+     * slot at that position is used; when every track is occupied a new one is
+     * created above them, so the take always sits exactly at the playhead
+     * instead of being reflowed to the next gap.
+     */
+    fun addVoiceTake(path: String, durationMs: Long, startMs: Long) {
+        val duration = durationMs.coerceAtLeast(500L)
+        val start = startMs.coerceAtLeast(0L)
+        val clip = Clip(
+            id = UUID.randomUUID().toString(),
+            sourcePath = path,
+            sourceDurationMs = duration,
+            inMs = 0L,
+            outMs = duration,
+            timelineStartMs = start,
+        )
+        val base = project ?: return
+        val freeTrack = base.tracks
+            .filter { it.kind == TrackKind.AUDIO && !it.locked }
+            .firstOrNull { track ->
+                track.clips.none { other ->
+                    start < other.endMs() && other.timelineStartMs < start + duration
+                }
+            }
+        val newTrackId = "track-audio-${UUID.randomUUID()}"
+        commitEdit { p ->
+            if (freeTrack != null) {
+                p.addClipToTrack(freeTrack.id, clip)
+            } else {
+                p.addTrack(TrackKind.AUDIO, newTrackId).addClipToTrack(newTrackId, clip)
+            }
+        }
+        selectedClipId = clip.id
+        refreshPlayback()
+        showToast("录音已添加到时间轴")
+    }
+
+    /** Clears the finished/denied take so the sheet closes exactly once. */
+    fun consumeVoiceTake() {
+        recordSheetOpen = false
+        VoiceRecorder.reset()
+    }
+
+    // Runtime microphone permission (issue #86). The rationale is shown first;
+    // a decline leaves 录音 disabled with a 去设置 hint.
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        micGranted = granted
+        if (granted) {
+            recordDenied = false
+            startVoiceTake()
+        } else {
+            recordDenied = true
+            showToast("未授予麦克风权限，录音已禁用")
+        }
+    }
+
+    LaunchedEffect(recorderState.phase, recorderState.path) {
+        when (recorderState.phase) {
+            VoiceRecorder.Phase.FINISHED -> {
+                recorderState.path?.let { path ->
+                    addVoiceTake(path, recorderState.durationMs, recorderState.trackStartMs)
+                }
+                consumeVoiceTake()
+            }
+            VoiceRecorder.Phase.CANCELLED -> consumeVoiceTake()
+            VoiceRecorder.Phase.ERROR -> {
+                showToast(recorderState.error ?: "录音失败")
+                consumeVoiceTake()
+            }
+            else -> Unit
+        }
+    }
+
+    // An activity recreation can happen mid-take; reopen the live sheet.
+    LaunchedEffect(recorderState.active) {
+        if (recorderState.active) recordSheetOpen = true
+    }
+
+    // Returning from system settings must re-enable 录音 without a restart.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    micGranted = true
+                    recordDenied = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // A panel open on a text/sticker clip follows the selection: picking the
     // other kind swaps its content, clearing the selection closes it (#68).
     LaunchedEffect(panelKind, selectedClipId, selectedClipKind) {
@@ -2653,6 +2785,25 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         playheadMs = playback.playheadMs,
                         originalAudio = current?.originalAudio ?: true,
                         extracting = extracting,
+                        recordEnabled = micGranted || !recordDenied,
+                        recordHint = when {
+                            recordDenied -> "麦克风权限未授予，录音已禁用。"
+                            !micGranted -> "首次录音需要授权麦克风。"
+                            else -> null
+                        },
+                        onRecord = {
+                            if (micGranted) startVoiceTake() else recordRationale = true
+                        },
+                        onOpenRecordSettings = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        android.net.Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }
+                        },
                         onClipChange = { updated ->
                             commitEdit { p -> p.updateClip(updated.id) { updated } }
                         },
@@ -2799,6 +2950,160 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 )
             }
         }
+    }
+
+    // Single-clip 变速, opened from the clip tool row. Works for a recorded
+    // take exactly like any imported audio clip (issue #86).
+    val speedClip = clipSpeedTarget?.let { id ->
+        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
+    }
+    if (speedClip != null) {
+        AlertDialog(
+            onDismissRequest = { clipSpeedTarget = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("变速") },
+            text = {
+                Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TimeChip(
+                            label = "常规",
+                            active = !clipSpeedCurveTab,
+                            onClick = { clipSpeedCurveTab = false },
+                        )
+                        TimeChip(
+                            label = "曲线",
+                            active = clipSpeedCurveTab,
+                            onClick = { clipSpeedCurveTab = true },
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (!clipSpeedCurveTab) {
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%.2f× · %.2f 秒",
+                                clipSpeedValue,
+                                1f / clipSpeedValue,
+                            ),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Palette.Accent,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        GlassSlider(
+                            value = clipSpeedValue,
+                            onValueChange = { clipSpeedValue = it },
+                            onValueChangeFinished = {},
+                            valueRange = REGULAR_MIN_SPEED..REGULAR_MAX_SPEED,
+                            modifier = Modifier.fillMaxWidth(),
+                            description = "速度",
+                        )
+                        Text(
+                            text = "片段时长随速度变化，后面的片段保持原位置。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                    } else {
+                        Text(
+                            text = "当前 ${speedCurveLive} · 时长 " +
+                                String.format(
+                                    Locale.US,
+                                    "%.2f 秒",
+                                    SpeedCurve.of(clipSpeedCurve.points)
+                                        .durationMs(speedClip.sourceSpanMs()) / 1000f,
+                                ),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Palette.Accent,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        SpeedCurveEditor(
+                            curve = clipSpeedCurve,
+                            onCurveChange = { next ->
+                                clipSpeedCurve = next
+                                speedCurveLive = next.summary()
+                            },
+                            onLiveSpeed = { speed ->
+                                speedCurveLive = String.format(Locale.US, "%.1fx", speed)
+                            },
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "拖动圆点调速度，点空白处加一个点，长按圆点删除。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = {
+                                clipSpeedCurve = SpeedCurve.DEFAULT
+                                speedCurveLive = SpeedCurve.DEFAULT.summary()
+                            }) {
+                                Text("重置", color = Palette.Accent2)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (clipSpeedCurveTab) {
+                        val curve = clipSpeedCurve
+                        commitEdit { p -> p.respeedCurveClip(speedClip.id, curve) }
+                        showToast("曲线变速 ${curve.summary()}")
+                    } else {
+                        val speed = clipSpeedValue.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+                        commitEdit { p -> p.respeedClip(speedClip.id, speed) }
+                        showToast(String.format(Locale.US, "速度 %.2f×", speed))
+                    }
+                    clipSpeedTarget = null
+                    refreshPlayback()
+                }) {
+                    Text("应用", color = Palette.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { clipSpeedTarget = null }) {
+                    Text("取消", color = Palette.Muted)
+                }
+            },
+        )
+    }
+
+    if (recordRationale) {
+        AlertDialog(
+            onDismissRequest = { recordRationale = false },
+            title = { Text("需要麦克风权限") },
+            text = {
+                Text(
+                    "录音和配音需要访问麦克风。录音时画面会继续播放，" +
+                        "但只会录入麦克风声音，不会录入视频原声；监听保持关闭以避免啸叫。",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        recordRationale = false
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                ) { Text("去授权") }
+            },
+            dismissButton = {
+                TextButton(onClick = { recordRationale = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (recordSheetOpen || recorderState.active) {
+        RecordingSheet(
+            state = recorderState,
+            onPause = { VoiceRecordService.pause(context) },
+            onResume = { VoiceRecordService.resume(context) },
+            onStop = { VoiceRecordService.stop(context) },
+            onCancel = { VoiceRecordService.cancel(context) },
+        )
     }
 
     if (addSheet) {
@@ -6787,6 +7092,10 @@ private fun AudioPanel(
     clipKind: TrackKind?,
     originalAudio: Boolean,
     extracting: Boolean,
+    recordEnabled: Boolean,
+    recordHint: String?,
+    onRecord: () -> Unit,
+    onOpenRecordSettings: () -> Unit,
     onClipChange: (Clip) -> Unit,
     onClipLive: (Clip) -> Unit,
     onEditStart: () -> Unit,
@@ -6796,6 +7105,42 @@ private fun AudioPanel(
     playheadMs: Long = 0L,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "录音 / 配音",
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.Muted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onRecord,
+                enabled = recordEnabled,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Palette.Audio,
+                    contentColor = Color(0xFF201306),
+                ),
+            ) { Text("开始录音") }
+            if (recordHint != null) {
+                Text(
+                    text = recordHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (recordEnabled) Palette.Muted else Palette.Danger,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        if (recordHint != null && !recordEnabled) {
+            TextButton(onClick = onOpenRecordSettings) { Text("去系统设置授权") }
+        }
+        Text(
+            text = "录音从播放头开始，画面继续播放；只录入麦克风声音。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        Spacer(Modifier.height(2.dp))
         val hasSound = clipKind == TrackKind.VIDEO || clipKind == TrackKind.AUDIO
         if (clip == null || !hasSound) {
             PanelHint(

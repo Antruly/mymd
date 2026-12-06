@@ -754,8 +754,10 @@ class GlCompositor(private val output: Surface) {
         // framebuffer cannot do, so they render through colour buffers. A plan
         // without a blend mode keeps the original single-pass path.
         val effects = frame.effects.filter { it.shaderMode != 0 }
+        Log.i(TAG, "dispatch layers=${frame.layers.size} effects=${frame.effects.size} modes=${frame.effects.map { it.shaderMode }} zs=${frame.layers.map { it.z }}")
         if (effects.isNotEmpty()) {
-            renderWithEffects(frame.layers, effects, projection)
+            val ok = renderWithEffects(frame.layers, effects, projection)
+            Log.i(TAG, "renderWithEffects returned $ok")
         } else {
             val needsBlend = frame.layers.any { it.blend != BlendMode.NORMAL }
             val blended = needsBlend && renderBlended(frame.layers, projection)
@@ -926,7 +928,10 @@ class GlCompositor(private val output: Surface) {
         effects.forEach { effect ->
             val barrier = sorted.indexOfFirst { it.z > effect.z }
             val end = if (barrier < 0) sorted.size else barrier
+            Log.i(TAG, "effect mode=${effect.shaderMode} z=${effect.z} barrier=$barrier end=$end cursor=$cursor")
             drawRange(end, current)
+            Log.i(TAG, "after drawRange err=${GLES30.glGetError()} cur=${current.texture}${debugPeek(current)}")
+            Log.i(TAG, "after effect err=${GLES30.glGetError()} scr=${scratch.texture}${debugPeek(scratch)}")
             // Pass: current -> scratch with the effect shader.
             if (!applyEffect(effect, current.texture, scratch)) return false
             val previous = current
@@ -934,8 +939,20 @@ class GlCompositor(private val output: Surface) {
             scratch = previous
         }
         drawRange(sorted.size, current)
+        Log.i(TAG, "final target framebuffer=${current.framebuffer} tex=${current.texture} ${current.width}x${current.height}")
         blitToOutput(current.texture)
+        Log.i(TAG, "after blit err=${GLES30.glGetError()}")
         return true
+    }
+
+    /** TEMP debug: average RGB of a colour target. */
+    private fun debugPeek(target: ColorTarget): String {
+        val buf = java.nio.ByteBuffer.allocateDirect(target.width * target.height * 4)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+        GLES30.glReadPixels(0, 0, target.width, target.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+        var r = 0L; var g = 0L; var b = 0L; val n = target.width * target.height
+        for (i in 0 until n) { val o = i * 4; r += buf.get(o).toInt() and 0xFF; g += buf.get(o+1).toInt() and 0xFF; b += buf.get(o+2).toInt() and 0xFF }
+        return " avg=${r/n},${g/n},${b/n}"
     }
 
     /** Runs one effect shader from [sourceTexture] into [target]. */

@@ -32,9 +32,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -108,6 +111,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Snackbar
@@ -150,6 +154,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -1892,7 +1897,6 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         }
     }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    var sheetFraction by remember { mutableFloatStateOf(0.48f) }
     val density = LocalDensity.current.density
 
     /** Persists a UI-only change (zoom, ratio, toggles, playhead). */
@@ -2032,7 +2036,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             )
         }
     }
-    val stripSlot: @Composable (Modifier) -> Unit = { slotModifier ->
+    // The trailing Dp is the height the one-screen layout budgets for the
+    // strip's own band (#90); the strip caps its lanes to fit.
+    val stripSlot: @Composable (Modifier, Dp, @Composable RowScope.() -> Unit) -> Unit =
+        { slotModifier, bandHeight, optionsLeading ->
         if (current != null) {
             // Ticks only for clips still in this project; slicing keeps the
             // left piece's id, so its analysis stays on the ruler.
@@ -2239,12 +2246,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 },
                 thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
                 filmstrip = filmstrip,
+                maxBandHeight = bandHeight,
+                optionsLeading = optionsLeading,
                 onTransitionTap = { clip -> transitionSheetFor = clip.id },
                 onTransitionLongPress = { clip -> transitionActionsFor = clip.id },
                 modifier = slotModifier,
             )
-            Spacer(Modifier.height(6.dp))
-            TrackAddRow(onAdd = ::addTrackOfKind)
         }
     }
     // Contextual tool row (issue #68): project actions with nothing selected,
@@ -2417,559 +2424,53 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             }
         }
     }
-    val addRowSlot: @Composable () -> Unit = {
+    val headerSlot: @Composable () -> Unit = {
         if (current != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AccentFab(
-                    text = "添加",
-                    icon = Icons.Filled.Add,
-                    onClick = { addSheet = true },
-                )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = "${formatDuration(playback.playheadMs)} / " +
-                        formatDuration(current.effectiveDurationMs()),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.Muted,
-                )
-            }
+            EditorHeader(
+                title = current.name,
+                onBack = ::handleBack,
+                onExport = { openExportSheet() },
+                exportEnabled = export?.running != true,
+                onTitleClick = ::beginRename,
+                onCleanupVault = ::requestVaultCleanup,
+                selectionCount = if (multiSelect) selectedClipIds.size else null,
+                onSelectAll = ::selectAllOnCurrentTrack,
+                onCancelSelection = {
+                    clearMultiSelect()
+                    refreshPlayback()
+                },
+                compact = true,
+            )
         }
     }
-
-    // Batch speed (issue #46): one value applies to every selected clip.
-    if (batchSpeedDialog) {
-        AlertDialog(
-            onDismissRequest = { batchSpeedDialog = false },
-            containerColor = Palette.SurfaceHi,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("统一变速") },
-            text = {
-                Column {
-                    Text(
-                        text = String.format(Locale.US, "%.2f× · %d 段", batchSpeedValue, selectedClipIds.size),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Palette.Accent,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    GlassSlider(
-                        value = batchSpeedValue,
-                        onValueChange = { batchSpeedValue = it },
-                        onValueChangeFinished = {},
-                        valueRange = MIN_CLIP_SPEED..MAX_CLIP_SPEED,
-                        modifier = Modifier.fillMaxWidth(),
-                        description = "统一速度",
-                    )
-                    Text(
-                        text = "应用后所选片段使用同一速度，并重新排布各自轨道。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.Muted,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val speed = batchSpeedValue
-                    batchSpeedDialog = false
-                    val count = selectedClipIds.size
-                    applyBatch(
-                        String.format(Locale.US, "已统一 %d 段为 %.2f×", count, speed),
-                    ) { p -> p.batchSetSpeed(selectedClipIds, speed) }
-                }) {
-                    Text("应用", color = Palette.Accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { batchSpeedDialog = false }) {
-                    Text("取消", color = Palette.Muted)
-                }
-            },
-        )
-    }
-
-    // Single-clip 变速, opened from the clip tool row (issue #68).
-    val speedClip = clipSpeedTarget?.let { id ->
-        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
-    }
-    if (speedClip != null) {
-        AlertDialog(
-            onDismissRequest = { clipSpeedTarget = null },
-            containerColor = Palette.SurfaceHi,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("变速") },
-            text = {
-                Column {
-                    // 常规 / 曲线 tabs (issue #70). The curve tab edits a draft
-                    // curve and only commits on 应用, like the regular slider.
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TimeChip(
-                            label = "常规",
-                            active = !clipSpeedCurveTab,
-                            onClick = { clipSpeedCurveTab = false },
-                        )
-                        TimeChip(
-                            label = "曲线",
-                            active = clipSpeedCurveTab,
-                            onClick = { clipSpeedCurveTab = true },
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    if (!clipSpeedCurveTab) {
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "%.2f× · %.2f 秒",
-                                clipSpeedValue,
-                                1f / clipSpeedValue,
-                            ),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Palette.Accent,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        GlassSlider(
-                            value = clipSpeedValue,
-                            onValueChange = { clipSpeedValue = it },
-                            onValueChangeFinished = {},
-                            valueRange = REGULAR_MIN_SPEED..REGULAR_MAX_SPEED,
-                            modifier = Modifier.fillMaxWidth(),
-                            description = "速度",
-                        )
-                        Text(
-                            text = "片段时长随速度变化，后面的片段保持原位置。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
-                        )
-                    } else {
-                        Text(
-                            text = "当前 ${speedCurveLive} · 时长 " +
-                                String.format(
-                                    Locale.US,
-                                    "%.2f 秒",
-                                    SpeedCurve.of(clipSpeedCurve.points)
-                                        .durationMs(speedClip.sourceSpanMs()) / 1000f,
-                                ),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Palette.Accent,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        SpeedCurveEditor(
-                            curve = clipSpeedCurve,
-                            onCurveChange = { next ->
-                                clipSpeedCurve = next
-                                speedCurveLive = next.summary()
-                            },
-                            onLiveSpeed = { speed ->
-                                speedCurveLive = String.format(Locale.US, "%.1fx", speed)
-                            },
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "拖动圆点调速度，点空白处加一个点，长按圆点删除。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Palette.Muted,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                        ) {
-                            TextButton(onClick = {
-                                clipSpeedCurve = SpeedCurve.DEFAULT
-                                speedCurveLive = SpeedCurve.DEFAULT.summary()
-                            }) {
-                                Text("重置", color = Palette.Accent2)
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (clipSpeedCurveTab) {
-                        val curve = clipSpeedCurve
-                        commitEdit { p -> p.respeedCurveClip(speedClip.id, curve) }
-                        showToast("曲线变速 ${curve.summary()}")
-                    } else {
-                        val speed = clipSpeedValue.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
-                        commitEdit { p -> p.respeedClip(speedClip.id, speed) }
-                        showToast(String.format(Locale.US, "速度 %.2f×", speed))
-                    }
-                    clipSpeedTarget = null
-                    refreshPlayback()
-                }) {
-                    Text("应用", color = Palette.Accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { clipSpeedTarget = null }) {
-                    Text("取消", color = Palette.Muted)
-                }
-            },
-        )
-    }
-
-    if (cleanupDialogCount > 0) {
-        AlertDialog(
-            onDismissRequest = { cleanupDialogCount = 0 },
-            containerColor = Palette.SurfaceHi,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("清理保险箱素材") },
-            text = {
-                Text(
-                    "将移除 $cleanupDialogCount 个来自保险箱的片段，并删除工程目录中已解密的副本。保险箱中的原件不受影响，此操作不可撤销。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = ::cleanupVaultMedia) {
-                    Text("清理", color = Palette.Danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { cleanupDialogCount = 0 }) {
-                    Text("取消", color = Palette.Muted)
-                }
-            },
-        )
-    }
-
-    if (renameOpen) {
-        AlertDialog(
-            onDismissRequest = { renameOpen = false },
-            containerColor = Palette.SurfaceHi,
-            titleContentColor = Palette.Ink,
-            textContentColor = Palette.Muted,
-            title = { Text("重命名工程") },
-            text = {
-                OutlinedTextField(
-                    value = renameText,
-                    onValueChange = { if (it.length <= 80) renameText = it },
-                    singleLine = true,
-                    label = { Text("名称") },
-                    supportingText = { Text("最多 40 字，路径符号会被忽略") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Palette.Ink,
-                        unfocusedTextColor = Palette.Ink,
-                        focusedBorderColor = Palette.Accent,
-                        unfocusedBorderColor = Palette.Line,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = ::commitRename) { Text("保存", color = Palette.Accent) }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameOpen = false }) {
-                    Text("取消", color = Palette.Muted)
-                }
-            },
-        )
-    }
-
+    // One-screen layout (#90): a fixed vertical stack. Only the timeline's
+    // lane area scrolls; the header, preview, transport and the pinned tool
+    // row never leave the window, so every tool is one tap away.
     Box(Modifier.fillMaxSize()) {
-        AuroraBackground {
-            when {
-                loading -> Column(Modifier.fillMaxSize()) {
-                    EditorHeader(
-                        title = "多轨编辑",
-                        onBack = { appState.back() },
-                        onExport = {},
-                        exportEnabled = false,
-                    )
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(260.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("正在打开工程…", color = Palette.Muted)
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Color.Transparent,
+        ) {
+            EditorChrome(
+                project = current,
+                loading = loading,
+                landscape = landscape,
+                onBack = { appState.back() },
+                onCreateProject = {
+                    scope.launch {
+                        val created = withContext(Dispatchers.IO) { store.create("新工程") }
+                        appState.go(Screen.ProjectEditor(created.id))
                     }
-                }
-                current == null -> Column(Modifier.fillMaxSize()) {
-                    EditorHeader(
-                        title = "多轨编辑",
-                        onBack = { appState.back() },
-                        onExport = {},
-                        exportEnabled = false,
-                    )
-                    MissingProject(onCreate = {
-                        scope.launch {
-                            val created = withContext(Dispatchers.IO) { store.create("新工程") }
-                            appState.go(Screen.ProjectEditor(created.id))
-                        }
-                    })
-                }
-                landscape -> LandscapeEditor(
-                    preview = previewSlot,
-                    transport = transportSlot,
-                    strip = stripSlot,
-                    toolbar = toolbarSlot,
-                    addRow = addRowSlot,
-                    sheetFraction = sheetFraction,
-                    onSheetFractionChange = { sheetFraction = it },
-                    header = {
-                        EditorHeader(
-                            title = current.name,
-                            onBack = ::handleBack,
-                            onExport = { openExportSheet() },
-                            exportEnabled = export?.running != true,
-                            onTitleClick = ::beginRename,
-                            onCleanupVault = ::requestVaultCleanup,
-                            selectionCount = if (multiSelect) selectedClipIds.size else null,
-                            onSelectAll = ::selectAllOnCurrentTrack,
-                            onCancelSelection = {
-                                clearMultiSelect()
-                                refreshPlayback()
-                            },
-                        )
-                    },
-                )
-                else -> Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .navigationBarsPadding(),
-                ) {
-                    EditorHeader(
-                        title = current.name,
-                        onBack = ::handleBack,
-                        onExport = { openExportSheet() },
-                        exportEnabled = export?.running != true,
-                        onTitleClick = ::beginRename,
-                        onCleanupVault = ::requestVaultCleanup,
-                        selectionCount = if (multiSelect) selectedClipIds.size else null,
-                        onSelectAll = ::selectAllOnCurrentTrack,
-                        onCancelSelection = {
-                            clearMultiSelect()
-                            refreshPlayback()
-                        },
-                    )
-                    BoxWithConstraints(Modifier.fillMaxWidth()) {
-                        val containerHeight = maxHeight
-                        val previewHeight = (containerHeight * current.previewRatio)
-                            .coerceIn(170.dp, 430.dp)
-                        Column {
-                            previewSlot(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = Spacing.editorGutter)
-                                    .height(previewHeight)
-                                    .clip(Radii.cardShape),
-                            )
-                            transportSlot()
-                            PreviewRatioDivider(
-                                onDrag = { dy ->
-                                    updateProject { p ->
-                                        p.copy(
-                                            previewRatio = (p.previewRatio + dy / containerHeight.value)
-                                                .coerceIn(0.30f, 0.70f),
-                                        )
-                                    }
-                                },
-                            )
-                            GlassCard(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = Spacing.editorGutter),
-                                corner = Radii.card,
-                            ) {
-                                Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
-                                    if (current.videoClips().isEmpty()) {
-                                        Text(
-                                            text = if (current.tracks.all { it.clips.isEmpty() }) {
-                                                "时间轴还是空的 · 点下方「添加」放入第一段素材"
-                                            } else {
-                                                "还没有视频，从一个视频开始"
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = Palette.Muted,
-                                            modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
-                                        )
-                                    }
-                                    stripSlot(
-                                        Modifier.offset(
-                                            x = (kotlin.math.sin(trimShake.value * Math.PI * 3) * 5).dp,
-                                        ),
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    toolbarSlot()
-                                    Spacer(Modifier.height(6.dp))
-                                    addRowSlot()
-                                }
-                            }
-                            val selected = current.tracks.flatMap { it.clips }
-                                .firstOrNull { it.id == selectedClipId }
-                            // The single-clip inspector is hidden in multi-select:
-                            // batch actions live in the toolbar instead (#46).
-                            if (selected != null && !multiSelect) {
-                                val videoTracks = current.tracks
-                                    .filter { it.kind == TrackKind.VIDEO }
-                                val videoLayerIndex = videoTracks.indexOfFirst { track ->
-                                    track.clips.any { it.id == selected.id }
-                                }
-                                // The drop row is part of the verification: show
-                                // the selected clip's track (V1/V2/A1/文字 1…)
-                                // next to the inspector title (issue #51).
-                                val selectedTrack = current.trackOf(selected.id)
-                                val trackLabel = selectedTrack?.let { t ->
-                                    val kindIndex = current.tracks
-                                        .filter { it.kind == t.kind }
-                                        .asReversed()
-                                        .indexOfFirst { it.id == t.id }
-                                        .coerceAtLeast(0)
-                                    defaultTrackName(t.kind, kindIndex)
-                                }
-                                ClipInspector(
-                                    clip = selected,
-                                    trackLabel = trackLabel,
-                                    onMore = { longPressClip = selected },
-                                    vaultAlias = selected.vaultOrigin
-                                        ?.let { vaultAliases[it]?.alias },
-                                    playing = playback.playing,
-                                    originalAudio = current.originalAudio,
-                                    repository = repository,
-                                    videoLayerIndex = videoLayerIndex,
-                                    videoLayerCount = videoTracks.size,
-                                    playheadMs = playback.playheadMs,
-                                    keyframeSelection = keyframeSelection,
-                                    keyframeProperty = keyframeProperty,
-                                    curveOpen = curvePanelOpen,
-                                    onToggleCurve = { curvePanelOpen = !curvePanelOpen },
-                                    onKeyframeToggle = { property ->
-                                        toggleKeyframe(selected, property)
-                                    },
-                                    onKeyframeSelect = { property ->
-                                        keyframeProperty = property
-                                        curvePanelOpen = true
-                                    },
-                                    onCurveKeyframeDrag = { property, fromMs, toMs, value ->
-                                        dragCurvePoint(selected, property, fromMs, toMs, value)
-                                    },
-                                    onCurveEditStart = { beginEdit() },
-                                    onCurveEditEnd = { finishEdit() },
-                                    onCurveEasing = { property, atMs, easing ->
-                                        commitEdit { p ->
-                                            p.updateClip(selected.id) { c ->
-                                                c.copy(
-                                                    keyframes = KeyframeEval.setEasingAt(
-                                                        c, atMs, easing, property,
-                                                    ),
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onMoveVideoLayer = { target ->
-                                        val track = current.trackOf(selected.id)
-                                        if (track != null) {
-                                            commitEdit { p -> p.moveVideoTrack(track.id, target) }
-                                        }
-                                    },
-                                    onClipChange = { updated ->
-                                        // While the playhead sits on a key, value
-                                        // edits update that key (issue #14).
-                                        commitEdit { p ->
-                                            p.updateClip(updated.id) { c ->
-                                                KeyframeEval.mergeEdit(
-                                                    c, updated, playback.playheadMs,
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onSpeedChange = { speed ->
-                                        commitEdit { p -> p.respeedClip(selected.id, speed) }
-                                    },
-                                    onEditStart = { beginEdit() },
-                                    onEditEnd = { finishEdit() },
-                                    onPickSticker = { stickerSheetFor = selected.id },
-                                    onEditTime = { handle ->
-                                        trimDialog = TrimDialogState(
-                                            clipId = selected.id,
-                                            handle = handle,
-                                            value = formatTrimTime(
-                                                if (handle == TrimHandle.LEFT) {
-                                                    selected.timelineStartMs
-                                                } else {
-                                                    selected.endMs()
-                                                },
-                                            ),
-                                            title = if (handle == TrimHandle.LEFT) {
-                                                "开始时间"
-                                            } else {
-                                                "结束时间"
-                                            },
-                                        )
-                                    },
-                                    onDelete = { deleteClip(selected) },
-                                    onDuplicate = { duplicateClip(selected) },
-                                    onSeekTo = { position -> playback.seek(current, position) },
-                                    onPreviewAnim = { textClip ->
-                                        playback.pause()
-                                        playback.seek(current, textClip.timelineStartMs)
-                                        playback.play(current)
-                                    },
-                                )
-                                // Keyframe diamond dialog (issue #14): the
-                                // properties sharing this time, then 删除 /
-                                // 复制上一帧值 / 缓动.
-                                val sheetAt = keyframeSheetAt
-                                if (sheetAt != null) {
-                                    KeyframeActionsDialog(
-                                        clip = selected,
-                                        atMs = sheetAt,
-                                        onDismiss = { keyframeSheetAt = null },
-                                        onDelete = {
-                                            commitEdit { p ->
-                                                p.updateClip(selected.id) { c ->
-                                                    c.copy(
-                                                        keyframes = KeyframeEval
-                                                            .removeKeyframesAt(c, sheetAt),
-                                                    )
-                                                }
-                                            }
-                                            if (keyframeSelection?.clipId == selected.id &&
-                                                keyframeSelection?.atMs == sheetAt
-                                            ) {
-                                                keyframeSelection = null
-                                            }
-                                            keyframeSheetAt = null
-                                            showToast("已删除")
-                                        },
-                                        onCopyPrevious = {
-                                            commitEdit { p ->
-                                                p.updateClip(selected.id) { c ->
-                                                    c.copy(
-                                                        keyframes = KeyframeEval
-                                                            .copyPreviousValues(c, sheetAt),
-                                                    )
-                                                }
-                                            }
-                                            showToast("已复制上一帧值")
-                                        },
-                                        onEasing = { easing ->
-                                            commitEdit { p ->
-                                                p.updateClip(selected.id) { c ->
-                                                    c.copy(
-                                                        keyframes = KeyframeEval.setEasingAt(
-                                                            c, sheetAt, easing,
-                                                        ),
-                                                    )
-                                                }
-                                            }
-                                            keyframeSheetAt = null
-                                        },
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(96.dp))
-                        }
-                    }
-                }
-            }
+                },
+                header = headerSlot,
+                preview = previewSlot,
+                transport = transportSlot,
+                strip = stripSlot,
+                // `+ 轨道` chips head the strip's option row so they stay one
+                // tap away without a separate band of their own (#90).
+                optionsLeading = { TrackAddRow(onAdd = ::addTrackOfKind) },
+                toolbar = toolbarSlot,
+            )
         }
 
         // Issue #68: the secondary panel slides over the editor. One host
@@ -3721,9 +3222,9 @@ private fun trackKindLabel(kind: TrackKind): String = when (kind) {
 @Composable
 private fun TrackAddRow(onAdd: (TrackKind) -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+        // Hosted by the strip's option row (#90), so it does not scroll or
+        // fill the width on its own.
+        modifier = Modifier,
         horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -3732,7 +3233,7 @@ private fun TrackAddRow(onAdd: (TrackKind) -> Unit) {
                 val label = "+ " + trackKindLabel(kind)
                 Box(
                     modifier = Modifier
-                        .heightIn(min = 48.dp)
+                        .height(40.dp)
                         .clickable(onClickLabel = label) { onAdd(kind) }
                         .a11yButton(label, onTap = { onAdd(kind) }),
                     contentAlignment = Alignment.Center,
@@ -3769,35 +3270,91 @@ private fun ContextualToolRow(
     active: (EditorTool) -> Boolean,
     onTool: (EditorTool) -> Unit,
 ) {
+    // Fills the 56 dp bottom bar. Portrait scrolls sideways; the landscape
+    // rail is narrower than its column, so the row turns into a scrolling
+    // column instead (doc rule 4, #90).
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val gap = Spacing.xs
-        val scrollable = maxWidth < 96.dp * tools.size + gap * (tools.size - 1)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .then(
-                    if (scrollable) {
-                        Modifier.horizontalScroll(rememberScrollState())
-                    } else {
-                        Modifier
-                    },
-                ),
-            horizontalArrangement = if (scrollable) {
-                Arrangement.spacedBy(gap)
-            } else {
-                Arrangement.SpaceEvenly
-            },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            tools.forEach { tool ->
-                EditorToolButton(
-                    tool = tool,
-                    enabled = enabled(tool),
-                    active = active(tool),
-                    onClick = { onTool(tool) },
-                )
+        val vertical = maxWidth < maxHeight
+        if (vertical) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                tools.forEach { tool ->
+                    EditorToolButton(
+                        tool = tool,
+                        enabled = enabled(tool),
+                        active = active(tool),
+                        onClick = { onTool(tool) },
+                        compact = true,
+                    )
+                }
             }
+        } else {
+            val gap = Spacing.xs
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(EditorLayout.TOOL_ROW_DP.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                tools.forEach { tool ->
+                    EditorToolButton(
+                        tool = tool,
+                        enabled = enabled(tool),
+                        active = active(tool),
+                        onClick = { onTool(tool) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** One 56×40 rail cell: 20 dp icon over an 11 sp label (landscape, #90). */
+@Composable
+private fun ToolRailAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    active: Boolean = false,
+    activeIcon: androidx.compose.ui.graphics.vector.ImageVector = icon,
+    onClick: () -> Unit,
+) {
+    val tint = when {
+        !enabled -> Palette.Muted.copy(alpha = 0.4f)
+        active -> Palette.Accent
+        else -> Palette.Ink
+    }
+    Box(
+        modifier = Modifier
+            .size(width = 56.dp, height = 44.dp)
+            .clip(Radii.controlShape)
+            .background(if (active) Palette.Accent.copy(alpha = 0.16f) else Color.Transparent)
+            .then(
+                if (enabled) Modifier.clickable(onClickLabel = label, onClick = onClick) else Modifier,
+            )
+            .a11yButton(label, selected = active, enabled = enabled, onTap = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                imageVector = if (active) activeIcon else icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(IconSize.md),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = tint,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -3809,15 +3366,28 @@ private fun EditorToolButton(
     enabled: Boolean,
     active: Boolean,
     onClick: () -> Unit,
+    /** Landscape rail: 56×40 icon-over-label cell instead of icon beside label. */
+    compact: Boolean = false,
 ) {
-    ToolbarAction(
-        icon = toolIcon(tool),
-        activeIcon = toolIcon(tool, filled = true),
-        label = tool.label,
-        enabled = enabled,
-        active = active,
-        onClick = onClick,
-    )
+    if (compact) {
+        ToolRailAction(
+            icon = toolIcon(tool),
+            activeIcon = toolIcon(tool, filled = true),
+            label = tool.label,
+            enabled = enabled,
+            active = active,
+            onClick = onClick,
+        )
+    } else {
+        ToolbarAction(
+            icon = toolIcon(tool),
+            activeIcon = toolIcon(tool, filled = true),
+            label = tool.label,
+            enabled = enabled,
+            active = active,
+            onClick = onClick,
+        )
+    }
 }
 
 /** Icon of one tool; the filled variant marks the active project panel. */
@@ -3895,27 +3465,49 @@ private fun BatchToolbar(
     onTransition: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    // Same 56 dp pinned bar as the normal tool row (#90).
     BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val vertical = maxWidth < maxHeight
         val gap = Spacing.xs
-        val scrollable = maxWidth < 96.dp * 6 + gap * 5
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .then(
-                    if (scrollable) {
-                        Modifier.horizontalScroll(rememberScrollState())
-                    } else {
-                        Modifier
-                    },
-                ),
-            horizontalArrangement = if (scrollable) {
-                Arrangement.spacedBy(gap)
-            } else {
-                Arrangement.SpaceEvenly
-            },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        if (vertical) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                listOf(
+                    Triple(Icons.Outlined.Delete, "删除", onDelete),
+                    Triple(Icons.Outlined.ContentCopy, "复制", onDuplicate),
+                    Triple(
+                        if (allMuted) Icons.AutoMirrored.Outlined.VolumeUp
+                        else Icons.AutoMirrored.Outlined.VolumeOff,
+                        if (allMuted) "取消静音" else "静音",
+                        onToggleMute,
+                    ),
+                    Triple(Icons.Outlined.Speed, "变速", onSpeed),
+                    Triple(Icons.Outlined.Movie, "加转场", onTransition),
+                    Triple(Icons.Outlined.Close, "取消", onCancel),
+                ).forEach { (icon, label, action) ->
+                    ToolRailAction(
+                        icon = icon,
+                        label = label,
+                        enabled = label != "加转场" || transitionEnabled,
+                        active = label == "静音" && allMuted,
+                        onClick = action,
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(EditorLayout.TOOL_ROW_DP.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
             ToolbarAction(
                 icon = Icons.Outlined.Delete,
                 label = "删除",
@@ -3954,6 +3546,7 @@ private fun BatchToolbar(
                 enabled = true,
                 onClick = onCancel,
             )
+            }
         }
     }
 }
@@ -3969,8 +3562,21 @@ private fun ToolbarAction(
     enabled: Boolean,
     active: Boolean = false,
     activeIcon: androidx.compose.ui.graphics.vector.ImageVector = icon,
+    /** Rail mode: a 56×40 icon-over-label cell instead of a 36 dp chip. */
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
+    if (compact) {
+        ToolRailAction(
+            icon = icon,
+            activeIcon = activeIcon,
+            label = label,
+            enabled = enabled,
+            active = active,
+            onClick = onClick,
+        )
+        return
+    }
     val tint = when {
         !enabled -> Palette.Muted.copy(alpha = 0.4f)
         active -> Palette.Accent
@@ -4508,13 +4114,24 @@ private fun EditorHeader(
     selectionCount: Int? = null,
     onSelectAll: () -> Unit = {},
     onCancelSelection: () -> Unit = {},
+    /**
+     * One-screen band (#90): the row is inserted inside the fixed 48 dp header
+     * band, so it drops its own status-bar inset and vertical padding.
+     */
+    compact: Boolean = false,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
+            .then(if (compact) Modifier else Modifier.statusBarsPadding())
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = if (compact) 0.dp else 8.dp,
+                bottom = if (compact) 0.dp else 10.dp,
+            )
+            .height(if (compact) EditorLayout.HEADER_DP.dp else androidx.compose.ui.unit.Dp.Unspecified),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         GlassIconButton(
@@ -4542,13 +4159,17 @@ private fun EditorHeader(
         } else {
             Text(
             text = title,
-            style = MaterialTheme.typography.titleLarge,
+            style = if (compact) {
+                MaterialTheme.typography.titleMedium
+            } else {
+                MaterialTheme.typography.titleLarge
+            },
             color = Palette.Ink,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
-                .minTouchTarget()
+                .then(if (compact) Modifier else Modifier.minTouchTarget())
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(
                     enabled = onTitleClick != null,
@@ -4559,7 +4180,7 @@ private fun EditorHeader(
                     enabled = onTitleClick != null,
                     onTap = { onTitleClick?.invoke() },
                 )
-                .padding(vertical = 6.dp),
+                .padding(vertical = 4.dp),
         )
         Spacer(Modifier.width(8.dp))
         if (onCleanupVault != null) {
@@ -4601,7 +4222,7 @@ private fun ExportPill(enabled: Boolean, onClick: () -> Unit) {
     ) {
         Row(
             modifier = Modifier
-                .height(40.dp)
+                .height(36.dp)
                 .clip(Radii.controlShape)
                 .background(
                     if (enabled) Palette.AccentBrush
@@ -4646,19 +4267,18 @@ private fun Transport(
     /** Landscape: one 48 dp row between preview and sheet, no vertical padding. */
     compact: Boolean = false,
 ) {
+    // The one-screen layout gives the transport a fixed 44 dp band (#90):
+    // 40 dp controls, 4 dp gaps, no vertical padding.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(
-                horizontal = if (compact) 12.dp else 16.dp,
-                vertical = if (compact) 0.dp else 8.dp,
-            ),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(36.dp)
                 .clip(Radii.controlShape)
                 .background(Palette.Accent.copy(alpha = 0.16f))
                 .clickable(
@@ -4687,8 +4307,7 @@ private fun Transport(
             ),
             color = Palette.Ink,
             modifier = Modifier
-                .minTouchTarget()
-                .padding(horizontal = 4.dp)
+                .padding(horizontal = 2.dp)
                 // TalkBack reads the playhead; it updates only when the value
                 // changes, so scrubbing does not flood announcements.
                 .a11yNode(
@@ -4752,7 +4371,7 @@ private fun StepButton(
 ) {
     Box(
         modifier = Modifier
-            .heightIn(min = 48.dp)
+            .height(44.dp)
             .clickable(onClickLabel = description, onClick = onClick)
             .a11yButton(description, selected = active, onTap = onClick),
         contentAlignment = Alignment.Center,
@@ -4780,166 +4399,321 @@ private fun StepButton(
     }
 }
 
-/** Thin grabber between preview and strip; drag to change the 30:70..70:30 split. */
+/**
+ * One-screen editor chrome (#90). The root is a fixed vertical stack, never a
+ * scroll container: header 48 dp, preview (letterboxed, 240–340 dp), transport
+ * 44 dp, the timeline band and the tool row as the Scaffold bottom bar. Only
+ * the timeline's lane area scrolls internally, so the tool row is always on
+ * screen and always one tap away.
+ *
+ * Landscape turns the stack sideways: preview on the left, timeline on the
+ * right and the tool row as a vertical rail on the right edge.
+ */
 @Composable
-private fun PreviewRatioDivider(onDrag: (fractionDelta: Float) -> Unit) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            // 48 dp drag target; the visual grabber stays thin (SPEC §16).
-            .heightIn(min = 48.dp)
-            .a11yNode(
-                description = "调整预览与时间轴的比例",
-                onTap = null,
-            )
-            .pointerInput(Unit) {
-                detectDragGestures { change, dragAmount ->
-                    change.consume()
-                    onDrag(dragAmount.y)
+private fun EditorChrome(
+    project: Project?,
+    loading: Boolean,
+    landscape: Boolean,
+    onBack: () -> Unit,
+    onCreateProject: () -> Unit,
+    header: @Composable () -> Unit,
+    preview: @Composable (Modifier) -> Unit,
+    transport: @Composable () -> Unit,
+    strip: @Composable (Modifier, androidx.compose.ui.unit.Dp, @Composable RowScope.() -> Unit) -> Unit,
+    optionsLeading: @Composable RowScope.() -> Unit,
+    toolbar: @Composable () -> Unit,
+) {
+    if (project == null) {
+        // Loading and empty states share the fixed header band.
+        Column(Modifier.fillMaxSize()) {
+            if (loading) {
+                EditorHeader(
+                    title = "多轨编辑",
+                    onBack = onBack,
+                    onExport = {},
+                    exportEnabled = false,
+                    compact = true,
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("正在打开工程…", color = Palette.Muted)
                 }
-            },
-        contentAlignment = Alignment.Center,
+            } else {
+                EditorHeader(
+                    title = "多轨编辑",
+                    onBack = onBack,
+                    onExport = {},
+                    exportEnabled = false,
+                    compact = true,
+                )
+                MissingProject(onCreate = onCreateProject)
+            }
+        }
+        return
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = Color.Transparent,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        bottomBar = {
+            // Landscape uses the vertical rail instead, so the bottom bar is
+            // only present in portrait (#90).
+            if (!landscape) ToolBarChrome(toolbar)
+        },
+    ) { padding ->
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            if (landscape) {
+                LandscapeChrome(
+                    header = header,
+                    preview = preview,
+                    transport = transport,
+                    strip = strip,
+                    optionsLeading = optionsLeading,
+                    toolbar = toolbar,
+                    widthDp = maxWidth.value,
+                    heightDp = maxHeight.value,
+                    modifier = Modifier.padding(padding),
+                )
+            } else {
+                PortraitChrome(
+                    header = header,
+                    preview = preview,
+                    transport = transport,
+                    strip = strip,
+                    optionsLeading = optionsLeading,
+                    projectAspect = projectAspectOf(project),
+                    modifier = Modifier.padding(padding),
+                )
+            }
+        }
+    }
+}
+
+/** Header band: exactly 48 dp below the status bar (doc band 1). */
+@Composable
+private fun ChromeHeaderBand(content: @Composable () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(EditorLayout.HEADER_DP.dp),
+    ) {
+        content()
+    }
+}
+
+/** Tool row as a bottom bar: 56 dp of tools above the gesture-bar inset. */
+@Composable
+private fun ToolBarChrome(toolbar: @Composable () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Palette.CanvasDeep.copy(alpha = 0.94f))
+            // The gesture bar is never covered: its height is added below the
+            // 56 dp row instead of shrinking it (doc rule 8).
+            .navigationBarsPadding(),
     ) {
         Box(
             Modifier
-                .width(44.dp)
-                .height(3.dp)
-                .clip(RoundedCornerShape(percent = 50))
-                .background(Palette.Muted.copy(alpha = 0.45f)),
-        )
+                .fillMaxWidth()
+                .height(EditorLayout.TOOL_ROW_DP.dp),
+        ) {
+            toolbar()
+            // Hairline separates the pinned row from the content it covers.
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .align(Alignment.TopCenter)
+                    .background(Palette.Line.copy(alpha = 0.6f)),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PortraitChrome(
+    header: @Composable () -> Unit,
+    preview: @Composable (Modifier) -> Unit,
+    transport: @Composable () -> Unit,
+    strip: @Composable (Modifier, androidx.compose.ui.unit.Dp, @Composable RowScope.() -> Unit) -> Unit,
+    optionsLeading: @Composable RowScope.() -> Unit,
+    projectAspect: Float,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+    ) {
+        ChromeHeaderBand(header)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            val widthDp = maxWidth.value
+            val heightDp = maxHeight.value
+            // Width of the preview band's content area (gutters excluded).
+            val contentWidth = (widthDp - 2 * Spacing.editorGutter.value).coerceAtLeast(1f)
+            val previewHeight = EditorLayout.previewHeightDp(contentWidth, projectAspect)
+            // The Scaffold's bottom bar already reserves the gesture bar, so
+            // this column excludes it; the budget still counts it so the
+            // timeline never claims space the tool row needs (#90).
+            val chrome = EditorLayout.TRANSPORT_DP + EditorLayout.TOOL_ROW_DP
+            val timelineHeight = EditorLayout.timelineHeightDp(heightDp, chrome.toFloat())
+            Column(Modifier.fillMaxSize()) {
+                PreviewBand(preview, previewHeight.dp)
+                TransportBand(transport)
+                StripBand(
+                    strip = strip,
+                    optionsLeading = optionsLeading,
+                    heightDp = timelineHeight.dp,
+                    // Any height the bands did not consume stays under the
+                    // timeline instead of leaving a gap inside its card.
+                    fill = true,
+                )
+            }
+        }
+    }
+}
+
+/** Preview band: black surface, content letterboxed by the project aspect. */
+@Composable
+private fun PreviewBand(
+    preview: @Composable (Modifier) -> Unit,
+    heightDp: androidx.compose.ui.unit.Dp,
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.editorGutter)
+            .height(heightDp)
+            .clip(Radii.cardShape)
+            .background(Color.Black),
+    ) {
+        preview(Modifier.fillMaxSize())
+    }
+}
+
+/** Transport band: fixed 44 dp between preview and timeline (doc band 3). */
+@Composable
+private fun TransportBand(transport: @Composable () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(EditorLayout.TRANSPORT_DP.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        transport()
     }
 }
 
 /**
- * Landscape reference layout: preview 40 %, a fixed 48 dp transport row, and a
- * resizable timeline sheet (default 48 %, drag handle 35–70 %). The sheet
- * scrolls internally and is inset above the navigation bar.
+ * Timeline band: the strip fills a fixed height and scrolls its own lanes
+ * internally; this band itself never scrolls (#90).
  */
 @Composable
-private fun LandscapeEditor(
+private fun ColumnScope.StripBand(
+    strip: @Composable (Modifier, androidx.compose.ui.unit.Dp, @Composable RowScope.() -> Unit) -> Unit,
+    optionsLeading: @Composable RowScope.() -> Unit,
+    heightDp: androidx.compose.ui.unit.Dp,
+    fill: Boolean = false,
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .then(if (fill) Modifier.weight(1f) else Modifier.height(heightDp))
+            .padding(horizontal = Spacing.editorGutter)
+            .clip(Radii.cardShape)
+            .background(Palette.SurfaceHi.copy(alpha = 0.3f)),
+    ) {
+        strip(Modifier.fillMaxSize(), heightDp, optionsLeading)
+    }
+}
+
+@Composable
+private fun LandscapeChrome(
+    header: @Composable () -> Unit,
     preview: @Composable (Modifier) -> Unit,
     transport: @Composable () -> Unit,
-    strip: @Composable (Modifier) -> Unit,
+    strip: @Composable (Modifier, androidx.compose.ui.unit.Dp, @Composable RowScope.() -> Unit) -> Unit,
+    optionsLeading: @Composable RowScope.() -> Unit,
     toolbar: @Composable () -> Unit,
-    addRow: @Composable () -> Unit,
-    sheetFraction: Float,
-    onSheetFractionChange: (Float) -> Unit,
-    header: @Composable () -> Unit,
+    widthDp: Float,
+    heightDp: Float,
+    modifier: Modifier = Modifier,
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val fullHeight = maxHeight
-        val sheetHeight = fullHeight * sheetFraction
-        // Fixed 48 dp transport row: at ~12 % this still leaves the preview at
-// 40 % with the sheet at its default 48 %. Every control keeps its 48 dp
-// touch target (SPEC §16).
-        val transportHeight = 48.dp
-        val previewHeight = (fullHeight - sheetHeight - transportHeight)
-            .coerceAtLeast(0.dp)
-        val fractionState by rememberUpdatedState(sheetFraction)
-        Column(Modifier.fillMaxSize()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(previewHeight)
-                    .background(Color.Black),
-            ) {
-                preview(Modifier.fillMaxSize())
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(transportHeight),
-                contentAlignment = Alignment.Center,
-            ) {
-                transport()
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(sheetHeight)
-                    .clip(RoundedCornerShape(topStart = Radii.sheet, topEnd = Radii.sheet))
-                    .background(Palette.CanvasDeep.copy(alpha = 0.97f)),
-            ) {
-                // 32 dp grabber hit area; the visible pill stays 4 dp.
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(32.dp)
-                        .pointerInput(fullHeight) {
-                            var startFraction = fractionState
-                            var totalDy = 0f
-                            detectDragGestures(
-                                onDragStart = {
-                                    startFraction = fractionState
-                                    totalDy = 0f
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    totalDy += dragAmount.y
-                                    onSheetFractionChange(
-                                        (startFraction - totalDy / fullHeight.value)
-                                            .coerceIn(0.35f, 0.70f),
-                                    )
-                                },
-                            )
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        Modifier
-                            .width(44.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(Palette.Muted.copy(alpha = 0.5f)),
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = Spacing.editorGutter),
-                ) {
-                    GlassCard(modifier = Modifier.fillMaxWidth(), corner = Radii.card) {
-                        Column(Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
-                            strip(Modifier)
-                            Spacer(Modifier.height(8.dp))
-                            addRow()
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                }
-                // The icon row is pinned to the sheet's bottom edge in
-                // landscape so it never scrolls out of reach; nav-bar inset
-                // keeps it clear of the system gesture area.
+    val (previewWidth, railWidth) = EditorLayout.landscapeSplitDp(widthDp)
+    Column(
+        modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        ChromeHeaderBand(header)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            Column(Modifier.width(previewWidth.dp).fillMaxHeight()) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .weight(1f)
+                        .padding(horizontal = Spacing.editorGutter)
+                        .clip(Radii.cardShape)
+                        .background(Color.Black),
                 ) {
-                    toolbar()
+                    preview(Modifier.fillMaxSize())
+                }
+                TransportBand(transport)
+            }
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 8.dp),
+            ) {
+                val band = (heightDp - EditorLayout.HEADER_DP).coerceAtLeast(120f).dp
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clip(Radii.cardShape)
+                        .background(Palette.SurfaceHi.copy(alpha = 0.45f)),
+                ) {
+                    strip(Modifier.fillMaxSize(), band, optionsLeading)
                 }
             }
+            ToolRail(toolbar, railWidth.dp)
         }
-        // Scrim + header float above the picture; the preview keeps the full
-        // 40–44 % height instead of losing a strip at the top.
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(72.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Palette.Canvas.copy(alpha = 0.88f),
-                            Palette.Canvas.copy(alpha = 0f),
-                        ),
-                    ),
-                ),
-        )
-        header()
     }
 }
+
+/** Landscape tool rail: vertical, right edge, scrolls if the tools outgrow it. */
+@Composable
+private fun ToolRail(toolbar: @Composable () -> Unit, width: androidx.compose.ui.unit.Dp) {
+    Box(
+        Modifier
+            .width(width)
+            .fillMaxHeight()
+            .background(Palette.CanvasDeep.copy(alpha = 0.6f))
+            .padding(vertical = 4.dp),
+    ) {
+        toolbar()
+    }
+}
+
+/** Project aspect (w/h) read from the preview; 16:9 until a project loads. */
+private fun projectAspectOf(project: Project?): Float =
+    project?.let { it.width.toFloat() / it.height.coerceAtLeast(1).toFloat() }
+        ?.takeIf { it > 0f } ?: (16f / 9f)
 
 /** Grabs one frame from [path] at [atMs] for the trim preview; null on failure. */
 private suspend fun extractFrame(path: String, atMs: Long): Bitmap? = withContext(Dispatchers.IO) {
@@ -6363,11 +6137,19 @@ private fun SecondaryPanel(
     var dragBase by remember { mutableFloatStateOf(fraction) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val maxPx = with(density) { maxHeight.toPx() }
-        val panelHeight = maxHeight * fraction
-        // Scrim: tapping outside closes, so the tool row stays reachable.
+        // The panel covers the preview and timeline but stops above the
+        // pinned tool row (doc rule 3): 45–55 % of the height, measured
+        // inside that remaining area (#90).
+        val toolRowDp = EditorLayout.TOOL_ROW_DP.dp
+        val available = (maxHeight - toolRowDp).coerceAtLeast(1.dp)
+        val panelHeight = available * fraction
+        // Scrim over everything above the tool row; the row itself is part
+        // of the Scaffold bottom bar and stays clear and clickable.
         Box(
             Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .fillMaxHeight()
+                .padding(bottom = toolRowDp)
                 .background(Palette.Canvas.copy(alpha = 0.55f))
                 .clickable(onClickLabel = "关闭面板", onClick = onDismiss),
         )
@@ -6375,6 +6157,7 @@ private fun SecondaryPanel(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .padding(bottom = toolRowDp)
                 .height(panelHeight)
                 .clip(
                     RoundedCornerShape(

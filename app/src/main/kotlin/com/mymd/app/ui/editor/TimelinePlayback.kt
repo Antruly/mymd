@@ -76,12 +76,18 @@ class TimelineMap(project: Project) {
         overlaps.firstOrNull { timelineMs >= it.startMs && timelineMs < it.endMs }
 
     /**
-     * Timeline position -> source position, honouring `speed` and `inMs`.
-     * Positions before the clip clamp to [Clip.inMs]; after it to [Clip.outMs].
+     * Timeline position -> source position, honouring [Clip.speed] or a 曲线
+     * (issue #70) and `inMs`. Positions before the clip clamp to [Clip.inMs];
+     * after it to [Clip.outMs].
      */
     fun toSource(clip: PlacedClip, timelineMs: Long): Long {
         val source = clip.clip
         val offset = (timelineMs - clip.startMs).coerceIn(0L, clip.durationMs)
+        val curve = source.speedCurve
+        if (curve != null) {
+            return (source.inMs + curve.sourceOffsetMs(sourceSpanOf(source), offset))
+                .coerceIn(source.inMs, source.outMs)
+        }
         return (source.inMs + offset * speedOf(source)).roundToLong()
             .coerceIn(source.inMs, source.outMs)
     }
@@ -90,8 +96,21 @@ class TimelineMap(project: Project) {
     fun toTimeline(clip: PlacedClip, sourceMs: Long): Long {
         val source = clip.clip
         val clamped = sourceMs.coerceIn(source.inMs, source.outMs)
-        val offset = ((clamped - source.inMs) / speedOf(source)).roundToLong()
+        val local = clamped - source.inMs
+        val curve = source.speedCurve
+        if (curve != null) {
+            return (clip.startMs + curve.timelineOffsetMs(sourceSpanOf(source), local))
+                .coerceIn(clip.startMs, clip.endMs)
+        }
+        val offset = (local / speedOf(source)).roundToLong()
         return (clip.startMs + offset).coerceIn(clip.startMs, clip.endMs)
+    }
+
+    /** Playback rate at [timelineMs] on [clip] (issue #70). */
+    fun speedAt(clip: PlacedClip, timelineMs: Long): Float {
+        val curve = clip.clip.speedCurve ?: return speedOf(clip.clip).toFloat()
+        val offset = (timelineMs - clip.startMs).coerceIn(0L, clip.durationMs)
+        return curve.speedAtTimelineOffset(sourceSpanOf(clip.clip), offset)
     }
 
     /** Empty spans between clips as inclusive millisecond ranges. */
@@ -115,6 +134,9 @@ class TimelineMap(project: Project) {
 
     private fun speedOf(clip: Clip): Double =
         clip.speed.toDouble().takeIf { it > 0.0 } ?: 1.0
+
+    private fun sourceSpanOf(clip: Clip): Long =
+        (clip.outMs - clip.inMs).coerceAtLeast(0L)
 }
 
 /**
@@ -433,8 +455,7 @@ class TimelinePlayback(val player: ExoPlayer) {
         // TimelineMap already places clips after transitions, so the incoming
         // clip's effective start is the correct audio origin (issue #16).
         val offset = (playheadMs - placed.startMs).coerceIn(0L, placed.durationMs)
-        val sourceOffset = (offset * clip.speed.toDouble()).roundToLong()
-            .coerceIn(0L, (clip.outMs - clip.inMs).coerceAtLeast(0L))
+        val sourceOffset = map.toSource(placed, playheadMs) - clip.inMs
         val preloaded = preloadedClipId == clip.id
         if (activeClipId != clip.id && !preloaded) {
             val loaded = loadClip(placed)
@@ -464,7 +485,8 @@ class TimelinePlayback(val player: ExoPlayer) {
         // keeps the voice natural; on API < 23 the pitch knob is ignored and
         // the audio is simply sped up (acceptable fallback). ExoPlayer's Sonic
         // stretcher handles the timbre on the devices that honour it.
-        val speed = clip.speed.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+        val speed = map.speedAt(placed, playheadMs)
+            .coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
         if (appliedSpeed != speed) {
             appliedSpeed = speed
             player.playbackParameters = PlaybackParameters(speed, /* pitch = */ 1f)

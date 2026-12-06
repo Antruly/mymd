@@ -167,6 +167,11 @@ object TimelineExportPlan {
                 fadeInMs = clip.fadeInMs,
                 fadeOutMs = clip.fadeOutMs,
                 speed = clip.speed,
+                volumeExpr = EditPlan.volumeEnvelopeFilter(
+                    keyframes = clip.keyframes,
+                    fallback = clip.volume,
+                    sourceSpanMs = (clip.outMs - clip.inMs).coerceAtLeast(0L),
+                ),
             )
         }
         val hasAudio = mixInputs.isNotEmpty()
@@ -480,7 +485,12 @@ object TimelineExportPlan {
                 "trim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)},setpts=PTS-STARTPTS"
             }
             val videoChain = "[$clipIndex:v]$pre" +
-                if (speed != 1f) {
+                if (clip.speedCurve != null) {
+                    "," + EditPlan.speedCurveSetpts(
+                        clip.speedCurve,
+                        clip.outMs - clip.inMs,
+                    )
+                } else if (speed != 1f) {
                     // PTS was reset above, so this is `(PTS-STARTPTS) * 1/speed`.
                     ",setpts=${decimal(1f / speed)}*PTS"
                 } else {
@@ -511,9 +521,20 @@ object TimelineExportPlan {
                 } else {
                     ""
                 }
+                val envelope = EditPlan.volumeEnvelopeFilter(
+                    keyframes = clip.keyframes,
+                    fallback = clip.volume,
+                    sourceSpanMs = sourceSpan,
+                )
                 "[$clipIndex:a]atrim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)}," +
                     "asetpts=PTS-STARTPTS" +
-                    (if (clip.volume != 1f) ",volume=${decimal(clip.volume)}" else "") +
+                    (if (envelope != null) {
+                        ",$envelope"
+                    } else if (clip.volume != 1f) {
+                        ",volume=${decimal(clip.volume)}"
+                    } else {
+                        ""
+                    }) +
                     (if (speed != 1f) ",${atempoChain(speed)}" else "") +
                     fadeInFilter + fadeOutFilter +
                     ",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
@@ -583,7 +604,13 @@ object TimelineExportPlan {
                         "setpts=PTS-STARTPTS"
                 },
             )
-            if (speed != 1f) graph.append(",setpts=${decimal(1f / speed)}*PTS")
+            if (clip.speedCurve != null) {
+                graph.append(",").append(
+                    EditPlan.speedCurveSetpts(clip.speedCurve, sourceSpan),
+                )
+            } else if (speed != 1f) {
+                graph.append(",setpts=${decimal(1f / speed)}*PTS")
+            }
             // Place the picture at its timeline position; `enable` below keeps
             // it off screen outside that window.
             graph.append(",setpts=PTS+${seconds(startMs)}/TB")

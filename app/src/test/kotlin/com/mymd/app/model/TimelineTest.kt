@@ -526,8 +526,8 @@ class TimelineTest {
     @Test
     fun withSpeedClampsToTheSupportedRange() {
         val clip = videoClip("a", 0)
-        assertEquals(0.25f, clip.withSpeed(0.1f).speed, 0.0001f)
-        assertEquals(4f, clip.withSpeed(10f).speed, 0.0001f)
+        assertEquals(0.1f, clip.withSpeed(0.01f).speed, 0.0001f)
+        assertEquals(8f, clip.withSpeed(10f).speed, 0.0001f)
         assertEquals(1.5f, clip.withSpeed(1.5f).speed, 0.0001f)
         // Non-finite input keeps the current rate instead of producing NaNs.
         assertEquals(1f, clip.withSpeed(Float.NaN).speed, 0.0001f)

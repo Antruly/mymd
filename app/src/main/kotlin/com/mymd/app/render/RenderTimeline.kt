@@ -218,6 +218,8 @@ object RenderTimeline {
     fun sourceForClipAt(clip: Clip, timelineMs: Long, startMs: Long? = null): Long {
         val start = startMs ?: clip.timelineStartMs
         val offset = (timelineMs - start).coerceAtLeast(0L)
+        val span = (clip.outMs - clip.inMs).coerceAtLeast(0L)
+        clip.speedCurve?.let { return clip.inMs + it.sourceOffsetMs(span, offset) }
         val speed = clip.speed.toDouble().takeIf { it > 0.0 } ?: 1.0
         return (clip.inMs + offset * speed).toLong()
             .coerceIn(clip.inMs, clip.outMs)

@@ -194,6 +194,13 @@ import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
+import com.mymd.app.model.MAX_CURVE_SPEED
+import com.mymd.app.model.REGULAR_MIN_SPEED
+import com.mymd.app.model.REGULAR_MAX_SPEED
+import com.mymd.app.model.MIN_CURVE_SPEED
+import com.mymd.app.model.SpeedCurve
+import com.mymd.app.model.SpeedPoint
+import com.mymd.app.model.respeedCurveClip
 import com.mymd.app.model.PIP_MAX_SCALE
 import com.mymd.app.model.PIP_MIN_SCALE
 import com.mymd.app.model.MediaItem
@@ -428,9 +435,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var lastPanelKind by remember { mutableStateOf(EditorPanelKind.ADJUST) }
     var panelFraction by remember { mutableFloatStateOf(0.5f) }
     var textPanelTab by remember { mutableStateOf(TextPanelTab.STYLE) }
-    // Single-clip 变速 dialog opened from the clip tool row.
+    // Single-clip 变速 dialog opened from the clip tool row. Issue #70 adds a
+    // 曲线 tab with its own draft curve; the dialog only commits on 应用.
     var clipSpeedTarget by remember { mutableStateOf<String?>(null) }
     var clipSpeedValue by remember { mutableFloatStateOf(1f) }
+    var clipSpeedCurve by remember { mutableStateOf(SpeedCurve.DEFAULT) }
+    var clipSpeedCurveTab by remember { mutableStateOf(false) }
+    var speedCurveLive by remember { mutableStateOf("1.0x") }
 
     suspend fun loadProject() {
         loading = true
@@ -1874,6 +1885,49 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 },
                 onEditStart = { beginEdit() },
                 onEditEnd = { finishEdit() },
+                onVolumePointDrag = { clip, fromMs, toMs, gain ->
+                    // Direct envelope drag (issue #70): one undo step per drag,
+                    // the same keyframe list the 音频 panel reads.
+                    val base = project ?: return@TimelineStrip
+                    if (editBaseline == null) editBaseline = base
+                    project = base.updateClip(clip.id) {
+                        it.copy(
+                            keyframes = KeyframeEval.updateKey(
+                                it,
+                                KeyframeEval.VOLUME,
+                                fromMs,
+                                toMs,
+                                gain,
+                            ),
+                        )
+                    }
+                    refreshPlayback()
+                },
+                onVolumePointToggle = { clip, localMs ->
+                    val base = project ?: return@TimelineStrip
+                    val result = KeyframeEval.toggleKeyframe(clip, KeyframeEval.VOLUME, localMs)
+                    commitEdit { p ->
+                        p.updateClip(clip.id) { it.copy(keyframes = result.keyframes) }
+                    }
+                    showToast(if (result.added) "已添加音量关键帧" else "已删除音量关键帧")
+                    refreshPlayback()
+                },
+                onVolumePointReset = { clip, localMs ->
+                    commitEdit { p ->
+                        p.updateClip(clip.id) {
+                            it.copy(
+                                keyframes = KeyframeEval.setKeyframeValue(
+                                    it,
+                                    KeyframeEval.VOLUME,
+                                    localMs,
+                                    1f,
+                                ),
+                            )
+                        }
+                    }
+                    showToast("音量已重置为 100%")
+                    refreshPlayback()
+                },
                 onTrimRejected = {
                     showToast("至少保留 0.1 秒")
                     scope.launch {
@@ -2085,6 +2139,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             EditorTool.SPLIT -> splitAtPlayhead()
                             EditorTool.SPEED -> clip?.let {
                                 clipSpeedValue = it.speed
+                                clipSpeedCurve = it.speedCurve
+                                    ?: SpeedCurve.flat(it.speed)
+                                clipSpeedCurveTab = it.speedCurve != null
+                                speedCurveLive = clipSpeedCurve.summary()
                                 clipSpeedTarget = it.id
                             }
                             EditorTool.ANIMATION -> when (kind) {
@@ -2215,34 +2273,102 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             title = { Text("变速") },
             text = {
                 Column {
-                    Text(
-                        text = String.format(Locale.US, "%.2f× · %.2f 秒", clipSpeedValue, 1f / clipSpeedValue),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Palette.Accent,
-                    )
+                    // 常规 / 曲线 tabs (issue #70). The curve tab edits a draft
+                    // curve and only commits on 应用, like the regular slider.
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TimeChip(
+                            label = "常规",
+                            active = !clipSpeedCurveTab,
+                            onClick = { clipSpeedCurveTab = false },
+                        )
+                        TimeChip(
+                            label = "曲线",
+                            active = clipSpeedCurveTab,
+                            onClick = { clipSpeedCurveTab = true },
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
-                    GlassSlider(
-                        value = clipSpeedValue,
-                        onValueChange = { clipSpeedValue = it },
-                        onValueChangeFinished = {},
-                        valueRange = MIN_CLIP_SPEED..MAX_CLIP_SPEED,
-                        modifier = Modifier.fillMaxWidth(),
-                        description = "速度",
-                    )
-                    Text(
-                        text = "片段时长随速度变化，后面的片段保持原位置。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.Muted,
-                    )
+                    if (!clipSpeedCurveTab) {
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%.2f× · %.2f 秒",
+                                clipSpeedValue,
+                                1f / clipSpeedValue,
+                            ),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Palette.Accent,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        GlassSlider(
+                            value = clipSpeedValue,
+                            onValueChange = { clipSpeedValue = it },
+                            onValueChangeFinished = {},
+                            valueRange = REGULAR_MIN_SPEED..REGULAR_MAX_SPEED,
+                            modifier = Modifier.fillMaxWidth(),
+                            description = "速度",
+                        )
+                        Text(
+                            text = "片段时长随速度变化，后面的片段保持原位置。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                    } else {
+                        Text(
+                            text = "当前 ${speedCurveLive} · 时长 " +
+                                String.format(
+                                    Locale.US,
+                                    "%.2f 秒",
+                                    SpeedCurve.of(clipSpeedCurve.points)
+                                        .durationMs(speedClip.sourceSpanMs()) / 1000f,
+                                ),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Palette.Accent,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        SpeedCurveEditor(
+                            curve = clipSpeedCurve,
+                            onCurveChange = { next ->
+                                clipSpeedCurve = next
+                                speedCurveLive = next.summary()
+                            },
+                            onLiveSpeed = { speed ->
+                                speedCurveLive = String.format(Locale.US, "%.1fx", speed)
+                            },
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "拖动圆点调速度，点空白处加一个点，长按圆点删除。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Palette.Muted,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = {
+                                clipSpeedCurve = SpeedCurve.DEFAULT
+                                speedCurveLive = SpeedCurve.DEFAULT.summary()
+                            }) {
+                                Text("重置", color = Palette.Accent2)
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val speed = clipSpeedValue.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
-                    commitEdit { p -> p.respeedClip(speedClip.id, speed) }
+                    if (clipSpeedCurveTab) {
+                        val curve = clipSpeedCurve
+                        commitEdit { p -> p.respeedCurveClip(speedClip.id, curve) }
+                        showToast("曲线变速 ${curve.summary()}")
+                    } else {
+                        val speed = clipSpeedValue.coerceIn(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+                        commitEdit { p -> p.respeedClip(speedClip.id, speed) }
+                        showToast(String.format(Locale.US, "速度 %.2f×", speed))
+                    }
                     clipSpeedTarget = null
                     refreshPlayback()
-                    showToast(String.format(Locale.US, "速度 %.2f×", speed))
                 }) {
                     Text("应用", color = Palette.Accent)
                 }
@@ -2788,6 +2914,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     EditorPanelKind.AUDIO -> AudioPanel(
                         clip = clip,
                         clipKind = selectedClipKind,
+                        playheadMs = playback.playheadMs,
                         originalAudio = current?.originalAudio ?: true,
                         extracting = extracting,
                         onClipChange = { updated ->
@@ -5502,11 +5629,26 @@ private fun AudioClipInspector(
                 onClick = { onClipChange(clip.copy(muted = !clip.muted)) },
             )
         }
+        val localAtPlayhead = KeyframeEval.localMsAt(clip, playheadMs)
+        val shownVolume = KeyframeEval.valueAt(clip, KeyframeEval.VOLUME, localAtPlayhead)
+            .coerceIn(0f, 2f)
+        val onVolumeKey = KeyframeEval.hasKeyAt(clip, KeyframeEval.VOLUME, localAtPlayhead)
+        if (onVolumeKey) {
+            Text(
+                text = "播放头在音量关键帧上，拖动会修改该点",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Audio,
+            )
+        }
         AudioSlider(
             description = "音量",
-            value = clip.volume.coerceIn(0f, 2f),
+            value = shownVolume,
             range = 0f..2f,
-            onValueChange = { onClipChange(clip.copy(volume = it)) },
+            onValueChange = {
+                onClipChange(
+                    KeyframeEval.mergeEdit(clip, clip.copy(volume = it), playheadMs),
+                )
+            },
             onEditStart = onEditStart,
             onEditEnd = onEditEnd,
         )
@@ -6190,6 +6332,7 @@ private fun AudioPanel(
     onEditEnd: () -> Unit,
     onToggleOriginalAudio: () -> Unit,
     onSeparate: (Clip) -> Unit,
+    playheadMs: Long = 0L,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val hasSound = clipKind == TrackKind.VIDEO || clipKind == TrackKind.AUDIO
@@ -6206,12 +6349,33 @@ private fun AudioPanel(
                 style = MaterialTheme.typography.bodySmall,
                 color = Palette.Muted,
             )
+            val local = KeyframeEval.localMsAt(clip, playheadMs)
+            val shown = KeyframeEval.valueAt(clip, KeyframeEval.VOLUME, local)
+                .coerceIn(0f, 2f)
+            val onKey = KeyframeEval.hasKeyAt(clip, KeyframeEval.VOLUME, local)
+            Text(
+                text = "播放头音量为 ${(shown * 100f).roundToInt()}%" +
+                    if (onKey) " · 关键帧" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (onKey) Palette.Audio else Palette.Muted,
+            )
             PanelSlider(
                 label = "音量",
-                valueText = "${(clip.volume.coerceIn(0f, 2f) * 100f).roundToInt()}%",
-                value = clip.volume.coerceIn(0f, 2f),
+                valueText = "${(shown * 100f).roundToInt()}%",
+                value = shown,
                 range = 0f..2f,
-                onValueChange = { onClipLive(clip.copy(volume = it)) },
+                onValueChange = { value ->
+                    // The slider and the timeline envelope are the same
+                    // keyframe list: on a key it edits the key, elsewhere the
+                    // clip's base volume (issue #70).
+                    onClipLive(
+                        KeyframeEval.mergeEdit(
+                            clip,
+                            clip.copy(volume = value),
+                            playheadMs,
+                        ),
+                    )
+                },
                 onEditStart = onEditStart,
                 onEditEnd = onEditEnd,
             )

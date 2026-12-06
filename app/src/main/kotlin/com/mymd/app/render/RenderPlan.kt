@@ -1,6 +1,9 @@
 package com.mymd.app.render
 
 import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.Keyframe
+import com.mymd.app.model.KeyframeEval
+import com.mymd.app.model.SpeedCurve
 import com.mymd.app.model.TextAnimFrame
 import com.mymd.app.model.TextOverlay
 
@@ -26,7 +29,21 @@ data class RenderPlan(
     val fps: Int,
     val durationMs: Long,
     val layers: List<Layer>,
+    /**
+     * One entry per audible clip (issue #70). The preview uses it for live
+     * gain changes and the exporter uses the same keyframe list for its volume
+     * expression, so the audio envelope has one implementation.
+     */
+    val audio: List<AudioLayer> = emptyList(),
 ) {
+
+    /** The audio layer of [clipId], if the clip is audible in this plan. */
+    fun audioLayerOf(clipId: String): AudioLayer? =
+        audio.firstOrNull { it.clipId == clipId }
+
+    /** Gain (0..2) of [clipId] at [timeMs], 0 outside its window or when muted. */
+    fun volumeAt(clipId: String, timeMs: Long): Float =
+        audioLayerOf(clipId)?.volumeAt(timeMs) ?: 0f
 
     /**
      * Ops visible at [timeMs], bottom-most first (the order a renderer draws
@@ -44,6 +61,51 @@ data class RenderPlan(
         .map { it.toDrawOp() }
         .sortedBy { it.z }
         .toList()
+}
+
+/**
+ * The audio side of one clip (issue #70). [startMs]/[endMs] are effective
+ * timeline positions; [sourceSpanMs] is the source length the curve maps into.
+ * [volumeKeyframes] and [staticVolume] are exactly the clip's values, so the
+ * direct envelope editor on the timeline and the 音频 panel write one list.
+ */
+data class AudioLayer(
+    val clipId: String,
+    val trackIndex: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val sourceSpanMs: Long,
+    val speed: Float = 1f,
+    val speedCurve: SpeedCurve? = null,
+    val staticVolume: Float = 1f,
+    val volumeKeyframes: List<Keyframe> = emptyList(),
+    val isVideo: Boolean = false,
+    val muted: Boolean = false,
+) {
+    /** Source-local time of a timeline position, honouring the speed curve. */
+    fun localMsAt(timeMs: Long): Long {
+        val offset = (timeMs - startMs).coerceAtLeast(0L)
+        return speedCurve?.sourceOffsetMs(sourceSpanMs, offset)
+            ?: (offset * speed.toDouble()).toLong().coerceIn(0L, sourceSpanMs)
+    }
+
+    /** Playback speed at [timeMs]. */
+    fun speedAt(timeMs: Long): Float {
+        val curve = speedCurve ?: return speed
+        return curve.speedAtTimelineOffset(sourceSpanMs, (timeMs - startMs).coerceAtLeast(0L))
+    }
+
+    /** Gain at [timeMs]: muted clips return 0, outside the window 0. */
+    fun volumeAt(timeMs: Long): Float {
+        if (muted || timeMs < startMs || timeMs >= endMs) return 0f
+        val value = KeyframeEval.valueAt(
+            keyframes = volumeKeyframes,
+            property = KeyframeEval.VOLUME,
+            fallback = staticVolume,
+            localMs = localMsAt(timeMs),
+        )
+        return value.coerceIn(0f, 2f)
+    }
 }
 
 /** What a layer draws. Only the first six kinds are implemented in V2-2. */
@@ -172,7 +234,30 @@ data class Layer(
     val localMs: Long = 0L,
     /** Timeline length of the text clip, for exit timing. */
     val clipDurationMs: Long = 0L,
+    /** Source span and speed mapping of video clips (issue #70). */
+    val sourceSpanMs: Long = 0L,
+    val speed: Float = 1f,
+    val speedCurve: SpeedCurve? = null,
 ) {
+    /**
+     * Playback rate at [timeMs] (issue #70). Preview and export both call
+     * this, so a curve's tempo is never re-derived from `speed`.
+     */
+    fun speedAt(timeMs: Long): Float {
+        val curve = speedCurve ?: return speed
+        return curve.speedAtTimelineOffset(
+            sourceSpanMs,
+            (timeMs - startMs).coerceAtLeast(0L),
+        )
+    }
+
+    /** Source-local time at [timeMs] for a curve clip, else 0. */
+    fun localMsAt(timeMs: Long): Long {
+        val offset = (timeMs - startMs).coerceAtLeast(0L)
+        return speedCurve?.sourceOffsetMs(sourceSpanMs, offset)
+            ?: (offset * speed.toDouble()).toLong().coerceIn(0L, sourceSpanMs)
+    }
+
     fun toDrawOp(): DrawOp = DrawOp(
         kind = kind,
         z = z,

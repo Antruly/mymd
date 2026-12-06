@@ -59,11 +59,38 @@ class ExportSettingsTest {
     }
 
     @Test
-    fun presetNeverUpscalesBeyondTheProject() {
-        assertEquals(540 to 960, ExportSettings(resolution = ExportResolution.P1080)
-            .targetSize(540, 960))
-        assertEquals(720 to 1280, ExportSettings(resolution = ExportResolution.P1080)
+    fun presetAboveTheProjectUpscalesAndWarns() {
+        // Issue #72: a 720p project can be exported as 4K, but the sheet must
+        // say that the picture is enlarged rather than silently capping.
+        assertEquals(2160 to 3840, ExportSettings(resolution = ExportResolution.P2160)
             .targetSize(720, 1280))
+        assertEquals(1440 to 2560, ExportSettings(resolution = ExportResolution.P1440)
+            .targetSize(720, 1280))
+        val settings = ExportSettings(resolution = ExportResolution.P2160)
+        assertTrue(settings.wouldUpscale(720, 1280))
+        assertEquals(3f, settings.upscaleFactor(720, 1280), 0.001f)
+        assertTrue(settings.upscaleWarning(720, 1280)?.contains("2160×3840") == true)
+    }
+
+    @Test
+    fun presetAtOrBelowTheProjectDoesNotWarn() {
+        val settings = ExportSettings(resolution = ExportResolution.P1080)
+        assertFalse(settings.wouldUpscale(1080, 1920))
+        assertEquals(null, settings.upscaleWarning(1080, 1920))
+        assertEquals(1f, settings.upscaleFactor(1080, 1920), 0.001f)
+    }
+
+    @Test
+    fun fourKAutoBitrateHasRoomAboveTheOldCeiling() {
+        // 3840x2160x30x0.12 ≈ 30 Mbps for 4K30, clamped at 50 for 4K60.
+        val project = project(width = 3840, height = 2160)
+        val at30 = ExportSettings(bitrateMbps = 0, resolution = ExportResolution.P2160, fps = 30)
+            .videoBitrateKbps(project)
+        val at60 = ExportSettings(bitrateMbps = 0, resolution = ExportResolution.P2160, fps = 60)
+            .videoBitrateKbps(project)
+
+        assertTrue(at30 in 28_000..32_000)
+        assertEquals(50_000, at60)
     }
 
     @Test

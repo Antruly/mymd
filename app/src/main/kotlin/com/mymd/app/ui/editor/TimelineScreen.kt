@@ -166,10 +166,13 @@ import com.mymd.app.audio.BeatAnalysis
 import com.mymd.app.audio.BeatDetector
 import com.mymd.app.edit.EditPlan
 import com.mymd.app.edit.AudioMix
+import com.mymd.app.edit.CoverSelection
+import com.mymd.app.edit.CoverSource
 import com.mymd.app.edit.EXPORT_AUDIO_OPTIONS
 import com.mymd.app.edit.EXPORT_BITRATE_OPTIONS
 import com.mymd.app.edit.EXPORT_FPS_OPTIONS
 import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportCover
 import com.mymd.app.edit.ExportEncoder
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
@@ -181,6 +184,7 @@ import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
+import com.mymd.app.edit.upscaleWarning
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
@@ -491,6 +495,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         error = interrupted.error,
                         stage = interrupted.failedStage ?: interrupted.stage,
                         canRetry = true,
+                        segmented = interrupted.segmentsTotal > 1,
                         lastCompletedAt = interrupted.lastCompletedAt,
                     )
                 } else {
@@ -1183,6 +1188,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 error = result.error ?: "导出失败，请重试",
                 stage = result.failedStage,
                 canRetry = result.resumable,
+                segmented = result.segmented,
             )
         }
     }
@@ -1289,7 +1295,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
      * (issue #12b); the `兼容（ffmpeg）` encoder keeps the old single-pass path
      * for devices whose MediaCodec encoder cannot open a surface.
      */
-    fun startExport(settings: ExportSettings, resume: Boolean = false) {
+    fun startExport(
+        settings: ExportSettings,
+        resume: Boolean = false,
+        cover: CoverSelection = CoverSelection.NONE,
+    ) {
         val current = project ?: return
         if (export?.running == true) return
         if (current.videoClips().isEmpty()) {
@@ -1312,7 +1322,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         // ExoPlayer decoders before the exporter claims it (issue #12c).
         playback.player.stop()
         pipPlayback.pause()
-        if (actual.encoder == ExportEncoder.GL) {
+        // The service owns GL exports (issue #12b) and every retry, because a
+        // `从断点重试` must resume from the persisted state instead of the
+        // in-process coroutine (issue #72).
+        val useService = actual.encoder == ExportEncoder.GL || resume
+        if (useService) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(
                     context,
@@ -1325,11 +1339,21 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             }
             glExport = true
             export = ExportState(running = true, fraction = 0f, label = "正在导出", stage = ExportStage.PREPARING)
-            ExportService.start(context, current.id, actual, resume = resume)
+            // A resume reuses the cover recorded in the state file, so the
+            // retry's poster is the one the user chose for that run (#72).
+            ExportService.start(
+                context,
+                current.id,
+                actual,
+                resume = resume,
+                cover = cover,
+            )
             return
         }
         export = ExportState(running = true, fraction = 0f, label = "正在导出")
         scope.launch {
+            val stateStore = ExportStateStore(store)
+            val durationMs = current.effectiveDurationMs()
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     exporter.export(
@@ -1339,11 +1363,43 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             export = ExportState(true, fraction, "正在导出")
                         },
                         outputDir = AppDirs.exports,
+                        // Persist each finished segment so a killed process (or
+                        // a retry) continues instead of re-encoding (#72).
+                        onSegment = { output, dir, done, total ->
+                            runCatching {
+                                stateStore.save(
+                                    PersistedExportState(
+                                        projectId = current.id,
+                                        stage = ExportStage.ENCODING,
+                                        outputPath = output.absolutePath,
+                                        audioPath = null,
+                                        settings = actual,
+                                        durationMs = durationMs,
+                                        cover = cover,
+                                        segmentDir = dir.absolutePath,
+                                        segmentsDone = done,
+                                        segmentsTotal = total,
+                                        lastCompletedAt = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
+                        },
                     )
                 }.getOrElse {
                     TimelineExportResult(false, null, "导出失败，请重试")
                 }
             }
+            // State is only worth keeping when the retry can resume it; a
+            // cancelled or clean failure drops it and the gallery cover copy.
+            val keepState = withContext(Dispatchers.IO) {
+                if (!result.ok && result.resumable) {
+                    true
+                } else {
+                    stateStore.clear(current.id)
+                    false
+                }
+            }
+            if (!keepState) ExportCover.discard(cover)
             val exportMs = if (exportStartedAt > 0L) {
                 System.currentTimeMillis() - exportStartedAt
             } else {
@@ -1361,12 +1417,33 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 }
                 if (stamped != null) project = stamped
                 export = null
-                publishExport(result.file)
-                exportResult = result
+                // The in-process ffmpeg path owns its own result, so the
+                // cover is attached here instead of in ExportService (#72).
+                val covered = if (cover.active && result.file != null) {
+                    val written = withContext(Dispatchers.IO) {
+                        ExportCover.attach(result.file, cover)
+                    }
+                    result.copy(
+                        coverPath = written.sidecar?.absolutePath,
+                        coverEmbedded = written.embedded,
+                    )
+                } else {
+                    result
+                }
+                publishExport(covered.file)
+                exportResult = covered
             } else if (result.error == "已取消") {
                 export = null
             } else {
-                export = ExportState(false, 0f, "", result.error ?: "导出失败，请重试")
+                export = ExportState(
+                    running = false,
+                    fraction = 0f,
+                    label = "",
+                    error = result.error ?: "导出失败，请重试",
+                    stage = result.failedStage,
+                    canRetry = result.resumable,
+                    segmented = result.segmented,
+                )
             }
         }
     }
@@ -3389,8 +3466,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             project = current,
             initial = initial,
             hevcSupported = hevcSupported,
+            playheadMs = playback.playheadMs,
             onDismiss = { exportSheet = false },
-            onStart = { startExport(it) },
+            onStart = { settings, cover -> startExport(settings, cover = cover) },
             onProxyPreviewChange = { enabled ->
                 updateProject { it.copy(proxyPreview = enabled) }
             },
@@ -3405,8 +3483,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     if (glExport) ExportService.cancel(context) else exporter.cancel()
                 } else {
                     export = null
-                    // Dropping a failed run's offer also drops its partial file
-                    // and prepared audio (issue #47).
+                    // Dropping a failed run's offer also drops its partial file,
+                    // prepared audio, finished segments and cover temp (#47, #72).
                     scope.launch(Dispatchers.IO) {
                         val stateStore = ExportStateStore(store)
                         stateStore.load(projectId)?.let { persisted ->
@@ -3414,6 +3492,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             persisted.audioPath?.let { path ->
                                 runCatching { File(path).deleteRecursively() }
                             }
+                            persisted.segmentDir?.let { path ->
+                                runCatching { File(path).deleteRecursively() }
+                            }
+                            ExportCover.discard(persisted.cover)
                             stateStore.clear(projectId)
                         }
                     }
@@ -6057,6 +6139,11 @@ private fun exportResultText(result: TimelineExportResult): String {
             }
             if (result.bitrateWarning) append("，偏差较大")
         }
+        result.coverPath?.let { path ->
+            append("\n封面：${File(path).name}（")
+            append(if (result.coverEmbedded) "已嵌入 MP4" else "容器不支持嵌入，仅保留文件")
+            append("）")
+        }
     }
 }
 
@@ -6854,11 +6941,35 @@ private fun ExportSheet(
     project: Project,
     initial: ExportSettings,
     hevcSupported: Boolean,
+    playheadMs: Long,
     onDismiss: () -> Unit,
-    onStart: (ExportSettings) -> Unit,
+    onStart: (ExportSettings, CoverSelection) -> Unit,
     onProxyPreviewChange: (Boolean) -> Unit = {},
 ) {
     var settings by remember(project.id) { mutableStateOf(initial.normalized()) }
+    // Poster frame (issue #72): none, the frame under the playhead, or an
+    // image picked from the gallery. The gallery copy lives in work/ and is
+    // removed once the cover has been written.
+    var cover by remember(project.id) { mutableStateOf(CoverSelection.NONE) }
+    var coverSource by remember(project.id) { mutableStateOf(CoverSource.NONE) }
+    var coverError by remember(project.id) { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pickCover = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val picked = withContext(Dispatchers.IO) { ExportCover.copyFromUri(context, uri) }
+            if (picked != null) {
+                cover = picked
+                coverSource = CoverSource.GALLERY
+                coverError = null
+            } else {
+                coverError = "无法读取所选图片"
+            }
+        }
+    }
     var proxyPreview by remember(project.id, project.proxyPreview) {
         mutableStateOf(project.proxyPreview)
     }
@@ -6914,6 +7025,55 @@ private fun ExportSheet(
                 selected = settings.resolution,
                 onSelect = { settings = settings.copy(resolution = it) },
             )
+            settings.upscaleWarning(project.width, project.height)?.let { warning ->
+                Text(
+                    warning,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Audio,
+                )
+            }
+            ExportOptionRow(
+                label = "封面",
+                options = CoverSource.entries.map { source ->
+                    source.label to source
+                },
+                selected = coverSource,
+                onSelect = { source ->
+                    coverError = null
+                    when (source) {
+                        CoverSource.NONE -> {
+                            cover = CoverSelection.NONE
+                            coverSource = CoverSource.NONE
+                        }
+                        CoverSource.PLAYHEAD -> {
+                            cover = CoverSelection(timeMs = playheadMs.coerceAtLeast(0L))
+                            coverSource = CoverSource.PLAYHEAD
+                        }
+                        CoverSource.GALLERY -> pickCover.launch(arrayOf("image/*"))
+                    }
+                },
+            )
+            when (coverSource) {
+                CoverSource.PLAYHEAD -> Text(
+                    "封面取自播放头 ${formatTimelineTime(playheadMs)}，" +
+                        "导出后写到 ${ExportCover.FILE_NAME}，并尽量嵌入为封面",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+                CoverSource.GALLERY -> Text(
+                    "封面取自图库图片，导出后写到 ${ExportCover.FILE_NAME}，并尽量嵌入为封面",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+                CoverSource.NONE -> Unit
+            }
+            coverError?.let { message ->
+                Text(
+                    message,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Danger,
+                )
+            }
             ExportOptionRow(
                 label = "帧率",
                 options = EXPORT_FPS_OPTIONS.map { value ->
@@ -6991,7 +7151,7 @@ private fun ExportSheet(
             }
 
             Button(
-                onClick = { onStart(settings) },
+                onClick = { onStart(settings, cover) },
                 shape = Radii.controlShape,
                 contentPadding = PaddingValues(horizontal = Spacing.lg),
                 colors = ButtonDefaults.buttonColors(

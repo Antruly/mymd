@@ -25,16 +25,33 @@ internal class PreparedAudio private constructor(
 ) : MuxAudio {
 
     override fun writeToMuxer(muxer: MediaMuxer, track: Int) {
+        writeSliceToMuxer(muxer, track, 0L, Long.MAX_VALUE, rebase = false)
+    }
+
+    override fun writeSliceToMuxer(muxer: MediaMuxer, track: Int, fromUs: Long, toUs: Long) {
+        writeSliceToMuxer(muxer, track, fromUs, toUs, rebase = true)
+    }
+
+    /** Shared reader; [rebase] subtracts [fromUs] from every written timestamp. */
+    private fun writeSliceToMuxer(
+        muxer: MediaMuxer,
+        track: Int,
+        fromUs: Long,
+        toUs: Long,
+        rebase: Boolean,
+    ) {
         DataInputStream(BufferedInputStream(FileInputStream(records))).use { input ->
             val info = MediaCodec.BufferInfo()
             repeat(sampleCount) {
                 val size = input.readInt()
-                info.presentationTimeUs = input.readLong()
+                val ptsUs = input.readLong()
                 info.flags = input.readInt()
                 info.offset = 0
                 info.size = size
                 val bytes = ByteArray(size)
                 input.readFully(bytes)
+                if (ptsUs < fromUs || ptsUs >= toUs) return@repeat
+                info.presentationTimeUs = if (rebase) ptsUs - fromUs else ptsUs
                 muxer.writeSampleData(track, java.nio.ByteBuffer.wrap(bytes), info)
             }
         }

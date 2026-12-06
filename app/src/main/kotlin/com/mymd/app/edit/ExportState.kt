@@ -34,6 +34,17 @@ data class ExportState(
     val settings: ExportSettings,
     /** Duration of the export in ms; informational for the sheet. */
     val durationMs: Long = 0L,
+    /** Poster frame choice for this run (issue #72). */
+    val cover: CoverSelection = CoverSelection.NONE,
+    /**
+     * `work/` directory holding the finished segment files when the run was
+     * split (issue #72). Null for a single-pass export.
+     */
+    val segmentDir: String? = null,
+    /** Segments already encoded and still on disk; 0 when not segmented. */
+    val segmentsDone: Int = 0,
+    /** Total segments the timeline was split into; 0 when not segmented. */
+    val segmentsTotal: Int = 0,
     /** True once [ExportStage.MUXING] started and a partial MP4 may exist. */
     val muxingStarted: Boolean = false,
     /** Wall clock of the last stage change, 0 before any stage ran. */
@@ -45,12 +56,26 @@ data class ExportState(
 ) {
 
     /**
-     * Whether `从断点重试` can do better than a fresh run: the partial file and
-     * the prepared audio (when the project has audio) must still exist.
+     * Whether `从断点重试` can do better than a fresh run.
+     *
+     * Segmented runs (issue #72) resume from the last finished segment: any
+     * segment directory with at least one completed file is enough. A
+     * single-pass run still needs the partial MP4 and the prepared audio.
      */
     fun canResume(): Boolean {
         if (error == null) return false
         if (failedStage != ExportStage.ENCODING && failedStage != ExportStage.MUXING) return false
+        if (segmentsTotal > 1 && segmentsDone > 0) {
+            val dir = segmentDir?.let(::File)
+            if (dir != null && dir.isDirectory) {
+                val present = (0 until segmentsDone).count { index ->
+                    File(dir, ExportSegments.fileName(index)).let {
+                        it.isFile && it.length() > 0L
+                    }
+                }
+                if (present > 0) return true
+            }
+        }
         if (!File(outputPath).isFile || File(outputPath).length() <= 0L) return false
         if (!audioPath.isNullOrBlank() && !File(audioPath).isDirectory) return false
         return true
@@ -72,6 +97,13 @@ data class ExportState(
             put("encoder", settings.encoder.name)
         })
         put("durationMs", durationMs)
+        put("cover", JSONObject().apply {
+            put("timeMs", cover.timeMs)
+            put("imagePath", cover.imagePath)
+        })
+        segmentDir?.let { put("segmentDir", it) }
+        put("segmentsDone", segmentsDone)
+        put("segmentsTotal", segmentsTotal)
         put("muxingStarted", muxingStarted)
         put("lastCompletedAt", lastCompletedAt)
         error?.let { put("error", it) }
@@ -118,6 +150,15 @@ data class ExportState(
                     ),
                 ),
                 durationMs = root.optLong("durationMs", 0L),
+                cover = root.optJSONObject("cover")?.let { cover ->
+                    CoverSelection(
+                        timeMs = cover.optLong("timeMs", -1L),
+                        imagePath = cover.optString("imagePath"),
+                    )
+                } ?: CoverSelection.NONE,
+                segmentDir = root.optString("segmentDir").ifBlank { null },
+                segmentsDone = root.optInt("segmentsDone", 0),
+                segmentsTotal = root.optInt("segmentsTotal", 0),
                 muxingStarted = root.optBoolean("muxingStarted", false),
                 lastCompletedAt = root.optLong("lastCompletedAt", 0L),
                 error = root.optString("error").ifBlank { null },

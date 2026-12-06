@@ -14,9 +14,12 @@ import android.view.Surface
 import com.mymd.app.data.AppDirs
 import com.mymd.app.edit.BITRATE_WARN_FRACTION
 import com.mymd.app.edit.ExportProbe
+import com.mymd.app.edit.ExportSegments
 import com.mymd.app.edit.ExportSettings
 import com.mymd.app.edit.ExportStage
 import com.mymd.app.edit.ExportState
+import com.mymd.app.edit.FfmpegEditor
+import com.mymd.app.edit.SegmentRange
 import com.mymd.app.edit.TimelineExportResult
 import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.effectiveFps
@@ -30,11 +33,13 @@ import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Project
 import com.mymd.app.model.effectiveDurationMs
 import java.io.File
+import java.io.FileFilter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /**
  * Export through the preview's own renderer (issue #12b).
@@ -98,6 +103,11 @@ class GlExporter(
         outputDir: File = AppDirs.exports,
         resume: ExportState? = null,
         onStage: StageListener = StageListener { _, _, _, _ -> },
+        /**
+         * Called after each finished segment of a segmented run (issue #72),
+         * so the service can persist the resume point.
+         */
+        onSegment: ((output: File, dir: File, done: Int, total: Int) -> Unit)? = null,
     ): TimelineExportResult {
         if (running) {
             return TimelineExportResult(
@@ -203,6 +213,13 @@ class GlExporter(
         }
 
         val emitter = ProgressEmitter(onProgress)
+        // Issue #72: long timelines are encoded as keyframe-safe segments so a
+        // killed process resumes at the last finished one. Declared before the
+        // try so the failure and cleanup paths can see them.
+        val segments = ExportSegments.plan(durationMs, fps)
+        val segmented = segments.size > 1
+        var completed = 0
+        var segmentDir: File? = null
         try {
             report(ExportStage.PREPARING)
             emitter.emit(0f, if (resumed) "正在恢复导出" else "正在混合音频")
@@ -243,89 +260,196 @@ class GlExporter(
             checkCancelled()
 
             val mime = settings.codec.mime
-            // Create the encoder first so the bitrate mode is probed from the
-            // codec that will actually encode. Querying the list by MIME can
-            // return a different encoder than createEncoderByType picks; its
-            // unsupported mode is then silently dropped or fails configure.
-            val created = MediaCodec.createEncoderByType(mime)
-            encoder = created
-            val mode = bitrateModeFor(created.name, mime)
-            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, videoBps)
-                // Without an explicit mode many encoders default to a quality
-                // mode and ignore KEY_BIT_RATE (issue #21b). Prefer CBR, then
-                // VBR, matching what this encoder advertises.
-                mode?.let { setInteger(MediaFormat.KEY_BITRATE_MODE, it) }
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-            created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = created.createInputSurface()
-            inputSurface = surface
-            created.start()
 
-            val renderer = GlCompositor(surface)
-            compositor = renderer
-            renderer.start(width, height)
-            renderer.setContentSize(project.width, project.height)
-            val frames = TimelineFramePipeline(renderer, project)
-            pipeline = frames
-
-            // The encoder announces its real output format (with SPS/PPS)
-            // only after the first frame is drawn, so frame 0 is rendered
-            // before the muxer is created. Draining it here both waits for the
-            // format and keeps the encoder's output queue moving.
-            if (!frames.renderAt(0L, 0L)) {
-                throw IllegalStateException("render failed at 0ms")
+            // Issue #72: long timelines are encoded as keyframe-safe segments
+            // so a killed process resumes at the last finished one. Each
+            // segment is its own encoder+muxer pair starting on an IDR; the
+            // finished parts are joined with the concat demuxer (no re-encode).
+            val restored = resume?.takeIf {
+                resumed && it.segmentsTotal == segments.size &&
+                    it.segmentsDone in 0..segments.size
             }
-            // Resuming reuses the partial file's name, but the muxer cannot
-            // append to it: remove the stale attempt right before writing so
-            // the new container never starts on top of old boxes (issue #47).
-            if (resumed) output.delete()
-            val mediaMuxer = MediaMuxer(
-                output.absolutePath,
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
-            )
-            muxer = mediaMuxer
-            val bufferInfo = MediaCodec.BufferInfo()
-            val videoFormat = awaitVideoFormat(created, bufferInfo)
-            val videoTrack = mediaMuxer.addTrack(videoFormat)
-            val audioTrack = audio?.let { mediaMuxer.addTrack(it.format) } ?: -1
-            mediaMuxer.start()
-            muxerStarted = true
-            if (audio != null) {
-                audio.writeToMuxer(mediaMuxer, audioTrack)
+            segmentDir = if (segmented) {
+                restored?.segmentDir?.let { path -> File(path) }?.takeIf { it.isDirectory }
+                    ?: File(AppDirs.work, "gl-seg-${project.id}-$stamp")
+            } else {
+                null
             }
-            report(ExportStage.ENCODING)
+            completed = restored?.segmentsDone ?: 0
+            // Leftovers from a killed run that is not being resumed would sit
+            // in work/ forever; the current run's directory is kept.
+            runCatching {
+                AppDirs.work.listFiles(FileFilter { file ->
+                    file.isDirectory &&
+                        file.name.startsWith("gl-seg-${project.id}-") &&
+                        file.name != segmentDir?.name
+                })?.forEach { it.deleteRecursively() }
+            }
 
-            for (index in 0 until frameCount) {
+            fun segmentNumber(range: SegmentRange): Int =
+                (segments.indexOf(range) + 1).coerceAtLeast(1)
+
+            /**
+             * Encodes [range] of the timeline into [target]. `null` keeps the
+             * whole timeline in one file. Resource fields are released before
+             * returning so the next segment never doubles the decoder budget.
+             */
+            fun encodeRange(target: File, range: SegmentRange?, base: Float, span: Float) {
                 checkCancelled()
-                if (index > 0) {
-                    val timeMs = index * 1000L / fps
-                    val presentationNs = index * 1_000_000_000L / fps
-                    if (!frames.renderAt(timeMs, presentationNs)) {
-                        throw IllegalStateException("render failed at ${timeMs}ms")
+                // Create the encoder first so the bitrate mode is probed from
+                // the codec that will actually encode. Querying the list by
+                // MIME can return a different encoder than createEncoderByType
+                // picks; its unsupported mode is then dropped or fails configure.
+                val created = MediaCodec.createEncoderByType(mime)
+                encoder = created
+                try {
+                    val mode = bitrateModeFor(created.name, mime)
+                    val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                        setInteger(
+                            MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                        )
+                        setInteger(MediaFormat.KEY_BIT_RATE, videoBps)
+                        // Without an explicit mode many encoders default to a
+                        // quality mode and ignore KEY_BIT_RATE (issue #21b).
+                        // Prefer CBR, then VBR, as this encoder advertises.
+                        mode?.let { setInteger(MediaFormat.KEY_BITRATE_MODE, it) }
+                        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                     }
+                    created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val surface = created.createInputSurface()
+                    inputSurface = surface
+                    created.start()
+
+                    val renderer = GlCompositor(surface)
+                    compositor = renderer
+                    renderer.start(width, height)
+                    renderer.setContentSize(project.width, project.height)
+                    val frames = TimelineFramePipeline(renderer, project)
+                    pipeline = frames
+
+                    val startFrame = range?.let { frameOf(it.startMs, fps) } ?: 0
+                    val endFrame = range?.let { frameOf(it.endMs, fps) } ?: frameCount
+                    val localCount = (endFrame - startFrame).coerceAtLeast(1)
+                    // The encoder announces its real output format (with
+                    // SPS/PPS) only after the first frame is drawn, so it is
+                    // rendered before the muxer is created.
+                    if (!frames.renderAt(startFrame * 1000L / fps, 0L)) {
+                        throw IllegalStateException("render failed at ${startFrame}ms")
+                    }
+                    target.delete()
+                    val mediaMuxer = MediaMuxer(
+                        target.absolutePath,
+                        MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+                    )
+                    muxer = mediaMuxer
+                    val bufferInfo = MediaCodec.BufferInfo()
+                    val videoFormat = awaitVideoFormat(created, bufferInfo)
+                    val videoTrack = mediaMuxer.addTrack(videoFormat)
+                    val audioTrack = audio?.let { mediaMuxer.addTrack(it.format) } ?: -1
+                    mediaMuxer.start()
+                    muxerStarted = true
+                    if (audio != null) {
+                        if (range == null) {
+                            audio.writeToMuxer(mediaMuxer, audioTrack)
+                        } else {
+                            audio.writeSliceToMuxer(
+                                mediaMuxer,
+                                audioTrack,
+                                startFrame * 1_000_000L / fps,
+                                endFrame * 1_000_000L / fps,
+                            )
+                        }
+                    }
+                    report(ExportStage.ENCODING)
+
+                    for (local in 0 until localCount) {
+                        checkCancelled()
+                        if (local > 0) {
+                            val index = startFrame + local
+                            val timeMs = index * 1000L / fps
+                            // Segment-local timestamps: the concat demuxer
+                            // offsets each finished part by its duration.
+                            val presentationNs = local * 1_000_000_000L / fps
+                            if (!frames.renderAt(timeMs, presentationNs)) {
+                                throw IllegalStateException("render failed at ${timeMs}ms")
+                            }
+                        }
+                        drainEncoder(
+                            created,
+                            mediaMuxer,
+                            videoTrack,
+                            bufferInfo,
+                            endOfStream = false,
+                        )
+                        val fraction = base + span * (local + 1) / localCount
+                        val label = if (range == null) {
+                            "正在渲染 ${local + 1}/$localCount"
+                        } else {
+                            "正在渲染第 ${segmentNumber(range)} 段 ${local + 1}/$localCount"
+                        }
+                        emitter.emit(fraction, label)
+                    }
+                    created.signalEndOfInputStream()
+                    drainEncoder(
+                        created,
+                        mediaMuxer,
+                        videoTrack,
+                        bufferInfo,
+                        endOfStream = true,
+                    )
+                    report(ExportStage.MUXING)
+                    mediaMuxer.stop()
+                    muxerStarted = false
+                } finally {
+                    runCatching { pipeline?.release() }
+                    pipeline = null
+                    runCatching { compositor?.stop() }
+                    compositor = null
+                    runCatching { inputSurface?.release() }
+                    inputSurface = null
+                    runCatching { encoder?.stop() }
+                    runCatching { encoder?.release() }
+                    encoder = null
+                    runCatching { muxer?.release() }
+                    muxer = null
                 }
-                drainEncoder(created, mediaMuxer, videoTrack, bufferInfo, endOfStream = false)
-                val fraction = 0.15f + 0.83f * (index + 1) / frameCount
-                emitter.emit(fraction, "正在渲染 ${index + 1}/$frameCount")
             }
-            created.signalEndOfInputStream()
-            drainEncoder(
-                created,
-                mediaMuxer,
-                videoTrack,
-                bufferInfo,
-                endOfStream = true,
-            )
-            report(ExportStage.MUXING)
-            mediaMuxer.stop()
-            muxerStarted = false
+
+            if (!segmented) {
+                // Resuming reuses the partial file's name, but the muxer
+                // cannot append: remove the stale attempt first (issue #47).
+                if (resumed) output.delete()
+                encodeRange(output, null, 0.15f, 0.83f)
+            } else {
+                val dir = segmentDir!!
+                dir.mkdirs()
+                segments.forEachIndexed { index, range ->
+                    checkCancelled()
+                    val part = File(dir, ExportSegments.fileName(index))
+                    val restoredPart = index < completed && part.isFile && part.length() > 0L
+                    if (restoredPart) {
+                        Log.i(TAG, "resume: GL segment ${index + 1}/${segments.size} reused")
+                    } else {
+                        part.delete()
+                        val base = 0.15f + 0.83f * index / segments.size
+                        val span = 0.83f / segments.size
+                        encodeRange(part, range, base, span)
+                        if (!part.isFile || part.length() <= 0L) {
+                            throw IllegalStateException("segment ${index + 1} produced no file")
+                        }
+                    }
+                    completed = maxOf(completed, index + 1)
+                    runCatching { onSegment?.invoke(output, dir, completed, segments.size) }
+                        .onFailure { Log.w(TAG, "segment listener failed", it) }
+                }
+                report(ExportStage.MUXING)
+                emitter.emit(0.98f, "正在拼接 ${segments.size} 段")
+                if (!concatSegments(dir, segments.size, output)) {
+                    throw IllegalStateException("segment concat failed")
+                }
+            }
             success = true
             emitter.emit(0.99f, "正在整理文件")
             if (!Mp4FastStart.relocate(output)) {
@@ -381,6 +505,10 @@ class GlExporter(
                         emitter.emit(0.99f + fraction * 0.01f, "正在按目标码率重新编码")
                     },
                     outputDir = outputDir,
+                    // GL segment files cannot be trusted to match ffmpeg's
+                    // encoder parameters, so the compatibility pass starts
+                    // fresh (issue #72).
+                    resume = resume?.copy(segmentDir = null, segmentsDone = 0, segmentsTotal = 0),
                 )
                 if (fallback.ok) {
                     // The GL attempt is a throwaway; only the fallback file
@@ -404,6 +532,7 @@ class GlExporter(
                 expectedKbps = expectedKbps,
                 actualKbps = actualKbps,
                 estimatedBytes = estimate,
+                segmented = segmented,
             )
         } catch (t: Throwable) {
             val cancelledNow = cancelled || t is ExportCancelledException
@@ -415,6 +544,10 @@ class GlExporter(
             // reuse (issue #47). Only an ENCODING/MUXING failure leaves one;
             // everything earlier has nothing worth keeping.
             val failedStage = stage
+            // A segmented run resumes from its finished segments (issue #72);
+            // otherwise the partial MP4 is what a retry can reuse (issue #47).
+            val segmentsUsable = segmented && completed > 0 &&
+                segmentDir?.isDirectory == true
             val partialUsable = (failedStage == ExportStage.ENCODING ||
                 failedStage == ExportStage.MUXING) &&
                 output.isFile && output.length() > 0L
@@ -449,6 +582,7 @@ class GlExporter(
                         emitter.emit(0.99f + fraction * 0.01f, "正在改用兼容编码")
                     },
                     outputDir = outputDir,
+                    resume = resume?.copy(segmentDir = null, segmentsDone = 0, segmentsTotal = 0),
                 )
                 deleteUnlessSame(output, fallback.file)
                 if (fallback.ok) {
@@ -473,13 +607,14 @@ class GlExporter(
                     failedStage = failedStage,
                 )
             }
-            keepPartial = partialUsable
+            keepPartial = partialUsable || segmentsUsable
             return TimelineExportResult(
                 false,
                 null,
                 failureMessage(t),
                 failedStage = failedStage,
-                resumable = partialUsable,
+                resumable = partialUsable || segmentsUsable,
+                segmented = segmented,
             )
         } finally {
             // `success` is only set after MediaMuxer.stop(); anything else
@@ -506,6 +641,11 @@ class GlExporter(
             runCatching { muxer?.release() }
                 .onFailure { Log.w(TAG, "muxer release failed", it) }
             tempDir.deleteRecursively()
+            if (segmented) {
+                // Finished GL segments are the resume point; success, cancel
+                // and a non-resumable failure clean them up (issue #72).
+                if (success || !keepPartial) segmentDir?.deleteRecursively()
+            }
             if (!keepPartial) {
                 if (!success) output.delete()
                 // Prepared audio is only worth keeping for a resume; after a
@@ -558,6 +698,49 @@ class GlExporter(
 
     private fun checkCancelled() {
         if (cancelled) throw ExportCancelledException()
+    }
+
+    /** Timeline milliseconds to the nearest output frame index. */
+    private fun frameOf(timeMs: Long, fps: Int): Int =
+        (timeMs * fps / 1000.0).roundToInt().coerceAtLeast(0)
+
+    /**
+     * Joins the finished segment files with the concat demuxer. Streams are
+     * copied: every segment was encoded with the same settings and starts on
+     * an IDR, so no re-encode is needed (issue #72).
+     */
+    private fun concatSegments(dir: File, count: Int, output: File): Boolean {
+        val list = File(dir, "concat.txt")
+        val body = (0 until count).joinToString("\n") { index ->
+            val path = File(dir, ExportSegments.fileName(index)).absolutePath
+                .replace("\\", "\\\\")
+                .replace("'", "'\\''")
+            "file '$path'"
+        } + "\n"
+        return try {
+            list.writeText(body, Charsets.UTF_8)
+            output.delete()
+            val result = FfmpegEditor().run(
+                listOf(
+                    "-y",
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", list.absolutePath,
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    output.absolutePath,
+                ),
+                0L,
+            ) {}
+            val ok = result.ok && output.isFile && output.length() > 0L
+            if (!ok) Log.w(TAG, "concat failed: ${result.error}")
+            ok
+        } catch (t: Throwable) {
+            Log.w(TAG, "concat failed: ${t.message}")
+            false
+        } finally {
+            list.delete()
+        }
     }
 
     /**

@@ -60,6 +60,8 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Animation
 import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.FilterVintage
 import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
@@ -157,6 +159,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.ExportStateStore
 import com.mymd.app.data.MediaRepository
+import com.mymd.app.data.LutEntry
+import com.mymd.app.data.LutImportResult
+import com.mymd.app.data.LutStore
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.data.VaultStore
 import com.mymd.app.debug.PerfEntry
@@ -188,6 +193,11 @@ import com.mymd.app.edit.upscaleWarning
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.EffectPreset
+import com.mymd.app.model.FilterPreset
+import com.mymd.app.model.LutRef
+import com.mymd.app.model.clipEffectLabel
+import com.mymd.app.model.isEffectItem
 import com.mymd.app.model.EditorTool
 import com.mymd.app.model.EditorToolRows
 import com.mymd.app.model.Keyframe
@@ -230,6 +240,7 @@ import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.VaultClipSupport
 import com.mymd.app.model.VaultEntry
 import com.mymd.app.model.addClip
+import com.mymd.app.model.addEffectItem
 import com.mymd.app.model.addTrack
 import com.mymd.app.model.addVideoClip
 import com.mymd.app.model.builtinStickerLabel
@@ -243,6 +254,7 @@ import com.mymd.app.model.durationMs
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
+import com.mymd.app.model.isEffectTrack
 import com.mymd.app.model.isStickerClip
 import com.mymd.app.service.ExportJobs
 import com.mymd.app.service.ExportService
@@ -315,6 +327,9 @@ internal enum class EditorPanelKind(val title: String) {
     AUDIO("音频"),
     RATIO("比例"),
     ANIMATION("动画"),
+    /** 特效 / 滤镜 pickers (issue #84). */
+    EFFECT("特效"),
+    FILTER("滤镜"),
 }
 
 /** The three pages of the 文字 / 贴纸 panel (issue #68). */
@@ -358,6 +373,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     // falls well below the project frame rate.
     var slowPreviewWarned by remember { mutableStateOf(false) }
     val exporter = remember { TimelineExporter() }
+    val lutStore = remember { LutStore(context) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var project by remember { mutableStateOf<Project?>(null) }
@@ -445,6 +461,17 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var lastPanelKind by remember { mutableStateOf(EditorPanelKind.ADJUST) }
     var panelFraction by remember { mutableFloatStateOf(0.5f) }
     var textPanelTab by remember { mutableStateOf(TextPanelTab.STYLE) }
+    // Imported LUTs shown in the 滤镜 picker; refreshed after an import (issue #84).
+    var importedLuts by remember { mutableStateOf<List<LutEntry>>(emptyList()) }
+    var lutImporting by remember { mutableStateOf(false) }
+    // SAF uri delivered to [lutImportLauncher]; the callback closes over
+    // `importLut`, which is defined later in the composition.
+    // A picked `.cube` uri; cleared once the import has read it.
+    var pendingLutUri by remember { mutableStateOf<Uri?>(null) }
+    // Loaded once so an existing library shows without opening the picker.
+    LaunchedEffect(Unit) {
+        importedLuts = withContext(Dispatchers.IO) { lutStore.list() }
+    }
     // Single-clip 变速 dialog opened from the clip tool row. Issue #70 adds a
     // 曲线 tab with its own draft curve; the dialog only commits on 应用.
     var clipSpeedTarget by remember { mutableStateOf<String?>(null) }
@@ -1559,6 +1586,103 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         refreshPlayback()
     }
 
+    // ---- 特效 / 滤镜 tracks (issue #84) --------------------------------------
+
+    /**
+     * Range the next effect item covers: the selected media clip, or 3 s from
+     * the playhead when nothing (or an effect item) is selected. Clamped into
+     * the project so an item never extends the timeline on its own.
+     */
+    fun effectRange(): Pair<Long, Long> {
+        val proj = project ?: return 0L to MIN_EFFECT_MS
+        val selected = selectedClip
+        val duration = proj.effectiveDurationMs().coerceAtLeast(MIN_EFFECT_MS)
+        if (selected != null && !selected.isEffectItem) {
+            val start = selected.timelineStartMs.coerceIn(0L, (duration - MIN_CLIP_MS).coerceAtLeast(0L))
+            val end = selected.endMs().coerceAtMost(duration)
+            if (end - start >= MIN_EFFECT_MS) return start to end
+        }
+        val start = playback.playheadMs.coerceIn(0L, (duration - MIN_EFFECT_MS).coerceAtLeast(0L))
+        val end = (start + DEFAULT_EFFECT_MS).coerceAtMost(duration).coerceAtLeast(start + MIN_EFFECT_MS)
+        return start to end
+    }
+
+    /**
+     * Adds one effect or filter item at [effectRange] on its own track. The
+     * track is created on first use above every other track, so the item
+     * applies to the whole picture below it; later items join the same track.
+     */
+    fun addEffectItemOf(kind: TrackKind, effectId: String?, filterId: String?, lut: LutRef?) {
+        val base = project ?: return
+        val (start, end) = effectRange()
+        val item = Clip(
+            id = UUID.randomUUID().toString(),
+            sourcePath = "",
+            sourceDurationMs = 0L,
+            inMs = 0L,
+            outMs = end - start,
+            timelineStartMs = start,
+            effectId = effectId,
+            filterId = filterId,
+            lut = lut,
+        )
+        val next = base.addEffectItem(kind, item, newTrackId = UUID.randomUUID().toString())
+        commitEdit { next }
+        selectedClipId = item.id
+        // Move the playhead into the new item so the preview shows it at once.
+        playback.seek(project ?: next, start)
+        val label = if (kind == TrackKind.FILTER) {
+            FilterPreset.labelOf(filterId, lut?.name)
+        } else {
+            EffectPreset.from(effectId)?.label ?: "特效"
+        }
+        showToast("已添加「$label」，覆盖 ${formatTimelineTime(end - start)}")
+        refreshPlayback()
+    }
+
+    /** Strength slider on an effect/filter item, one undo step per drag. */
+    fun setEffectStrength(clip: Clip, strength: Float) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        project = base.updateClip(clip.id) {
+            it.copy(strength = strength.coerceIn(0f, 1f))
+        }
+        refreshPlayback()
+    }
+
+    /** Imports a picked `.cube` into the cache and refreshes the picker. */
+    fun importLut(uri: Uri) {
+        if (lutImporting) return
+        lutImporting = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val name = queryDisplayName(context, uri) ?: "LUT.cube"
+                    val bytes = context.contentResolver.openInputStream(uri)
+                        ?.use { it.readBytes() }
+                        ?: error("无法读取文件")
+                    lutStore.import(name, bytes)
+                }.getOrElse { LutImportResult(null, it.message ?: "LUT 导入失败") }
+            }
+            lutImporting = false
+            pendingLutUri = null
+            if (result.entry != null) {
+                importedLuts = withContext(Dispatchers.IO) { lutStore.list() }
+                showToast("已导入 LUT「${result.entry.name}」")
+            } else {
+                showToast(result.error ?: "LUT 导入失败")
+            }
+        }
+    }
+
+    // A picked `.cube` is imported once the composition's callback exists.
+    LaunchedEffect(pendingLutUri) {
+        pendingLutUri?.let { importLut(it) }
+    }
+    val lutPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? -> pendingLutUri = uri }
+
     /**
      * `分离音频`: extracts the video clip's audio and places it as its own
      * AUDIO clip at the same timeline position, muting the video's own sound
@@ -1843,6 +1967,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 onDroppedFrames = { previewDroppedFrames = it },
                 proxyProjectDir = store.projectDir(current.id),
                 proxyEnabled = current.proxyPreview,
+                lutLoader = lutStore::loadCube,
                 onUsingProxy = { proxyActive = it },
                 onSlowFrameRate = { slowPreviewWarned = true },
                 modifier = Modifier.fillMaxSize(),
@@ -2196,6 +2321,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             EditorTool.ADJUST -> panelKind == EditorPanelKind.ADJUST
                             EditorTool.BLEND -> panelKind == EditorPanelKind.BLEND
                             EditorTool.MASK -> panelKind == EditorPanelKind.MASK
+                            EditorTool.EFFECT -> panelKind == EditorPanelKind.EFFECT
+                            EditorTool.FILTER -> panelKind == EditorPanelKind.FILTER
                             EditorTool.RATIO -> panelKind == EditorPanelKind.RATIO
                             EditorTool.AUDIO -> panelKind == EditorPanelKind.AUDIO
                             EditorTool.STYLE -> clipPanelOpen(kind, panelKind) &&
@@ -2234,6 +2361,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             EditorTool.ADJUST -> openPanel(EditorPanelKind.ADJUST)
                             EditorTool.BLEND -> openPanel(EditorPanelKind.BLEND)
                             EditorTool.MASK -> openPanel(EditorPanelKind.MASK)
+                            EditorTool.EFFECT -> openPanel(EditorPanelKind.EFFECT)
+                            EditorTool.FILTER -> openPanel(EditorPanelKind.FILTER)
                             EditorTool.RATIO -> openPanel(EditorPanelKind.RATIO)
                             EditorTool.EXPORT -> openExportSheet()
 
@@ -2873,6 +3002,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     EditorPanelKind.BLEND -> "当前片段的混合模式"
                     EditorPanelKind.MASK -> "线性 · 矩形 · 圆形 · 爱心"
                     EditorPanelKind.RATIO -> "工程画面比例"
+                    EditorPanelKind.EFFECT -> "叠加在画面上的动态特效"
+                    EditorPanelKind.FILTER -> "调色滤镜与导入 LUT"
                 },
                 fraction = panelFraction,
                 onFractionChange = { panelFraction = it },
@@ -3087,6 +3218,38 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 onPick = { aspect -> applyAspect(aspect) },
                             )
                         }
+                    }
+
+                    EditorPanelKind.EFFECT -> EffectPickerPanel(
+                        onPick = { preset ->
+                            addEffectItemOf(TrackKind.EFFECT, preset.name, null, null)
+                            panelKind = null
+                        },
+                    )
+
+                    EditorPanelKind.FILTER -> {
+                        // The strength of the picked filter item stays editable
+                        // from the timeline header; the panel adds new ones.
+                        val target = clip?.takeIf {
+                            selectedClipKind == TrackKind.FILTER && it.isEffectItem
+                        }
+                        FilterPickerPanel(
+                            selectedFilterId = target?.filterId,
+                            luts = importedLuts,
+                            importing = lutImporting,
+                            onPick = { preset ->
+                                addEffectItemOf(TrackKind.FILTER, null, preset.name, null)
+                                panelKind = null
+                            },
+                            onPickLut = { entry ->
+                                val lut = LutRef(entry.name, entry.hash, entry.size)
+                                addEffectItemOf(TrackKind.FILTER, null, FilterPreset.LUT_ID, lut)
+                                panelKind = null
+                            },
+                            onImport = {
+                                lutPicker.launch(arrayOf("*/*"))
+                            },
+                        )
                     }
                 }
             }
@@ -3546,6 +3709,8 @@ private fun trackKindLabel(kind: TrackKind): String = when (kind) {
     TrackKind.AUDIO -> "音频轨"
     TrackKind.TEXT -> "文字轨"
     TrackKind.STICKER -> "贴纸轨"
+    TrackKind.EFFECT -> "特效轨"
+    TrackKind.FILTER -> "滤镜轨"
 }
 
 /**
@@ -3673,6 +3838,8 @@ private fun toolIcon(tool: EditorTool, filled: Boolean = false): ImageVector = w
     EditorTool.ADJUST -> Icons.Outlined.Tune
     EditorTool.BLEND -> Icons.Outlined.Tune
     EditorTool.MASK -> Icons.Outlined.CropSquare
+    EditorTool.EFFECT -> Icons.Outlined.AutoAwesome
+    EditorTool.FILTER -> Icons.Outlined.FilterVintage
     EditorTool.RATIO -> Icons.Outlined.AspectRatio
     EditorTool.EXPORT -> if (filled) Icons.Filled.IosShare else Icons.Outlined.IosShare
     EditorTool.SPLIT -> if (filled) Icons.Filled.ContentCut else Icons.Outlined.ContentCut
@@ -4865,6 +5032,8 @@ private fun ClipInspector(
                         TrackKind.TEXT -> "文字片段"
                         TrackKind.STICKER -> "贴纸片段"
                         TrackKind.AUDIO -> "音频片段"
+                        TrackKind.EFFECT -> "特效片段"
+                        TrackKind.FILTER -> "滤镜片段"
                         TrackKind.VIDEO -> "视频片段"
                     },
                     style = MaterialTheme.typography.titleSmall,
@@ -4942,6 +5111,12 @@ private fun ClipInspector(
                     keyframeProperty = keyframeProperty,
                     onToggleKeyframe = onKeyframeToggle,
                     onSelectKeyframe = onKeyframeSelect,
+                )
+                TrackKind.EFFECT, TrackKind.FILTER -> EffectItemInspector(
+                    clip = clip,
+                    onClipChange = onClipChange,
+                    onEditStart = onEditStart,
+                    onEditEnd = onEditEnd,
                 )
                 else -> Column {
                     if (videoLayerCount > 1) {
@@ -6028,10 +6203,29 @@ private fun newTextClip(project: Project, startMs: Long): Clip {
 }
 
 private fun trackKindOf(clip: Clip): TrackKind = when {
+    clip.filterId != null -> TrackKind.FILTER
+    clip.effectId != null -> TrackKind.EFFECT
     clip.text != null -> TrackKind.TEXT
     clip.isStickerClip() -> TrackKind.STICKER
     else -> TrackKind.VIDEO
 }
+
+/** Shortest effect/filter item the picker creates; strap trimming keeps it. */
+private const val MIN_EFFECT_MS = 300L
+
+/** Length of a picked effect/filter item when no media clip is selected. */
+private const val DEFAULT_EFFECT_MS = 3_000L
+
+/** Display name of a picked document, for a LUT's library entry. */
+private fun queryDisplayName(context: Context, uri: Uri): String? =
+    runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(
+                android.provider.OpenableColumns.DISPLAY_NAME,
+            )
+            if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+        } ?: uri.lastPathSegment
+    }.getOrNull()
 
 /** Last export preset used anywhere; new projects open the sheet with it. */
 private const val EXPORT_PREFS = "export_prefs"
@@ -6423,6 +6617,209 @@ private fun ColorAdjustPanel(
                 color = Palette.Muted,
             )
         }
+    }
+}
+
+/**
+ * 特效 picker (issue #84): one row of the six shader effects. Picking one
+ * drops a 3 s (or selected-clip-length) item on the 特效 track at the
+ * playhead, covering everything drawn below it.
+ */
+@Composable
+private fun EffectPickerPanel(onPick: (EffectPreset) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "特效作为独立轨道叠加在画面上，覆盖其下方所有轨道；可在时间轴上拖动两端改变作用范围。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        EffectPreset.entries.chunked(3).forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                row.forEach { preset ->
+                    Box(modifier = Modifier.weight(1f)) {
+                        PickerCell(
+                            label = preset.label,
+                            subtitle = preset.hint,
+                            active = false,
+                            onClick = { onPick(preset) },
+                        )
+                    }
+                }
+                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+/**
+ * 滤镜 picker (issue #84): the eight built-in presets, the imported LUT
+ * library and an 导入 .cube action. A LUT over 4 MB or of an unsupported size
+ * is refused with a toast from the import path.
+ */
+@Composable
+private fun FilterPickerPanel(
+    selectedFilterId: String?,
+    luts: List<LutEntry>,
+    importing: Boolean,
+    onPick: (FilterPreset) -> Unit,
+    onPickLut: (LutEntry) -> Unit,
+    onImport: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "滤镜同样作为轨道叠加，可在时间轴上调整覆盖范围。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        FilterPreset.entries.chunked(4).forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                row.forEach { preset ->
+                    Box(modifier = Modifier.weight(1f)) {
+                        PickerCell(
+                            label = preset.label,
+                            subtitle = null,
+                            active = preset.name == selectedFilterId,
+                            onClick = { onPick(preset) },
+                        )
+                    }
+                }
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "导入的 LUT",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            TimeChip(
+                label = if (importing) "导入中…" else "导入 .cube",
+                active = importing,
+                onClick = { if (!importing) onImport() },
+            )
+        }
+        if (luts.isEmpty()) {
+            PanelHint("还没有导入 LUT。支持 1D/3D .cube（17/33/64），单个文件不超过 4 MB。")
+        } else {
+            luts.forEach { entry ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(Radii.controlShape)
+                        .background(Palette.SurfaceHi)
+                        .border(1.dp, Palette.Line, Radii.controlShape)
+                        .clickable(onClickLabel = "使用 LUT ${entry.name}") {
+                            onPickLut(entry)
+                        }
+                        .a11yButton("使用 LUT ${entry.name}", onTap = { onPickLut(entry) })
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = entry.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Palette.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "${entry.size}³",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** One picker tile: label, optional 10 sp subtitle, 2 dp outline when active. */
+@Composable
+private fun PickerCell(
+    label: String,
+    subtitle: String?,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(Radii.controlShape)
+            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = Radii.controlShape,
+            )
+            .clickable(onClickLabel = label, onClick = onClick)
+            .a11yButton(label, selected = active, onTap = onClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) Palette.Accent else Palette.Ink,
+        )
+        if (subtitle != null) {
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * 特效 / 滤镜 item inspector (issue #84): the strength slider plus a summary
+ * of what the item covers. The item itself carries no media, so the normal
+ * clip inspector would show empty video fields.
+ */
+@Composable
+private fun EffectItemInspector(
+    clip: Clip,
+    onClipChange: (Clip) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "「${clipEffectLabel(clip)}」覆盖 ${formatTimelineTime(clip.durationMs())}，" +
+                "作用于此轨道下方的全部画面。",
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.Ink,
+        )
+        PanelSlider(
+            label = "强度",
+            valueText = "${(clip.strength.coerceIn(0f, 1f) * 100).roundToInt()}%",
+            value = clip.strength,
+            range = 0f..1f,
+            onValueChange = { onClipChange(clip.copy(strength = it)) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Text(
+            text = "拖动时间轴上片段的左右边缘可调整作用范围。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
     }
 }
 

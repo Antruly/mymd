@@ -18,6 +18,9 @@ import android.util.Log
 import android.view.Surface
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.EffectKind
+import com.mymd.app.model.EffectSpec
+import com.mymd.app.model.LutCube
 import com.mymd.app.model.MaskSpec
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -132,6 +135,8 @@ class GlCompositor(private val output: Surface) {
         val timeMs: Long,
         /** Encoder timestamp for `eglPresentationTimeANDROID`, null for display. */
         val presentationTimeNs: Long? = null,
+        /** Effect / 滤镜 passes in draw order (issue #84). */
+        val effects: List<EffectSpec> = emptyList(),
     )
 
     private val thread = HandlerThread("GlCompositor").apply { start() }
@@ -177,6 +182,21 @@ class GlCompositor(private val output: Surface) {
     private var externalMaskAspectLocation = -1
     private var externalMaskInvertLocation = -1
 
+    /** Post-processing pass for effect / 滤镜 tracks (issue #84). */
+    private var postProgram = 0
+    private var postTexLocation = -1
+    private var postMvpLocation = -1
+    private var postTexMatrixLocation = -1
+    private var postModeLocation = -1
+    private var postAmountLocation = -1
+    private var postLutLocation = -1
+    private var postLutSizeLocation = -1
+    private var postTexelLocation = -1
+
+    /** Uploaded 3D LUT textures by content hash. */
+    private val lutTextures = LinkedHashMap<String, Int>()
+    private var lutQueue: List<LutCube> = emptyList()
+
     /** Off-screen pass used by the 混合 modes (issue #71). */
     private var compositeProgram = 0
     private var compositeBaseLocation = -1
@@ -200,6 +220,8 @@ class GlCompositor(private val output: Surface) {
     private val accumTarget = ColorTarget()
     private val pingTarget = ColorTarget()
     private val layerTarget = ColorTarget()
+    /** Destination of an effect pass; [accumTarget] holds the picture. */
+    private val effectTarget = ColorTarget()
 
     private var viewportWidth = 0
     private var viewportHeight = 0
@@ -410,12 +432,25 @@ class GlCompositor(private val output: Surface) {
         frameHeight: Int,
         textures: Map<String, DrawTexture>,
         timeMs: Long,
+        effects: List<EffectSpec> = emptyList(),
     ) {
         val layers = ops.mapNotNull { op ->
             val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
-        drawFrame(layers, timeMs)
+        drawFrame(layers, timeMs, effects)
+    }
+
+    /**
+     * Makes [luts] available to the legacy [drawFrame] path (the EGL
+     * consistency harness), which has no [EffectSpec] list to carry them.
+     * Textures upload lazily on the GL thread; call before [drawFrame].
+     */
+    fun prepareLuts(luts: List<LutCube>) {
+        if (luts.isEmpty()) return
+        lutQueue = luts
+        if (stopped.get()) return
+        handler.post { ensureEgl() }
     }
 
     /**
@@ -423,12 +458,12 @@ class GlCompositor(private val output: Surface) {
      * than they render, only the latest one is drawn. [timeMs] is reserved for
      * time-dependent layer animation.
      */
-    fun drawFrame(layers: List<GlLayer>, timeMs: Long) {
+    fun drawFrame(layers: List<GlLayer>, timeMs: Long, effects: List<EffectSpec> = emptyList()) {
         if (stopped.get()) return
         // Copy matrices now: callers are free to mutate or reuse their arrays,
         // and sort once here so the render thread only walks a stable list.
         val snapshot = snapshot(layers)
-        pendingFrame.set(FrameRequest(snapshot, timeMs))
+        pendingFrame.set(FrameRequest(snapshot, timeMs, effects = effects.sortedBy { it.z }))
         if (frameQueued.compareAndSet(false, true)) {
             val posted = handler.post(renderRunnable)
             if (!posted) {
@@ -452,6 +487,7 @@ class GlCompositor(private val output: Surface) {
         layers: List<GlLayer>,
         timeMs: Long,
         presentationTimeNs: Long? = null,
+        effects: List<EffectSpec> = emptyList(),
     ): Boolean {
         if (stopped.get()) return false
         if (Looper.myLooper() == thread.looper) {
@@ -471,7 +507,11 @@ class GlCompositor(private val output: Surface) {
                 // A queued asynchronous frame would otherwise render after
                 // this one and leave a stale image on the encoder surface.
                 pendingFrame.set(null)
-                render(FrameRequest(snapshot, timeMs, presentationTimeNs))
+                render(
+                    FrameRequest(
+                        snapshot, timeMs, presentationTimeNs, effects.sortedBy { it.z },
+                    ),
+                )
                 if (debugFinish) GLES30.glFinish()
                 rendered.set(true)
             }
@@ -498,12 +538,13 @@ class GlCompositor(private val output: Surface) {
         textures: Map<String, DrawTexture>,
         timeMs: Long,
         presentationTimeNs: Long? = null,
+        effects: List<EffectSpec> = emptyList(),
     ): Boolean {
         val layers = ops.mapNotNull { op ->
             val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
-        return drawFrameSync(layers, timeMs, presentationTimeNs)
+        return drawFrameSync(layers, timeMs, presentationTimeNs, effects)
     }
 
     /**
@@ -712,10 +753,17 @@ class GlCompositor(private val output: Surface) {
         // 混合 modes need to read the accumulated picture, which the default
         // framebuffer cannot do, so they render through colour buffers. A plan
         // without a blend mode keeps the original single-pass path.
-        val needsBlend = frame.layers.any { it.blend != BlendMode.NORMAL }
-        val blended = needsBlend && renderBlended(frame.layers, projection)
-        if (!blended) {
-            renderDirect(frame.layers, projection)
+        val effects = frame.effects.filter { it.shaderMode != 0 }
+        Log.i(TAG, "dispatch layers=${frame.layers.size} effects=${frame.effects.size} modes=${frame.effects.map { it.shaderMode }} zs=${frame.layers.map { it.z }}")
+        if (effects.isNotEmpty()) {
+            val ok = renderWithEffects(frame.layers, effects, projection)
+            Log.i(TAG, "renderWithEffects returned $ok")
+        } else {
+            val needsBlend = frame.layers.any { it.blend != BlendMode.NORMAL }
+            val blended = needsBlend && renderBlended(frame.layers, projection)
+            if (!blended) {
+                renderDirect(frame.layers, projection)
+            }
         }
 
         GLES30.glBindVertexArray(0)
@@ -830,6 +878,208 @@ class GlCompositor(private val output: Surface) {
 
         blitToOutput(current.texture)
         return true
+    }
+
+    // ---- effect / 滤镜 passes (issue #84) ------------------------------------
+
+    /**
+     * Draws the frame with effect passes in between layer groups. Layers are
+     * sorted by z; each [EffectSpec] is a barrier: everything with a lower z
+     * is drawn into the accumulated buffer, the effect shader reads that
+     * buffer and writes the graded picture into the other one, and drawing
+     * continues from there. The final buffer is blitted to the output.
+     *
+     * Ops above the effect (PIP tracks, overlays) are drawn after the pass, so
+     * an effect on a track below them never touches them. Returns false when
+     * the colour buffers cannot be created; the plain path then runs and the
+     * effect is skipped rather than failing the frame.
+     */
+    private fun renderWithEffects(
+        layers: List<GlLayer>,
+        effects: List<EffectSpec>,
+        projection: FloatArray,
+    ): Boolean {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return false
+        if (!ensureTargets(viewportWidth, viewportHeight)) return false
+        val width = viewportWidth
+        val height = viewportHeight
+        val sorted = layers.sortedBy { it.z }
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, accumTarget.framebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        var current = accumTarget
+        var scratch = effectTarget
+        var cursor = 0
+
+        fun drawRange(end: Int, target: ColorTarget) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+            GLES30.glViewport(0, 0, width, height)
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            while (cursor < end) {
+                drawLayer(sorted[cursor], projection, contentWidth, contentHeight)
+                cursor++
+            }
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
+
+        effects.forEach { effect ->
+            val barrier = sorted.indexOfFirst { it.z > effect.z }
+            val end = if (barrier < 0) sorted.size else barrier
+            Log.i(TAG, "effect mode=${effect.shaderMode} z=${effect.z} barrier=$barrier end=$end cursor=$cursor")
+            drawRange(end, current)
+            Log.i(TAG, "after drawRange err=${GLES30.glGetError()} cur=${current.texture}${debugPeek(current)}")
+            Log.i(TAG, "after effect err=${GLES30.glGetError()} scr=${scratch.texture}${debugPeek(scratch)}")
+            // Pass: current -> scratch with the effect shader.
+            if (!applyEffect(effect, current.texture, scratch)) return false
+            val previous = current
+            current = scratch
+            scratch = previous
+        }
+        drawRange(sorted.size, current)
+        Log.i(TAG, "final target framebuffer=${current.framebuffer} tex=${current.texture} ${current.width}x${current.height}")
+        blitToOutput(current.texture)
+        Log.i(TAG, "after blit err=${GLES30.glGetError()}")
+        return true
+    }
+
+    /** TEMP debug: average RGB of a colour target. */
+    private fun debugPeek(target: ColorTarget): String {
+        val buf = java.nio.ByteBuffer.allocateDirect(target.width * target.height * 4)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+        GLES30.glReadPixels(0, 0, target.width, target.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+        var r = 0L; var g = 0L; var b = 0L; val n = target.width * target.height
+        for (i in 0 until n) { val o = i * 4; r += buf.get(o).toInt() and 0xFF; g += buf.get(o+1).toInt() and 0xFF; b += buf.get(o+2).toInt() and 0xFF }
+        return " avg=${r/n},${g/n},${b/n}"
+    }
+
+    /** Runs one effect shader from [sourceTexture] into [target]. */
+    private fun applyEffect(effect: EffectSpec, sourceTexture: Int, target: ColorTarget): Boolean {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+        GLES30.glViewport(0, 0, target.width, target.height)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glUseProgram(postProgram)
+        GLES30.glUniform1i(postTexLocation, 0)
+        GLES30.glUniform1i(postModeLocation, effect.shaderMode)
+        GLES30.glUniform1f(postAmountLocation, effect.amount.coerceIn(0f, 1f))
+        GLES30.glUniform2f(
+            postTexelLocation,
+            1f / target.width.coerceAtLeast(1),
+            1f / target.height.coerceAtLeast(1),
+        )
+        // Imported LUT: bind the 3D texture on unit 1 (0 when missing).
+        var lutTexture = 0
+        if (effect.isLut && !effect.lutHash.isNullOrBlank()) {
+            lutTexture = lutTextureFor(effect.lutHash, effect.lutSize)
+        }
+        GLES30.glUniform1i(postLutLocation, if (lutTexture != 0) 1 else 0)
+        GLES30.glUniform1f(postLutSizeLocation, effect.lutSize.coerceAtLeast(1).toFloat())
+        GLES30.glUniformMatrix4fv(postMvpLocation, 1, false, IDENTITY, 0)
+        // The shared vertex shader also transforms UVs by uTexMat; leaving it
+        // at the default zero matrix would sample UV (0,0) for every fragment
+        // and render a flat corner colour.
+        GLES30.glUniformMatrix4fv(postTexMatrixLocation, 1, false, IDENTITY, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTexture)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexture)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        val lost = logGlErrors("effect")
+        return !lost
+    }
+
+    /**
+     * Uploads [lut] as a 3D texture now and keeps it for every later frame.
+     * The caller loads the cube (cache file → [LutCube]); this method only
+     * exists so the GL thread does the upload exactly once per context.
+     */
+    fun prepareLut(lut: LutCube) {
+        lutQueue = lutQueue.filterNot { it.hash == lut.hash } + lut
+        if (stopped.get()) return
+        handler.post {
+            if (stopped.get() || !ensureEgl()) return@post
+            lutTextureFor(lut.hash, lut.size)
+        }
+    }
+
+    /** Forgets a LUT (it was deleted): the next frame uses the identity. */
+    fun releaseLut(hash: String) {
+        lutQueue = lutQueue.filterNot { it.hash == hash }
+        if (stopped.get()) return
+        handler.post {
+            val name = lutTextures.remove(hash) ?: return@post
+            GLES30.glDeleteTextures(1, intArrayOf(name), 0)
+        }
+    }
+
+    /**
+     * Returns the 3D texture of [hash], uploading it from [lutQueue] (or a
+     * 2×2×2 identity if nothing matches) on first use. Kept small and
+     * cache-on-GL-thread only; LUTs are uploaded once per context.
+     */
+    private fun lutTextureFor(hash: String, size: Int): Int {
+        lutTextures[hash]?.let { return it }
+        val cube = lutQueue.firstOrNull { it.hash == hash }
+        val names = IntArray(1)
+        GLES30.glGenTextures(1, names, 0)
+        val name = names[0]
+        if (name == 0) return 0
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, name)
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        val edge = cube?.size ?: if (size in 0..0) 2 else size.coerceIn(2, 64)
+        val data: ByteBuffer = if (cube != null) {
+            ByteBuffer.allocateDirect(cube.rgb.size).order(ByteOrder.nativeOrder()).put(cube.rgb)
+                .apply { position(0) }
+        } else {
+            identityCube(edge)
+        }
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8, edge, edge, edge, 0,
+            GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, data,
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        lutTextures[hash] = name
+        return name
+    }
+
+    /** Identity cube with [edge] samples per axis, for a missing LUT file. */
+    private fun identityCube(edge: Int): ByteBuffer {
+        val buffer = ByteBuffer.allocateDirect(edge * edge * edge * 3)
+            .order(ByteOrder.nativeOrder())
+        val step = 255f / (edge - 1).coerceAtLeast(1)
+        for (b in 0 until edge) {
+            for (g in 0 until edge) {
+                for (r in 0 until edge) {
+                    buffer.put((r * step).toInt().toByte())
+                    buffer.put((g * step).toInt().toByte())
+                    buffer.put((b * step).toInt().toByte())
+                }
+            }
+        }
+        buffer.position(0)
+        return buffer
     }
 
     /** Draws the accumulated colour buffer into the default framebuffer. */
@@ -996,14 +1246,15 @@ class GlCompositor(private val output: Surface) {
     private fun ensureTargets(width: Int, height: Int): Boolean {
         if (accumTarget.width == width && accumTarget.height == height &&
             accumTarget.texture != 0 && pingTarget.texture != 0 &&
-            layerTarget.texture != 0
+            layerTarget.texture != 0 && effectTarget.texture != 0
         ) {
             return true
         }
         releaseTargets()
         return createTarget(accumTarget, width, height) &&
             createTarget(pingTarget, width, height) &&
-            createTarget(layerTarget, width, height)
+            createTarget(layerTarget, width, height) &&
+            createTarget(effectTarget, width, height)
     }
 
     private fun createTarget(target: ColorTarget, width: Int, height: Int): Boolean {
@@ -1058,7 +1309,7 @@ class GlCompositor(private val output: Surface) {
     }
 
     private fun releaseTargets() {
-        listOf(accumTarget, pingTarget, layerTarget).forEach { target ->
+        listOf(accumTarget, pingTarget, layerTarget, effectTarget).forEach { target ->
             if (target.framebuffer != 0) {
                 GLES30.glDeleteFramebuffers(1, intArrayOf(target.framebuffer), 0)
             }
@@ -1205,6 +1456,7 @@ class GlCompositor(private val output: Surface) {
         program = 0
         externalProgram = 0
         compositeProgram = 0
+        postProgram = 0
         vao = 0
         vbo = 0
         mvpLocation = -1
@@ -1234,9 +1486,19 @@ class GlCompositor(private val output: Surface) {
         compositeModeLocation = -1
         compositeMvpLocation = -1
         compositeTexMatrixLocation = -1
+        postTexLocation = -1
+        postMvpLocation = -1
+        postTexMatrixLocation = -1
+        postModeLocation = -1
+        postAmountLocation = -1
+        postLutLocation = -1
+        postLutSizeLocation = -1
+        postTexelLocation = -1
+        lutTextures.clear()
         resetTarget(accumTarget)
         resetTarget(pingTarget)
         resetTarget(layerTarget)
+        resetTarget(effectTarget)
     }
 
     private fun resetTarget(target: ColorTarget) {
@@ -1251,6 +1513,11 @@ class GlCompositor(private val output: Surface) {
             if (program != 0) GLES30.glDeleteProgram(program)
             if (externalProgram != 0) GLES30.glDeleteProgram(externalProgram)
             if (compositeProgram != 0) GLES30.glDeleteProgram(compositeProgram)
+            if (postProgram != 0) GLES30.glDeleteProgram(postProgram)
+            if (lutTextures.isNotEmpty()) {
+                val names = lutTextures.values.toIntArray()
+                GLES30.glDeleteTextures(names.size, names, 0)
+            }
             if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             if (vbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
             releaseTargets()
@@ -1318,6 +1585,26 @@ class GlCompositor(private val output: Surface) {
         compositeModeLocation = GLES30.glGetUniformLocation(blendProgram, "uMode")
         compositeMvpLocation = GLES30.glGetUniformLocation(blendProgram, "uMvp")
         compositeTexMatrixLocation = GLES30.glGetUniformLocation(blendProgram, "uTexMat")
+
+        val effectProgram = linkProgram(POST_FRAGMENT_SHADER)
+        if (effectProgram == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            GLES30.glDeleteProgram(videoProgram)
+            GLES30.glDeleteProgram(blendProgram)
+            program = 0
+            externalProgram = 0
+            compositeProgram = 0
+            return false
+        }
+        postProgram = effectProgram
+        postTexLocation = GLES30.glGetUniformLocation(effectProgram, "uTex")
+        postMvpLocation = GLES30.glGetUniformLocation(effectProgram, "uMvp")
+        postTexMatrixLocation = GLES30.glGetUniformLocation(effectProgram, "uTexMat")
+        postModeLocation = GLES30.glGetUniformLocation(effectProgram, "uMode")
+        postAmountLocation = GLES30.glGetUniformLocation(effectProgram, "uAmount")
+        postLutLocation = GLES30.glGetUniformLocation(effectProgram, "uLut")
+        postLutSizeLocation = GLES30.glGetUniformLocation(effectProgram, "uLutSize")
+        postTexelLocation = GLES30.glGetUniformLocation(effectProgram, "uTexel")
 
         val data = floatArrayOf(
             -1f, -1f, 0f, 1f,
@@ -1698,6 +1985,150 @@ class GlCompositor(private val output: Surface) {
                 rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
                 float a = c.a * uAlpha * maskAlpha(vTexCoord);
                 fragColor = vec4(rgb * a, a);
+            }
+        """.trimIndent()
+
+
+        // Effect / 滤镜 pass (issue #84). One shader, selected by uMode: 1–6
+        // are the 特效 shaders, 10–17 the eight built-in 滤镜 matrices, 20 an
+        // imported 3D LUT. Every pass reads the whole frame (full-frame quad,
+        // identity uMvp) and writes an opaque RGBA picture.
+        val POST_FRAGMENT_SHADER = """
+            #version 300 es
+            precision mediump float;
+            precision highp sampler3D;
+            uniform sampler2D uTex;
+            uniform sampler3D uLut;
+            uniform float uLutSize;
+            uniform int uMode;
+            uniform float uAmount;
+            uniform vec2 uTexel;
+            uniform mat4 uMvp;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+
+            vec3 sampleAt(vec2 uv) {
+                return texture(uTex, clamp(uv, 0.0, 1.0)).rgb;
+            }
+
+            float hash(vec2 p) {
+                return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+            }
+
+            // 1 模糊: 13-tap Gaussian, radius 0..40 px scaled by uAmount.
+            vec3 blurPass(vec2 uv) {
+                float radius = uAmount * 40.0;
+                vec2 step = uTexel * radius / 4.0;
+                vec3 sum = texture(uTex, uv).rgb * 0.1964825501511404;
+                sum += (sampleAt(uv + step * 1.0) + sampleAt(uv - step * 1.0)) * 0.2969069646728344;
+                sum += (sampleAt(uv + step * 2.0) + sampleAt(uv - step * 2.0)) * 0.09447039785044732;
+                sum += (sampleAt(uv + step * 3.0) + sampleAt(uv - step * 3.0)) * 0.010381362401148057;
+                return sum;
+            }
+
+            // 2 闪动: horizontal band displacement plus RGB split.
+            vec3 glitchPass(vec2 uv) {
+                float bands = 14.0;
+                float band = floor(uv.y * bands);
+                float seed = floor(hash(vec2(band, 7.0)) * 6.0 + 0.5);
+                float jitter = (hash(vec2(band, seed)) - 0.5) * 0.06 * uAmount;
+                float split = 0.004 * uAmount;
+                vec2 shifted = vec2(uv.x + jitter, uv.y);
+                return vec3(
+                    sampleAt(shifted + vec2(split, 0.0)).r,
+                    sampleAt(shifted).g,
+                    sampleAt(shifted - vec2(split, 0.0)).b
+                );
+            }
+
+            // 3 扫描线: alternating dark lines; density 6..90 lines.
+            vec3 scanlinePass(vec2 uv) {
+                float density = mix(90.0, 6.0, uAmount);
+                float line = 0.5 + 0.5 * sin(uv.y * density * 6.2831853);
+                float dark = mix(1.0, 0.55, line * uAmount);
+                return texture(uTex, uv).rgb * dark;
+            }
+
+            // 4 发光: threshold high luma and add it back blurred.
+            vec3 glowPass(vec2 uv) {
+                vec3 c = texture(uTex, uv).rgb;
+                float luma = dot(c, vec3(0.299, 0.587, 0.114));
+                float threshold = mix(0.9, 0.5, uAmount);
+                vec3 bright = c * smoothstep(threshold, 1.0, luma);
+                vec2 step = uTexel * (6.0 + 18.0 * uAmount);
+                vec3 halo = (sampleAt(uv + vec2(step.x, 0.0)) + sampleAt(uv - vec2(step.x, 0.0)) +
+                    sampleAt(uv + vec2(0.0, step.y)) + sampleAt(uv - vec2(0.0, step.y))) * 0.25;
+                return c + bright * 0.6 + halo * 0.5 * uAmount;
+            }
+
+            // 5 颗粒: per-pixel noise, stronger in the shadows.
+            vec3 grainPass(vec2 uv) {
+                vec3 c = texture(uTex, uv).rgb;
+                float n = hash(uv * 1024.0 + uAmount * 17.0) - 0.5;
+                float luma = dot(c, vec3(0.299, 0.587, 0.114));
+                float weight = 0.35 + 0.65 * (1.0 - luma);
+                return c + n * 0.18 * uAmount * weight;
+            }
+
+            // 6 锐化: unsharp mask around the 4-neighbour average.
+            vec3 sharpenPass(vec2 uv) {
+                vec3 c = texture(uTex, uv).rgb;
+                vec3 blur = (sampleAt(uv + vec2(uTexel.x, 0.0)) + sampleAt(uv - vec2(uTexel.x, 0.0)) +
+                    sampleAt(uv + vec2(0.0, uTexel.y)) + sampleAt(uv - vec2(0.0, uTexel.y))) * 0.25;
+                return c + (c - blur) * 2.0 * uAmount;
+            }
+
+            vec3 r3(float r, float g, float b) { return vec3(r, g, b); }
+
+            // Built-in 滤镜 as colour-matrix + lift/gain approximations. The
+            // matrices match docs/BLEND-MODES.md §LUT so preview and export
+            // share one definition.
+            vec3 filterPass(vec3 c) {
+                float luma = dot(c, vec3(0.299, 0.587, 0.114));
+                if (uMode == 11) {               // 鲜明
+                    c = r3(1.12, 1.12, 1.12) * c + r3(-0.06, -0.06, -0.06);
+                    c = mix(vec3(luma), c, 1.35);
+                } else if (uMode == 12) {         // 柔和
+                    c = r3(0.94, 0.94, 0.94) * c + r3(0.05, 0.05, 0.05);
+                    c = mix(vec3(luma), c, 0.85);
+                } else if (uMode == 13) {         // 黑白
+                    c = vec3(dot(c, vec3(0.299, 0.587, 0.114)));
+                    c = (c - 0.5) * 1.05 + 0.5;
+                } else if (uMode == 14) {         // 暖阳
+                    c = r3(1.08, 1.0, 0.90) * c + r3(0.04, 0.01, 0.0);
+                } else if (uMode == 15) {         // 冷调
+                    c = r3(0.92, 1.0, 1.08) * c + r3(0.0, 0.01, 0.04);
+                } else if (uMode == 16) {         // 胶片
+                    c = r3(1.05, 1.02, 0.96) * c + r3(0.02, 0.03, 0.05);
+                    c = mix(vec3(luma), c, 0.92);
+                    c = (c - 0.5) * 1.10 + 0.5;
+                } else if (uMode == 17) {         // 褪色
+                    c = c * 0.82 + 0.10;
+                    c = mix(c, vec3(luma), 0.25);
+                    c = r3(c.r * 1.02, c.g, c.b * 0.98);
+                }
+                return c;
+            }
+
+            void main() {
+                vec3 c = texture(uTex, vTexCoord).rgb;
+                vec3 outC = c;
+                if (uMode == 1) outC = blurPass(vTexCoord);
+                else if (uMode == 2) outC = glitchPass(vTexCoord);
+                else if (uMode == 3) outC = scanlinePass(vTexCoord);
+                else if (uMode == 4) outC = glowPass(vTexCoord);
+                else if (uMode == 5) outC = grainPass(vTexCoord);
+                else if (uMode == 6) outC = sharpenPass(vTexCoord);
+                else if (uMode >= 10 && uMode <= 17) outC = filterPass(clamp(c, 0.0, 1.0));
+                else if (uMode == 20) {
+                    // 3D LUT: sample the cube, pre-scaled by 1 - 1/N.
+                    float edge = max(uLutSize, 2.0);
+                    vec3 coord = clamp(c, 0.0, 1.0) * (edge - 1.0) / edge + 0.5 / edge;
+                    outC = texture(uLut, coord).rgb;
+                }
+                // One strength control for every pass: blend with the input.
+                outC = mix(c, outC, uAmount);
+                fragColor = vec4(clamp(outC, 0.0, 1.0), 1.0);
             }
         """.trimIndent()
 

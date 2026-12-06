@@ -150,7 +150,11 @@ fun Project.currentAspect(): ProjectAspect =
             it.frameHeight == height
     } ?: ProjectAspect.ORIGINAL
 
-enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER }
+/**
+ * Track kinds. EFFECT and FILTER (issue #84) hold no media of their own: each
+ * item is a time range that applies an effect to every layer drawn below it.
+ */
+enum class TrackKind { VIDEO, AUDIO, TEXT, STICKER, EFFECT, FILTER }
 
 /**
  * Default name of the [index]-th track of [kind] counted from the bottom of
@@ -162,6 +166,8 @@ fun defaultTrackName(kind: TrackKind, index: Int): String = when (kind) {
     TrackKind.AUDIO -> "A${index + 1}"
     TrackKind.TEXT -> "文字 ${index + 1}"
     TrackKind.STICKER -> "贴纸 ${index + 1}"
+    TrackKind.EFFECT -> "特效 ${index + 1}"
+    TrackKind.FILTER -> "滤镜 ${index + 1}"
 }
 
 /**
@@ -308,6 +314,20 @@ data class Clip(
     val blend: BlendMode = BlendMode.NORMAL,
     /** Per-layer 蒙版; null draws the whole picture (issue #71). */
     val mask: MaskSpec? = null,
+    /**
+     * Effect track item (issue #84): one of [EffectPreset]. An effect item has
+     * no source of its own; `durationMs()` is its on-timeline window.
+     */
+    val effectId: String? = null,
+    /**
+     * Filter track item (issue #84): one of [FilterPreset] or
+     * [FilterPreset.LUT_ID] with [lut] set. Same timing rules as [effectId].
+     */
+    val filterId: String? = null,
+    /** Imported `.cube` LUT of a [FilterPreset.LUT_ID] item. */
+    val lut: LutRef? = null,
+    /** Strength of an effect/filter item, 0..1 (issue #84). */
+    val strength: Float = 1f,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -1148,8 +1168,16 @@ fun Project.moveVideoTrack(trackId: String, videoIndex: Int): Project {
 /**
  * Pushes clips right so they never overlap inside a track: sorted by start,
  * a clip that begins before the previous end is moved to that end.
+ *
+ * Effect/filter tracks (issue #84) never reflow: their items are independent
+ * time ranges that cover media below them, not sequential pieces.
  */
 fun Track.reflow(): Track {
+    if (kind.isEffectTrack) return copy(clips = clips.sortedBy { it.timelineStartMs })
+    return reflowClips()
+}
+
+private fun Track.reflowClips(): Track {
     var previousEnd = 0L
     val sorted = clips.sortedBy { it.timelineStartMs }.map { clip ->
         val start = clip.timelineStartMs.coerceAtLeast(0L)
@@ -1162,6 +1190,74 @@ fun Track.reflow(): Track {
 
 /** Reflows every track after a structural edit. */
 fun Project.reflowTracks(): Project = copy(tracks = tracks.map { it.reflow() })
+
+/**
+ * Places an effect or filter item on its own track (issue #84). The item
+ * covers `[startMs, startMs + lengthMs)` and applies to every layer drawn
+ * below it. The track is created above every other track on first use, so a
+ * new effect sits over V2 and covers V1 + V2 by default; a `spect` item
+ * reuses the first track of its kind.
+ */
+fun Project.addEffectItem(
+    trackKind: TrackKind,
+    item: Clip,
+    newTrackId: String,
+): Project {
+    require(trackKind.isEffectTrack) { "not an effect track: $trackKind" }
+    val existing = tracks.indexOfFirst { it.kind == trackKind }
+    if (existing >= 0) {
+        return copy(
+            tracks = tracks.toMutableList().apply {
+                this[existing] = this[existing].copy(clips = this[existing].clips + item)
+            },
+        )
+    }
+    val track = Track(
+        id = newTrackId,
+        kind = trackKind,
+        clips = listOf(item),
+        name = nextTrackName(trackKind),
+    )
+    // Track list order is compositing order (first = top), so an effect track
+    // is inserted at the top: it then covers every existing video track.
+    return copy(tracks = listOf(track) + tracks)
+}
+
+/**
+ * Effect and filter items visible at [timeMs], in draw order: the bottom-most
+ * track first, so applying them in list order nests the passes exactly like
+ * the layer stack (an upper effect sees the output of a lower one).
+ */
+fun Project.effectsAt(timeMs: Long): List<Pair<Track, Clip>> = tracks.asReversed()
+    .filter { it.kind.isEffectTrack && it.visible }
+    .flatMap { track ->
+        track.clips
+            .filter { timeMs >= it.timelineStartMs && timeMs < it.endMs() }
+            .map { track to it }
+    }
+
+/**
+ * Converts one visible effect/filter item into its render-plan description
+ * (issue #84). [z] is the compositing slot of its track: everything already
+ * drawn at a lower z is what the effect reads.
+ */
+fun Project.effectSpecOf(track: Track, clip: Clip, z: Int): EffectSpec? {
+    val kind = when {
+        clip.filterId != null -> EffectKind.FILTER
+        clip.effectId != null -> EffectKind.EFFECT
+        else -> return null
+    }
+    return EffectSpec(
+        kind = kind,
+        presetId = clip.filterId ?: clip.effectId ?: return null,
+        amount = clip.strength.coerceIn(0f, 1f),
+        z = z,
+        startMs = clip.timelineStartMs,
+        endMs = clip.endMs(),
+        lutHash = clip.lut?.hash,
+        lutSize = clip.lut?.size ?: 0,
+    )
+}
 
 /** Stable JSON for `projects/<id>/project.json`; round-trips through [decode]. */
 object TimelineJson {
@@ -1368,6 +1464,16 @@ object TimelineJson {
                 put("durationMs", transition.durationMs)
             })
         }
+        clip.effectId?.let { put("effectId", it) }
+        clip.filterId?.let { put("filterId", it) }
+        clip.lut?.let { lut ->
+            put("lut", JSONObject().apply {
+                put("name", lut.name)
+                put("hash", lut.hash)
+                put("size", lut.size)
+            })
+        }
+        if (clip.strength != 1f) put("strength", clip.strength.coerceIn(0f, 1f).toDouble())
         if (clip.blend != BlendMode.NORMAL) put("blend", clip.blend.name)
         clip.mask?.takeIf { it.isActive }?.normalized()?.let { mask ->
             put("mask", JSONObject().apply {
@@ -1476,6 +1582,17 @@ object TimelineJson {
                     )
                 }
             }.orEmpty(),
+            effectId = json.optString("effectId").takeIf { it.isNotBlank() },
+            filterId = json.optString("filterId").takeIf { it.isNotBlank() },
+            lut = json.optJSONObject("lut")?.let { lut ->
+                LutRef(
+                    name = lut.optString("name", "LUT"),
+                    hash = lut.optString("hash"),
+                    size = lut.optInt("size", 0),
+                ).takeIf { it.hash.isNotBlank() && it.size > 0 }
+            },
+            strength = json.optDouble("strength", 1.0).toFloat()
+                .let { if (it.isFinite()) it.coerceIn(0f, 1f) else 1f },
             blend = BlendMode.from(json.optString("blend")),
             mask = json.optJSONObject("mask")?.let { mask ->
                 MaskSpec(

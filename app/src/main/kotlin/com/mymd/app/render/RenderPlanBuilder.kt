@@ -3,6 +3,7 @@ package com.mymd.app.render
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
+import com.mymd.app.model.EffectSpec
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.Project
 import com.mymd.app.model.SpeedCurve
@@ -13,7 +14,10 @@ import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.effectSpecOf
 import com.mymd.app.model.effectiveClips
+import com.mymd.app.model.effectsAt
+import com.mymd.app.model.isEffectTrack
 import com.mymd.app.model.endMs
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.stickerSidePx
@@ -70,7 +74,7 @@ object RenderPlanBuilder {
         // z is the highest and it is pushed last.
         project.tracks.forEachIndexed { index, track ->
             if (track.kind != TrackKind.VIDEO || !track.visible) return@forEachIndexed
-            val trackZ = (project.tracks.size - 1 - index) * BASE_Z_STEP
+            val trackZ = trackZ(project, index)
             layers += videoLayers(project, track, index, trackZ, ms, sourceSizes, availableSources)
         }
         if (includeOverlays) layers += overlayLayers(project, ms)
@@ -82,8 +86,34 @@ object RenderPlanBuilder {
             durationMs = project.effectiveDurationMs(),
             layers = layers,
             audio = audioLayers(project),
+            effects = effectsAt(project, ms),
         )
     }
+
+    /**
+     * Effect / filter descriptions visible at [atMs], in draw order (issue
+     * #84). Track order is compositing order, so walking the tracks
+     * bottom-up gives each effect every layer drawn below it. A track's z is
+     * the same slot the layer builder assigns, so a spec's [EffectSpec.z]
+     * always sits just above the layers it covers.
+     */
+    fun effectsAt(project: Project, atMs: Long): List<EffectSpec> {
+        val result = mutableListOf<EffectSpec>()
+        project.tracks.forEachIndexed { index, track ->
+            if (!track.kind.isEffectTrack || !track.visible) return@forEachIndexed
+            val z = trackZ(project, index)
+            track.clips
+                .filter { atMs >= it.timelineStartMs && atMs < it.endMs() }
+                .forEach { clip ->
+                    project.effectSpecOf(track, clip, z)?.let { result += it }
+                }
+        }
+        return result
+    }
+
+    /** Compositing slot of the track at [index] (first track on top). */
+    private fun trackZ(project: Project, index: Int): Int =
+        (project.tracks.size - 1 - index) * BASE_Z_STEP
 
     // ---- audio ---------------------------------------------------------------
 

@@ -95,6 +95,9 @@ import com.mymd.app.model.builtinStickerLabel
 import com.mymd.app.model.defaultTrackName
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.effectiveClipOf
+import com.mymd.app.model.clipEffectLabel
+import com.mymd.app.model.isEffectItem
+import com.mymd.app.model.isEffectTrack
 import com.mymd.app.model.effectiveClips
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.endMs
@@ -1057,7 +1060,28 @@ private fun DrawScope.drawStrip(
                     vaultPaint,
                 )
             }
-            if (track.kind == TrackKind.AUDIO) {
+            if (track.kind.isEffectTrack) {
+                // Strength meter (issue #84): the item's coverage is its block,
+                // the filled part is its strength. Both are read off the model
+                // so a trimmed item and its throttle stay in one place.
+                val strength = clip.strength.coerceIn(0f, 1f)
+                val meterTop = clipTop + clipHeight - 3f * densityPx
+                drawLine(
+                    color = laneColor(track.kind).copy(alpha = 0.35f * trackAlpha),
+                    start = Offset(x + 3f * densityPx, meterTop),
+                    end = Offset(x + clipWidth - 3f * densityPx, meterTop),
+                    strokeWidth = 2.5f * densityPx,
+                )
+                drawLine(
+                    color = laneColor(track.kind).copy(alpha = 0.95f * trackAlpha),
+                    start = Offset(x + 3f * densityPx, meterTop),
+                    end = Offset(
+                        x + 3f * densityPx + (clipWidth - 6f * densityPx) * strength,
+                        meterTop,
+                    ),
+                    strokeWidth = 2.5f * densityPx,
+                )
+            } else if (track.kind == TrackKind.AUDIO) {
                 // Simple RMS envelope sampled 200 times and cached per clip.
                 val points = waveforms[clip.id]
                 if (points != null && points.size > 1 && clipWidth > 10f * densityPx) {
@@ -1703,6 +1727,7 @@ private fun isVideoPath(path: String): Boolean =
     path.substringAfterLast('.', "").lowercase() in FILMSTRIP_VIDEO_EXTENSIONS
 
 private fun clipLabel(clip: Clip): String = when {
+    clip.filterId != null || clip.effectId != null -> clipEffectLabel(clip)
     clip.text != null -> clip.text.text.ifBlank { "文字" }
     clip.stickerAsset != null -> builtinStickerLabel(clip.stickerAsset) ?: "贴纸"
     clip.stickerPath != null -> "保险箱素材".takeIf { clip.vaultOrigin != null } ?: "贴纸"
@@ -1715,6 +1740,8 @@ internal fun trackIcon(kind: TrackKind): String = when (kind) {
     TrackKind.AUDIO -> "A"
     TrackKind.TEXT -> "T"
     TrackKind.STICKER -> "S"
+    TrackKind.EFFECT -> "FX"
+    TrackKind.FILTER -> "滤"
 }
 
 internal fun laneColor(kind: TrackKind): Color = when (kind) {
@@ -1722,6 +1749,10 @@ internal fun laneColor(kind: TrackKind): Color = when (kind) {
     TrackKind.AUDIO -> Palette.Vault
     TrackKind.TEXT -> Palette.Accent
     TrackKind.STICKER -> Palette.Audio
+    // Effect tracks sit over the picture but must stay distinguishable from
+    // video; 滤镜 reuses the audio amber as its own hue (issue #84).
+    TrackKind.EFFECT -> Palette.Danger
+    TrackKind.FILTER -> Palette.Audio
 }
 
 /**

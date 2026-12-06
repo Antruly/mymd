@@ -2,6 +2,7 @@ package com.mymd.app.render
 
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.EffectSpec
 import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MaskSpec
@@ -37,6 +38,13 @@ data class RenderPlan(
      * expression, so the audio envelope has one implementation.
      */
     val audio: List<AudioLayer> = emptyList(),
+    /**
+     * Effect / 滤镜 track items visible at plan time (issue #84), in draw
+     * order: each one applies to every layer already drawn (its [EffectSpec.z]
+     * is lower than the effect's slot). The compositor flushes the layer stack
+     * and runs one FBO pass per spec before drawing the next layers.
+     */
+    val effects: List<EffectSpec> = emptyList(),
 ) {
 
     /** The audio layer of [clipId], if the clip is audible in this plan. */
@@ -110,7 +118,7 @@ data class AudioLayer(
     }
 }
 
-/** What a layer draws. Only the first six kinds are implemented in V2-2. */
+/** What a layer draws. */
 enum class LayerKind {
     VIDEO,
     IMAGE,

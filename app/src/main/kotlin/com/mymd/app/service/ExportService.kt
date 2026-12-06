@@ -16,7 +16,9 @@ import com.mymd.app.MainActivity
 import com.mymd.app.data.AppDirs
 import com.mymd.app.data.ExportStateStore
 import com.mymd.app.data.ProjectStore
+import com.mymd.app.edit.CoverSelection
 import com.mymd.app.edit.ExportCodec
+import com.mymd.app.edit.ExportCover
 import com.mymd.app.edit.ExportEncoder
 import com.mymd.app.edit.ExportResolution
 import com.mymd.app.edit.ExportSettings
@@ -54,6 +56,10 @@ class ExportService : Service() {
     @Volatile
     private var exporter: GlExporter? = null
 
+    /** ffmpeg pipeline of the `兼容（ffmpeg）` path, so cancel can reach it. */
+    @Volatile
+    private var timelineExporter: TimelineExporter? = null
+
     /** Project this run exports; stamped as exported once it succeeds (#32). */
     @Volatile
     private var activeProjectId: String? = null
@@ -65,6 +71,10 @@ class ExportService : Service() {
     /** Latest stage, mirrored in the notification subtitle (issue #47). */
     @Volatile
     private var activeStage: ExportStage = ExportStage.PREPARING
+
+    /** Poster frame for this run (issue #72); attached after success. */
+    @Volatile
+    private var activeCover: CoverSelection = CoverSelection.NONE
 
     /**
      * Set synchronously in [onStartCommand] before the coroutine starts, so two
@@ -92,6 +102,7 @@ class ExportService : Service() {
             ACTION_CANCEL -> {
                 ExportJobs.requestCancel()
                 exporter?.cancel()
+                timelineExporter?.cancel()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -105,7 +116,21 @@ class ExportService : Service() {
                     val resuming = intent.getBooleanExtra(EXTRA_RESUME, false)
                     val settings = settingsFrom(intent)
                     val pending = if (resuming) {
-                        ExportStateStore(projectStore).load(projectId)
+                        ExportStateStore(projectStore).load(projectId)?.let { state ->
+                            // No error means the process was killed mid-run.
+                            // Record that before deciding whether it resumes,
+                            // so `canResume` can accept the finished segments.
+                            if (state.error == null) {
+                                val store = ExportStateStore(projectStore)
+                                store.markFailed(
+                                    state,
+                                    state.stage,
+                                    "导出被中断（应用进程结束），可从未完成的文件重试",
+                                ).also { runCatching { store.save(it) } }
+                            } else {
+                                state
+                            }
+                        }
                     } else {
                         null
                     }
@@ -114,6 +139,7 @@ class ExportService : Service() {
                         projectId = projectId,
                         settings = if (pending != null) pending.settings else settings,
                         resume = pending,
+                        cover = if (pending != null) pending.cover else coverFrom(intent),
                     )
                 }
             }
@@ -125,8 +151,10 @@ class ExportService : Service() {
         projectId: String,
         settings: ExportSettings,
         resume: ExportState?,
+        cover: CoverSelection,
     ) {
         activeProjectId = projectId
+        activeCover = cover
         scope.launch {
             val project = projectStore.load(projectId)
             if (project == null) {
@@ -143,12 +171,13 @@ class ExportService : Service() {
                 outputPath = "",
                 audioPath = null,
                 settings = settings,
+                cover = cover,
             )
             runCatching { stateStore.save(initial) }
                 .onFailure { Log.w(TAG, "state write failed: ${it.message}") }
             runCatching { notify(buildNotification(0f, "正在准备", running = true)) }
             if (settings.encoder == ExportEncoder.FFMPEG) {
-                launchCompatibilityExport(project, settings)
+                launchCompatibilityExport(project, settings, resume)
             } else {
                 launchExport(project, settings, resume)
             }
@@ -186,6 +215,15 @@ class ExportService : Service() {
                 },
                 resume = resume,
                 onStage = stageListener,
+                onSegment = { output, dir, done, total ->
+                    activeStage = ExportStage.ENCODING
+                    ExportJobs.stage(ExportStage.ENCODING)
+                    ExportJobs.progress(
+                        (done.toFloat() / total).coerceIn(0f, 1f),
+                        "已完成 $done/$total 段",
+                    )
+                    persistSegment(store, project, settings, output, dir, done, total)
+                },
             )
         } catch (cancelled: ExportCancelledException) {
             TimelineExportResult(false, null, "已取消")
@@ -226,14 +264,58 @@ class ExportService : Service() {
             audioPath = if (audioDir.isDirectory) audioDir.absolutePath else previous?.audioPath,
             settings = settings,
             durationMs = project.effectiveDurationMs(),
+            cover = activeCover,
+            segmentDir = previous?.segmentDir,
+            segmentsDone = previous?.segmentsDone ?: 0,
+            segmentsTotal = previous?.segmentsTotal ?: 0,
+            // Keep the failure marker until the run finishes; a resume must
+            // not look like a clean state (issue #72).
+            error = previous?.error,
+            failedStage = previous?.failedStage,
         )
         runCatching { store.save(next) }
             .onFailure { Log.w(TAG, "state write failed: ${it.message}") }
     }
 
-    private fun launchCompatibilityExport(project: Project, settings: ExportSettings) {
+    /**
+     * Persists one finished segment (issue #72). The segment directory is the
+     * resume point, so it is recorded before the next segment starts.
+     */
+    private fun persistSegment(
+        store: ExportStateStore,
+        project: Project,
+        settings: ExportSettings,
+        output: File,
+        dir: File,
+        done: Int,
+        total: Int,
+    ) {
+        val previous = store.load(project.id)
+        val next = ExportState(
+            projectId = project.id,
+            stage = ExportStage.ENCODING,
+            outputPath = output.absolutePath,
+            audioPath = previous?.audioPath,
+            settings = settings,
+            durationMs = project.effectiveDurationMs(),
+            cover = activeCover,
+            segmentDir = dir.absolutePath,
+            segmentsDone = done,
+            segmentsTotal = total,
+            lastCompletedAt = System.currentTimeMillis(),
+        )
+        runCatching { store.save(next) }
+            .onFailure { Log.w(TAG, "segment state write failed: ${it.message}") }
+        Log.i(TAG, "segment $done/$total written ${dir.name}")
+    }
+
+    private fun launchCompatibilityExport(
+        project: Project,
+        settings: ExportSettings,
+        resume: ExportState?,
+    ) {
         scope.launch {
-            val result = runCompatibilityExport(project, settings)
+            val result = runCompatibilityExport(project, settings, resume)
             if (result.ok && result.file != null) {
                 notifyMediaStore(result.file)
             }
@@ -247,12 +329,14 @@ class ExportService : Service() {
      * matrix drives exports through this service and must be able to pick it
      * too. Uses the same result mapping as [launchExport].
      *
-     * ffmpeg writes one file in a single pass, so its only tracked stages are
-     * PREPARING/ENCODING and a failure is never resumable (issue #47).
+     * Since issue #72 this path splits long timelines into segments and
+     * persists each finished segment, so a killed process resumes instead of
+     * restarting from frame 0.
      */
     private suspend fun runCompatibilityExport(
         project: Project,
         settings: ExportSettings,
+        resume: ExportState?,
     ): TimelineExportResult {
         val store = ExportStateStore(projectStore)
         activeStage = ExportStage.PREPARING
@@ -260,14 +344,33 @@ class ExportService : Service() {
         Log.i(TAG, "export pipeline=ffmpeg (requested)")
         activeStage = ExportStage.ENCODING
         ExportJobs.stage(ExportStage.ENCODING)
+        val runner = TimelineExporter()
+        timelineExporter = runner
         return try {
-            TimelineExporter().export(
+            runner.export(
                 project = project,
                 settings = settings,
                 onProgress = { fraction ->
                     ExportJobs.progress(fraction, "正在导出")
                 },
                 outputDir = AppDirs.exports,
+                resume = resume,
+                onSegment = { output, dir, done, total ->
+                    ExportJobs.stage(ExportStage.ENCODING)
+                    ExportJobs.progress(
+                        (done.toFloat() / total).coerceIn(0f, 1f),
+                        "已完成 $done/$total 段",
+                    )
+                    persistSegment(
+                        store,
+                        project,
+                        settings,
+                        output,
+                        dir,
+                        done,
+                        total,
+                    )
+                },
             )
         } catch (cancelled: ExportCancelledException) {
             TimelineExportResult(false, null, "已取消")
@@ -280,42 +383,60 @@ class ExportService : Service() {
                 failedStage = ExportStage.ENCODING,
             )
         }.let { result ->
-            if (!result.ok) store.clear(project.id)
+            timelineExporter = null
+            // A resumable failure keeps its segment progress; everything else
+            // (cancel, unrecoverable error) drops the bookkeeping.
+            if (!result.ok && !result.resumable && result.error != "已取消") {
+                store.clear(project.id)
+            }
             result
         }
     }
 
     private fun finish(result: TimelineExportResult) {
+        // The cover frame (issue #72) is written beside the finished MP4 and,
+        // when the muxer supports it, embedded as the poster track. Doing it
+        // here means both the GL and the ffmpeg path get it.
+        val covered = if (result.ok && result.file != null && activeCover.active) {
+            val cover = ExportCover.attach(result.file, activeCover)
+            result.copy(
+                coverPath = cover.sidecar?.absolutePath,
+                coverEmbedded = cover.embedded,
+            )
+        } else {
+            result
+        }
         starting = false
         val projectId = activeProjectId
         activeProjectId = null
         Log.i(
             TAG,
-            "export finished ok=${result.ok} stage=${result.failedStage?.name.orEmpty()} " +
-                "resumable=${result.resumable} file=${result.file?.name.orEmpty()} " +
-                "error=${result.error.orEmpty()}",
+            "export finished ok=${covered.ok} stage=${covered.failedStage?.name.orEmpty()} " +
+                "resumable=${covered.resumable} file=${covered.file?.name.orEmpty()} " +
+                "cover=${covered.coverPath.orEmpty()} embedded=${covered.coverEmbedded} " +
+                "error=${covered.error.orEmpty()}",
         )
         val store = ExportStateStore(projectStore)
-        val cancelled = result.error == "已取消"
+        val cancelled = covered.error == "已取消"
         if (projectId != null) {
             when {
-                result.ok -> store.clear(projectId)
+                covered.ok -> store.clear(projectId)
                 cancelled -> {
                     // A cancelled export leaves nothing behind (issue #47).
                     cleanupPartial(store, projectId)
                     store.clear(projectId)
                 }
-                // Keep the partial MP4 and prepared audio only when the retry
-                // can actually reuse them; otherwise delete both (issue #47).
-                result.resumable -> persistFailure(store, projectId, result)
+                // Keep the partial MP4 / finished segments and prepared audio
+                // only when the retry can actually reuse them (#47, #72).
+                covered.resumable -> persistFailure(store, projectId, covered)
                 else -> {
                     cleanupPartial(store, projectId)
-                    persistFailure(store, projectId, result)
+                    persistFailure(store, projectId, covered)
                 }
             }
         }
-        ExportJobs.finish(result)
-        if (result.ok) {
+        ExportJobs.finish(covered)
+        if (covered.ok) {
             // A successful export clears the 草稿 state (issue #32).
             projectId?.let { id ->
                 runCatching { projectStore.markExported(id) }
@@ -328,14 +449,20 @@ class ExportService : Service() {
             stopSelf()
             return
         }
-        val text = if (result.ok) {
-            "已保存到 ${result.file?.name.orEmpty()}"
+        val text = if (covered.ok) {
+            buildString {
+                append("已保存到 ${covered.file?.name.orEmpty()}")
+                covered.coverPath?.let { path ->
+                    append(" · 封面 ${File(path).name}")
+                    append(if (covered.coverEmbedded) "（已嵌入）" else "（未嵌入，容器不支持）")
+                }
+            }
         } else {
-            val stage = result.failedStage?.label
-            if (stage == null) result.error ?: "导出失败，请重试" else "$stage：${result.error ?: "导出失败"}"
+            val stage = covered.failedStage?.label
+            if (stage == null) covered.error ?: "导出失败，请重试" else "$stage：${covered.error ?: "导出失败"}"
         }
         val notification = buildNotification(
-            if (result.ok) 1f else 0f,
+            if (covered.ok) 1f else 0f,
             text,
             running = false,
         )
@@ -360,17 +487,24 @@ class ExportService : Service() {
             .onFailure { Log.w(TAG, "state write failed: ${it.message}") }
     }
 
-    /** Deletes the partial MP4 and prepared audio named by the state file. */
+    /** Deletes the partial MP4, prepared audio and segment temp files the state names. */
     private fun cleanupPartial(store: ExportStateStore, projectId: String) {
         val state = store.load(projectId) ?: return
         runCatching { if (state.outputPath.isNotBlank()) File(state.outputPath).delete() }
         runCatching {
             if (!state.audioPath.isNullOrBlank()) File(state.audioPath).deleteRecursively()
         }
+        runCatching {
+            // Finished segments are only kept for a resume; cancel and a
+            // non-resumable failure clean them up (issue #72).
+            if (!state.segmentDir.isNullOrBlank()) File(state.segmentDir).deleteRecursively()
+        }
+        runCatching { ExportCover.discard(state.cover) }
     }
 
     override fun onDestroy() {
         exporter?.cancel()
+        timelineExporter?.cancel()
         scope.cancel()
         super.onDestroy()
     }
@@ -506,6 +640,12 @@ class ExportService : Service() {
         ).normalized()
     }
 
+    /** Poster frame request travelling with the start intent (issue #72). */
+    private fun coverFrom(intent: Intent): CoverSelection = CoverSelection(
+        timeMs = intent.getLongExtra(EXTRA_COVER_MS, -1L),
+        imagePath = intent.getStringExtra(EXTRA_COVER_IMAGE).orEmpty(),
+    )
+
     companion object {
         private const val TAG = "ExportService"
         private const val CHANNEL_ID = "export"
@@ -521,16 +661,20 @@ class ExportService : Service() {
         private const val EXTRA_NAME = "name"
         private const val EXTRA_ENCODER = "encoder"
         private const val EXTRA_RESUME = "resume"
+        private const val EXTRA_COVER_MS = "coverMs"
+        private const val EXTRA_COVER_IMAGE = "coverImage"
 
         /**
          * Starts a GL export for [projectId]; no-op when one is already running.
-         * [resume] picks up the persisted state of a failed run (`从断点重试`).
+         * [resume] picks up the persisted state of a failed run (`从断点重试`);
+         * [cover] asks for a poster frame / `cover.jpg` (issue #72).
          */
         fun start(
             context: Context,
             projectId: String,
             settings: ExportSettings,
             resume: Boolean = false,
+            cover: CoverSelection = CoverSelection.NONE,
         ) {
             if (ExportJobs.active) return
             val intent = Intent(context, ExportService::class.java).apply {
@@ -544,6 +688,8 @@ class ExportService : Service() {
                 putExtra(EXTRA_AUDIO, settings.audioKbps)
                 putExtra(EXTRA_NAME, settings.name)
                 putExtra(EXTRA_ENCODER, settings.encoder.name)
+                putExtra(EXTRA_COVER_MS, cover.timeMs)
+                putExtra(EXTRA_COVER_IMAGE, cover.imagePath)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

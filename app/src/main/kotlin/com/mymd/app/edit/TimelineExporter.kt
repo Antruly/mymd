@@ -28,11 +28,76 @@ import com.mymd.app.model.wrapTextLines
 import com.mymd.app.render.RenderPlanBuilder
 import com.mymd.app.ui.components.renderBuiltinSticker
 import java.io.File
+import java.io.FileFilter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+/** One keyframe-safe slice of the timeline, half-open `[startMs, endMs)`. */
+data class SegmentRange(val startMs: Long, val endMs: Long) {
+    val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
+}
+
+/**
+ * Splits a timeline into fast-encode segments (issue #72).
+ *
+ * Boundaries sit on the frame grid, never inside a frame, and every segment
+ * begins with an IDR because it is encoded by its own ffmpeg invocation. A
+ * 20 s project at 30 fps becomes four 5 s segments, so a killed export loses
+ * at most one segment. Short timelines stay single-pass: splitting them would
+ * cost decoder start-up and concat overhead for no resume benefit.
+ *
+ * Pure Kotlin so the plan can be unit-tested without a device.
+ */
+object ExportSegments {
+
+    /** Target length of one segment; also the point below which not to split. */
+    const val TARGET_MS = 5_000L
+
+    /** Upper bound, so a 30-minute stress timeline stays manageable. */
+    const val MAX_SEGMENTS = 8
+
+    fun plan(durationMs: Long, fps: Int): List<SegmentRange> {
+        if (durationMs <= 0L) return emptyList()
+        val safeFps = fps.coerceIn(1, 120)
+        val totalFrames = ceil(durationMs * safeFps / 1000.0).toInt().coerceAtLeast(1)
+        val targetFrames = (TARGET_MS * safeFps / 1000L).toInt().coerceAtLeast(1)
+        val count = ceil(totalFrames.toDouble() / targetFrames)
+            .toInt()
+            .coerceIn(1, MAX_SEGMENTS)
+        if (count <= 1) return listOf(SegmentRange(0L, durationMs))
+        // Ceiling division keeps every segment at or under the target frame
+        // count; the last one may be shorter, never empty.
+        val perSegment = ceil(totalFrames.toDouble() / count).toInt().coerceAtLeast(1)
+        return buildList {
+            var startFrame = 0
+            while (startFrame < totalFrames) {
+                val endFrame = (startFrame + perSegment).coerceAtMost(totalFrames)
+                add(
+                    SegmentRange(
+                        startMs = msOf(startFrame, safeFps),
+                        endMs = if (endFrame >= totalFrames) {
+                            durationMs
+                        } else {
+                            msOf(endFrame, safeFps)
+                        },
+                    ),
+                )
+                startFrame = endFrame
+            }
+        }
+    }
+
+    /** Frame index to milliseconds, rounded to the nearest ms. */
+    private fun msOf(frame: Int, fps: Int): Long =
+        (frame * 1000.0 / fps).roundToInt().toLong()
+
+    /** Stable file name of segment [index]; the resume path looks for it. */
+    fun fileName(index: Int): String = String.format(Locale.US, "seg-%03d.mp4", index)
+}
 
 /**
  * Pure ffmpeg argument builder for the P1 multitrack export. One pass:
@@ -55,6 +120,12 @@ object TimelineExportPlan {
         stickerImages: Map<String, String> = emptyMap(),
         /** Output preset from the export sheet (SPEC §13.1). */
         settings: ExportSettings = ExportSettings(),
+        /**
+         * Slice of the timeline to write (issue #72). Null keeps the whole
+         * timeline; a range trims the composed picture and mixed audio after
+         * the same filters, so every segment looks identical to the preview.
+         */
+        segment: SegmentRange? = null,
     ): List<String> {
         require(output.isNotBlank()) { "output must not be blank" }
         val video = project.videoClips()
@@ -177,6 +248,18 @@ object TimelineExportPlan {
         val hasAudio = mixInputs.isNotEmpty()
         if (hasAudio) {
             graph.append(AudioMix.mixGraph(mixInputs))
+            // A segmented export trims the mixed bed to its own range. `apad`
+            // guarantees the segment is exactly as long as its picture, so the
+            // concat demuxer never drifts A/V at a boundary (issue #72).
+            if (segment != null) {
+                val span = segment.durationMs
+                graph.append(
+                    "[${AudioMix.OUTPUT_LABEL}]" +
+                        "atrim=start=${seconds(segment.startMs)}:end=${seconds(segment.endMs)}," +
+                        "asetpts=PTS-STARTPTS," +
+                        "apad=whole_dur=${seconds(span)}[$SEGMENT_AUDIO_LABEL];",
+                )
+            }
         }
         if (!videoOwnAudio && segments.isNotEmpty()) {
             // The concat chain above always emits an [acat] audio pad. When
@@ -326,10 +409,16 @@ object TimelineExportPlan {
         val (outWidth, outHeight) = settings.targetSize(project.width, project.height)
         val outFps = settings.effectiveFps(project)
         val fpsStage = if (outFps != project.fps.coerceIn(1, 120)) ",fps=$outFps" else ""
+        // Trim after fps so the range is cut on the output frame grid, then
+        // reset timestamps: each segment starts at 0 for the concat demuxer.
+        val segmentStage = segment?.let {
+            ",trim=start=${seconds(it.startMs)}:end=${seconds(it.endMs)}" +
+                ",setpts=PTS-STARTPTS"
+        }.orEmpty()
         graph.append(
             "[$current]scale=$outWidth:$outHeight:force_original_aspect_ratio=decrease," +
                 "pad=$outWidth:$outHeight:(ow-iw)/2:(oh-ih)/2:color=black," +
-                "setsar=1$fpsStage,format=yuv420p[vout];",
+                "setsar=1$fpsStage$segmentStage,format=yuv420p[vout];",
         )
 
         val filter = graph.toString().trimEnd(';')
@@ -344,7 +433,10 @@ object TimelineExportPlan {
         val args = mutableListOf<String>()
         args += inputs
         args += listOf("-filter_complex", filter, "-map", "[vout]")
-        if (hasAudio) args += listOf("-map", "[${AudioMix.OUTPUT_LABEL}]")
+        if (hasAudio) {
+            val audioLabel = if (segment != null) SEGMENT_AUDIO_LABEL else AudioMix.OUTPUT_LABEL
+            args += listOf("-map", "[$audioLabel]")
+        }
         args += listOf(
             "-c:v", videoCodec,
             "-preset", "veryfast",
@@ -757,6 +849,9 @@ object TimelineExportPlan {
     /** Escapes a path for use inside an ffmpeg filter argument. */
     private fun quoteFilter(path: String): String =
         path.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+
+    /** Label of the per-segment trimmed audio bed (issue #72). */
+    private const val SEGMENT_AUDIO_LABEL = "aoutseg"
 }
 
 /** Outcome of a timeline export; [file] is set only when [ok]. */
@@ -776,11 +871,17 @@ data class TimelineExportResult(
     /** Stage that failed; null when the export succeeded or was cancelled. */
     val failedStage: ExportStage? = null,
     /**
-     * Whether the partial output and prepared audio are still on disk, so the
-     * failure sheet can offer `从断点重试` (issue #47). Never claim frame-exact
-     * resume: the retry restarts the video encode.
+     * Whether the partial output, finished segments and prepared audio are
+     * still on disk, so the failure sheet can offer `从断点重试` (issue #47).
+     * Segmented runs resume at the last finished segment (issue #72).
      */
     val resumable: Boolean = false,
+    /** True when the run was split into segments and can resume per segment. */
+    val segmented: Boolean = false,
+    /** `cover.jpg` written beside the export (issue #72); null when not asked for. */
+    val coverPath: String? = null,
+    /** True when the cover was embedded as the MP4 poster track. */
+    val coverEmbedded: Boolean = false,
 ) {
     /** Relative difference between the measured and requested bitrate. */
     val bitrateDeviation: Double
@@ -803,12 +904,28 @@ data class TimelineExportResult(
  */
 class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
 
+    @Volatile
+    private var cancelled = false
+
+    /**
+     * Runs one export. A timeline longer than [ExportSegments.TARGET_MS] is
+     * encoded as keyframe-safe segments, concatenated with the `concat`
+     * demuxer; [onSegment] fires after each finished segment so the caller can
+     * persist resume progress (issue #72).
+     *
+     * [resume] is the persisted state of a failed or killed run. Segmented
+     * runs reuse the segment directory and skip every finished file; a single
+     * pass is restarted like before, since ffmpeg cannot append.
+     */
     fun export(
         project: Project,
         settings: ExportSettings = ExportSettings(),
         onProgress: (Float) -> Unit = {},
         outputDir: File = AppDirs.videos,
+        resume: ExportState? = null,
+        onSegment: ((output: File, dir: File, done: Int, total: Int) -> Unit)? = null,
     ): TimelineExportResult {
+        cancelled = false
         // A missing source is dropped before planning so the other clips still
         // export (EDITOR-SPEC §15, issue #23b).
         val exportable = project.withoutMissingSources { File(it).isFile }
@@ -838,7 +955,54 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         val stamp = System.currentTimeMillis()
         val textFiles = HashMap<String, String>()
         val tempFiles = mutableListOf<File>()
-        val output = uniqueOutput(outputDir, settings.name, project.name, stamp)
+        val expected = project.effectiveDurationMs()
+        val segments = ExportSegments.plan(expected, settings.effectiveFps(project))
+        val segmentMode = segments.size > 1
+        val resumed = resume != null && resume.canResume()
+        val restored = resume?.takeIf {
+            resumed && it.segmentsTotal == segments.size &&
+                it.segmentsDone in 0..segments.size
+        }
+        val segmentDir = if (segmentMode) {
+            restored?.segmentDir?.let { path -> File(path) }?.takeIf { it.isDirectory }
+                ?: File(AppDirs.work, "seg-${project.id}-$stamp")
+        } else {
+            null
+        }
+        val output = if (resumed && !resume!!.outputPath.isBlank()) {
+            File(resume.outputPath)
+        } else {
+            uniqueOutput(outputDir, settings.name, project.name, stamp)
+        }
+        // Leftovers from a killed run that is not the one being resumed (or
+        // from an abandoned retry) would otherwise sit in work/ forever.
+        runCatching {
+            val work = AppDirs.work
+            work.listFiles(FileFilter { file ->
+                file.isDirectory &&
+                    file.name.startsWith("seg-${project.id}-") &&
+                    file.name != segmentDir?.name
+            })?.forEach { it.deleteRecursively() }
+            work.listFiles(FileFilter { file ->
+                file.isFile && file.name.startsWith("seg-${project.id}-") && file.extension == "txt"
+            })?.forEach { it.delete() }
+        }
+        var completed = if (restored != null) restored.segmentsDone else 0
+        var success = false
+        var cancelledOut = false
+        // Written by the loop below so the failure result can say whether a
+        // retry will skip finished segments.
+        fun waitMessage(message: String, stage: ExportStage): TimelineExportResult {
+            output.delete()
+            return TimelineExportResult(
+                false,
+                null,
+                message,
+                failedStage = stage,
+                resumable = segmentMode && completed > 0,
+                segmented = segmentMode,
+            )
+        }
         try {
             textClips.forEach { clip ->
                 val file = File(AppDirs.work, "tl-text-${clip.id}-$stamp.txt")
@@ -883,32 +1047,134 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 stickerImages[clip.id] = file.absolutePath
                 tempFiles += file
             }
-            val args = TimelineExportPlan.build(
-                project = project,
-                output = output.absolutePath,
-                textFiles = textFiles,
-                fontFile = "",
-                silentSources = silent,
-                imageSources = images,
-                clipFonts = clipFonts,
-                stickerImages = stickerImages,
-                settings = settings,
-            )
-            val expected = project.effectiveDurationMs()
-            val result = editor.run(args, expected, onProgress)
-            if (!result.ok) {
+
+            fun buildTo(target: File, range: SegmentRange?): List<String> =
+                TimelineExportPlan.build(
+                    project = project,
+                    output = target.absolutePath,
+                    textFiles = textFiles,
+                    fontFile = "",
+                    silentSources = silent,
+                    imageSources = images,
+                    clipFonts = clipFonts,
+                    stickerImages = stickerImages,
+                    settings = settings,
+                    segment = range,
+                )
+
+            if (!segmentMode) {
+                val result = editor.run(buildTo(output, null), expected, onProgress)
+                if (!result.ok) {
+                    val stopped = result.error == "已取消" || cancelled
+                    if (stopped) {
+                        cancelledOut = true
+                        output.delete()
+                        return TimelineExportResult(false, null, "已取消")
+                    }
+                    return waitMessage(result.error ?: "导出失败，请重试", ExportStage.ENCODING)
+                }
+            } else {
+                val dir = segmentDir!!
+                dir.mkdirs()
+                segments.forEachIndexed { index, range ->
+                    if (cancelled) {
+                        cancelledOut = true
+                        return TimelineExportResult(false, null, "已取消")
+                    }
+                    val part = File(dir, ExportSegments.fileName(index))
+                    // A resume restores every complete segment in order and
+                    // re-encodes the one that was interrupted.
+                    val restore = index < completed && part.isFile && part.length() > 0L
+                    if (restore) {
+                        Log.i(
+                            TAG,
+                            "resume: segment ${index + 1}/${segments.size} reused " +
+                                "(${part.length()} bytes)",
+                        )
+                    }
+                    if (!restore) {
+                        part.delete()
+                        val base = 0.05f + 0.90f * index / segments.size
+                        val span = 0.90f / segments.size
+                        val result = editor.run(
+                            buildTo(part, range),
+                            range.durationMs,
+                        ) { fraction ->
+                            onProgress((base + span * fraction).coerceIn(0f, 0.95f))
+                        }
+                        if (!result.ok) {
+                            part.delete()
+                            val stopped = result.error == "已取消" || cancelled
+                            if (stopped) {
+                                cancelledOut = true
+                                return TimelineExportResult(false, null, "已取消")
+                            }
+                            return waitMessage(
+                                result.error ?: "导出失败，请重试",
+                                ExportStage.ENCODING,
+                            )
+                        }
+                        if (!part.isFile || part.length() <= 0L) {
+                            return waitMessage("分段编码失败", ExportStage.ENCODING)
+                        }
+                    }
+                    // Never move the resume marker backwards: the reused
+                    // segments from the persisted state stay counted.
+                    completed = maxOf(completed, index + 1)
+                    runCatching { onSegment?.invoke(output, dir, completed, segments.size) }
+                    onProgress((0.05f + 0.90f * completed / segments.size).coerceAtMost(0.95f))
+                }
+                // `concat` copies the streams; each segment already starts on
+                // an IDR, so the join needs no re-encode (issue #72).
+                val listFile = File(AppDirs.work, "seg-${project.id}-$stamp.txt")
+                val list = segments.indices.joinToString("\n") { index ->
+                    val path = File(dir, ExportSegments.fileName(index)).absolutePath
+                        .replace("'", "'\\''")
+                    "file '$path'"
+                } + "\n"
+                listFile.writeText(list, Charsets.UTF_8)
                 output.delete()
-                return TimelineExportResult(false, null, result.error ?: "导出失败，请重试")
+                val concat = editor.run(
+                    listOf(
+                        "-y",
+                        "-f", "concat",
+                        "-safe", "0",
+                        "-i", listFile.absolutePath,
+                        "-c", "copy",
+                        "-movflags", "+faststart",
+                        output.absolutePath,
+                    ),
+                    0L,
+                ) { fraction -> onProgress((0.95f + fraction * 0.04f).coerceAtMost(0.99f)) }
+                listFile.delete()
+                if (!concat.ok) {
+                    val stopped = concat.error == "已取消" || cancelled
+                    if (stopped) {
+                        cancelledOut = true
+                        output.delete()
+                        return TimelineExportResult(false, null, "已取消")
+                    }
+                    return waitMessage(concat.error ?: "分段拼接失败", ExportStage.MUXING)
+                }
+                onProgress(0.99f)
             }
+
             val actual = durationMs(output)
             if (!output.isFile || output.length() <= 0L ||
                 (actual > 0L && abs(actual - expected) > MAX_DEVIATION_MS)
             ) {
                 output.delete()
-                return TimelineExportResult(false, null, "导出失败，请重试")
+                return TimelineExportResult(
+                    false,
+                    null,
+                    "导出失败，请重试",
+                    failedStage = if (segmentMode) ExportStage.MUXING else ExportStage.ENCODING,
+                    resumable = segmentMode && completed > 0,
+                    segmented = segmentMode,
+                )
             }
-            // Report what was actually written; the plan may have capped the
-            // requested preset at the project's own size (no upscaling).
+            // Report what was actually written; a preset above the project
+            // size is honoured now, so this is the upscaled size (issue #72).
             val (actualWidth, actualHeight) = videoSize(output)
                 ?: settings.targetSize(project.width, project.height)
             // Read the file back instead of trusting the encoder: x264's ABR
@@ -926,6 +1192,7 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                         "actual ${actualKbps}k (${output.name})",
                 )
             }
+            success = true
             return TimelineExportResult(
                 ok = true,
                 file = output,
@@ -935,16 +1202,40 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
                 expectedKbps = expectedKbps,
                 actualKbps = actualKbps,
                 estimatedBytes = estimate,
+                segmented = segmentMode,
             )
         } catch (t: Throwable) {
+            Log.w(TAG, "export crashed: ${t.message}", t)
+            if (cancelled) {
+                cancelledOut = true
+                output.delete()
+                return TimelineExportResult(false, null, "已取消")
+            }
             output.delete()
-            return TimelineExportResult(false, null, "导出失败，请重试")
+            return TimelineExportResult(
+                false,
+                null,
+                "导出失败，请重试",
+                failedStage = ExportStage.ENCODING,
+                resumable = segmentMode && completed > 0,
+                segmented = segmentMode,
+            )
         } finally {
             tempFiles.forEach { it.delete() }
+            if (segmentMode) {
+                // Finished segments are the resume point until the concat has
+                // produced a valid file; cancel and success both clean up.
+                if (success || cancelledOut || completed == 0) {
+                    segmentDir?.deleteRecursively()
+                }
+            }
         }
     }
 
-    fun cancel() = editor.cancel()
+    fun cancel() {
+        cancelled = true
+        editor.cancel()
+    }
 
     /**
      * Whether the plan will mux an audio stream. Mirrors the `mixInputs`

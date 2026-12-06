@@ -4,9 +4,17 @@ import com.mymd.app.model.Project
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Output short side; `null` means "keep the project size" (SPEC §13.1). */
+/**
+ * Output short side; `null` means "keep the project size" (SPEC §13.1).
+ *
+ * 2160p/1440p are the CapCut `4K`/`2K` tiers (issue #72). A preset above the
+ * project's own size is allowed — the sheet warns about it through
+ * [upscaleWarning] instead of silently capping the choice.
+ */
 enum class ExportResolution(val label: String, val shortSide: Int?) {
     ORIGINAL("原始", null),
+    P2160("4K", 2160),
+    P1440("2K", 1440),
     P1080("1080p", 1080),
     P720("720p", 720),
     P480("480p", 480),
@@ -32,8 +40,12 @@ enum class ExportEncoder(val label: String) {
 /** Frame rates offered by the export sheet; `0` keeps the project frame rate. */
 val EXPORT_FPS_OPTIONS = listOf(0, 24, 30, 60)
 
-/** Video bitrates in Mbps; `0` lets [ExportSettings.videoBitrateKbps] pick one. */
-val EXPORT_BITRATE_OPTIONS = listOf(0, 4, 8, 16)
+/**
+ * Video bitrates in Mbps; `0` lets [ExportSettings.videoBitrateKbps] pick one.
+ * 24/40 Mbps are the 2K/4K presets (issue #72): the auto estimate asks for
+ * roughly 12/30 Mbps at 30 fps, so an explicit high tier needs headroom.
+ */
+val EXPORT_BITRATE_OPTIONS = listOf(0, 4, 8, 16, 24, 40)
 
 /** Audio bitrates in kbps (SPEC §13.1). */
 val EXPORT_AUDIO_OPTIONS = listOf(128, 192, 256)
@@ -69,18 +81,45 @@ fun ExportSettings.effectiveFps(project: Project): Int =
 
 /**
  * Output size for [projectWidth] x [projectHeight]. The requested preset sets
- * the *short* side so portrait and landscape projects both downscale the same
- * way, and the long side follows the project aspect ratio. The result never
- * upscales: a 720p project exported as 1080p stays 720p.
+ * the *short* side so portrait and landscape projects both scale the same way,
+ * and the long side follows the project aspect ratio.
+ *
+ * The preset is honoured even above the project size (issue #72): choosing 4K
+ * for a 1080p project renders 2160p and [upscaleWarning] tells the user the
+ * picture cannot gain detail. Only invalid project dimensions are clamped.
  */
 fun ExportSettings.targetSize(projectWidth: Int, projectHeight: Int): Pair<Int, Int> {
     val width = projectWidth.coerceAtLeast(2)
     val height = projectHeight.coerceAtLeast(2)
     val shortSide = minOf(width, height)
-    val requested = resolution.shortSide
-    if (requested == null || requested >= shortSide) return width to height
+    val requested = resolution.shortSide ?: return width to height
     val scale = requested.toDouble() / shortSide
     return evenRound(width * scale) to evenRound(height * scale)
+}
+
+/**
+ * How much the preset enlarges the project's short side; 1.0 or below means
+ * no upscaling. Used by the sheet to warn before a soft 4K export (issue #72).
+ */
+fun ExportSettings.upscaleFactor(projectWidth: Int, projectHeight: Int): Float {
+    val shortSide = minOf(projectWidth, projectHeight).coerceAtLeast(1)
+    val requested = resolution.shortSide ?: return 1f
+    return requested.toFloat() / shortSide
+}
+
+/** True when the preset asks for more pixels than the project itself has. */
+fun ExportSettings.wouldUpscale(projectWidth: Int, projectHeight: Int): Boolean =
+    upscaleFactor(projectWidth, projectHeight) > 1.001f
+
+/**
+ * Warning shown under the preset row when [wouldUpscale]; null when the
+ * export does not enlarge the frame.
+ */
+fun ExportSettings.upscaleWarning(projectWidth: Int, projectHeight: Int): String? {
+    if (!wouldUpscale(projectWidth, projectHeight)) return null
+    val (outWidth, outHeight) = targetSize(projectWidth, projectHeight)
+    return "工程画面为 ${projectWidth}×${projectHeight}，导出 $outWidth×$outHeight 会放大画面；" +
+        "清晰度不会提升，文件也会更大。"
 }
 
 /** Rounds to the nearest even value (yuv420p needs even dimensions). */
@@ -89,7 +128,9 @@ private fun evenRound(value: Double): Int =
 
 /**
  * Encoder bitrate in kbps. An explicit [ExportSettings.bitrateMbps] wins;
- * `0` (自动) estimates from pixels x fps x 0.12 bits, clamped to 2–20 Mbps.
+ * `0` (自动) estimates from pixels x fps x 0.12 bits, clamped to 2–50 Mbps.
+ * The ceiling leaves room for 4K (≈30 Mbps at 30 fps) and 4K60 (≈60 Mbps is
+ * capped at 50), while 1080p keeps its familiar ≈7.5 Mbps estimate (issue #72).
  * HEVC gets 70% of the H.264 estimate because it compresses better.
  */
 fun ExportSettings.videoBitrateKbps(project: Project): Int {
@@ -161,4 +202,4 @@ fun ExportSettings.missedBitrate(expectedKbps: Int, actualKbps: Int): Boolean =
         abs(actualKbps - expectedKbps) > expectedKbps * EXPORT_BITRATE_TOLERANCE_FRACTION
 
 private const val MIN_AUTO_MBPS = 2.0
-private const val MAX_AUTO_MBPS = 20.0
+private const val MAX_AUTO_MBPS = 50.0

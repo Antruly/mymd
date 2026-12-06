@@ -37,6 +37,8 @@ data class ExportState(
     val stage: ExportStage? = null,
     /** Whether the partial file + prepared audio survive for a retry. */
     val canRetry: Boolean = false,
+    /** True when the retry continues at the last finished segment (#72). */
+    val segmented: Boolean = false,
     /** Wall-clock time of the last completed stage, 0 when unknown. */
     val lastCompletedAt: Long = 0L,
 )
@@ -94,8 +96,12 @@ fun ExportDialog(
                     if (state.canRetry) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "已保留已解码的音频和未完成的文件，可从断点重试；" +
-                                "视频会从第一帧重新编码。",
+                            text = if (state.segmented) {
+                                "已完成的分段和音频已保留，可从断点重试；重试只编码剩余分段。"
+                            } else {
+                                "已保留已解码的音频和未完成的文件，可从断点重试；" +
+                                    "视频会从第一帧重新编码。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = Palette.Muted,
                         )

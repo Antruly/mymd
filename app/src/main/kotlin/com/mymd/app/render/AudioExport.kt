@@ -35,7 +35,16 @@ class ExportCancelledException : Exception("已取消")
 internal interface MuxAudio {
     val format: MediaFormat
     val sampleCount: Int
+
+    /** Writes every sample, timestamps unchanged (single-pass export). */
     fun writeToMuxer(muxer: MediaMuxer, track: Int)
+
+    /**
+     * Writes the samples whose timestamps fall in `[fromUs, toUs)`, rebased so
+     * the slice starts at 0 (issue #72 segmented export). A segment's audio
+     * must start at its own 0 for the concat demuxer to line it up.
+     */
+    fun writeSliceToMuxer(muxer: MediaMuxer, track: Int, fromUs: Long, toUs: Long)
 }
 
 /** AAC samples produced ahead of the video pass so one muxer can hold both. */
@@ -45,16 +54,33 @@ internal class EncodedAudio(
     override val sampleCount: Int,
 ) : MuxAudio {
     override fun writeToMuxer(muxer: MediaMuxer, track: Int) {
+        writeSliceToMuxer(muxer, track, 0L, Long.MAX_VALUE, rebase = false)
+    }
+
+    override fun writeSliceToMuxer(muxer: MediaMuxer, track: Int, fromUs: Long, toUs: Long) {
+        writeSliceToMuxer(muxer, track, fromUs, toUs, rebase = true)
+    }
+
+    /** Shared reader; [rebase] subtracts [fromUs] from every written timestamp. */
+    fun writeSliceToMuxer(
+        muxer: MediaMuxer,
+        track: Int,
+        fromUs: Long,
+        toUs: Long,
+        rebase: Boolean,
+    ) {
         DataInputStream(BufferedInputStream(FileInputStream(samplesFile))).use { input ->
             val info = MediaCodec.BufferInfo()
             repeat(sampleCount) {
                 val size = input.readInt()
-                info.presentationTimeUs = input.readLong()
+                val ptsUs = input.readLong()
                 info.flags = input.readInt()
                 info.offset = 0
                 info.size = size
                 val bytes = ByteArray(size)
                 input.readFully(bytes)
+                if (ptsUs < fromUs || ptsUs >= toUs) return@repeat
+                info.presentationTimeUs = if (rebase) ptsUs - fromUs else ptsUs
                 muxer.writeSampleData(track, ByteBuffer.wrap(bytes), info)
             }
         }

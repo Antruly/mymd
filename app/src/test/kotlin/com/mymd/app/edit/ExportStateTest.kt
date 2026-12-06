@@ -46,6 +46,59 @@ class ExportStateTest {
     }
 
     @Test
+    fun roundTripKeepsCoverAndSegmentProgress() {
+        val state = ExportState(
+            projectId = "p1",
+            stage = ExportStage.ENCODING,
+            outputPath = "/tmp/out.mp4",
+            audioPath = null,
+            settings = ExportSettings(),
+            durationMs = 20_000L,
+            cover = CoverSelection(timeMs = 3_500L),
+            segmentDir = "/tmp/segments",
+            segmentsDone = 2,
+            segmentsTotal = 4,
+        )
+
+        val decoded = ExportState.decode(state.encode(), fallbackProjectId = "fallback")
+
+        assertEquals(state, decoded)
+        assertEquals(3_500L, decoded?.cover?.timeMs)
+        assertEquals(2, decoded?.segmentsDone)
+        assertEquals(4, decoded?.segmentsTotal)
+    }
+
+    @Test
+    fun segmentedRunResumesFromFinishedSegments() {
+        val dir = Files.createTempDirectory("export-segments").toFile()
+        try {
+            File(dir, "seg-000.mp4").writeBytes(ByteArray(512))
+            File(dir, "seg-001.mp4").writeBytes(ByteArray(512))
+            val state = ExportState(
+                projectId = "p1",
+                stage = ExportStage.ENCODING,
+                outputPath = File(dir, "final.mp4").absolutePath,
+                audioPath = null,
+                settings = ExportSettings(),
+                error = "导出被中断（应用进程结束）",
+                failedStage = ExportStage.ENCODING,
+                segmentDir = dir.absolutePath,
+                segmentsDone = 2,
+                segmentsTotal = 4,
+            )
+
+            // No final MP4 yet: the segments alone are the resume point.
+            assertTrue(state.canResume())
+            assertFalse(state.copy(segmentsDone = 0).canResume())
+            File(dir, "seg-000.mp4").delete()
+            File(dir, "seg-001.mp4").delete()
+            assertFalse(state.canResume())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun resumeNeedsPartialFileAndEncodingFailure() {
         val dir = Files.createTempDirectory("export-state").toFile()
         try {

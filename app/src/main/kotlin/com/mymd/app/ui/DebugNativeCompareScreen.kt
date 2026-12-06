@@ -43,8 +43,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
+import com.mymd.app.model.BlendMode
 import com.mymd.app.model.ColorAdjust
-import com.mymd.app.render.BlendMode
+import com.mymd.app.model.MaskShape
+import com.mymd.app.model.MaskSpec
 import com.mymd.app.render.CropRect
 import com.mymd.app.render.DrawOp
 import com.mymd.app.render.DrawTexture
@@ -54,7 +56,6 @@ import com.mymd.app.render.LayerKind
 import com.mymd.app.render.LayerRect
 import com.mymd.app.render.LayerSource
 import com.mymd.app.render.LayerTransform
-import com.mymd.app.render.MaskSpec
 import com.mymd.app.render.NativeCompositor
 import com.mymd.app.render.RenderPlan
 import com.mymd.app.ui.theme.Palette
@@ -124,7 +125,7 @@ private fun presets(layerCount: Int, masked: Boolean): List<LayerPreset> = build
                 rotation = 6f,
                 alpha = 0.85f,
                 textureIndex = 3,
-                mask = if (masked) MaskSpec(shape = "LINEAR", feather = 90f) else null,
+                mask = if (masked) MaskSpec(shape = MaskShape.LINEAR, feather = 90f) else null,
             ),
         )
     }
@@ -162,7 +163,7 @@ private fun buildPlan(presets: List<LayerPreset>): RenderPlan {
 /** One DrawOp as 16 floats, the layout native_compositor.cpp expects. */
 private fun encodeOp(op: DrawOp): FloatArray {
     val mask = op.mask
-    val maskOn = mask != null && mask.shape != "NONE"
+    val maskOn = mask != null && mask.shape != MaskShape.NONE
     return floatArrayOf(
         op.destRect.left, op.destRect.top, op.destRect.right, op.destRect.bottom,
         op.alpha,

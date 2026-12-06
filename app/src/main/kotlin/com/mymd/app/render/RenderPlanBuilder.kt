@@ -1,5 +1,6 @@
 package com.mymd.app.render
 
+import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
 import com.mymd.app.model.KeyframeEval
@@ -215,9 +216,11 @@ object RenderPlanBuilder {
             ),
             opacity = alpha,
             crop = null, // TODO(#71): 裁剪 on the 调节/蒙版 panel
-            adjustments = null, // TODO(#71): project + clip 调节
-            mask = null, // TODO(#71): 蒙版 shapes + feather
-            blend = BlendMode.NORMAL, // TODO(#71): twelve 混合 modes
+            // 调节 is a project-level grade (issue #68/#71); the GL shader applies
+            // it in the same pass as the mask, for preview and export alike.
+            adjustments = project.colorAdjust.takeUnless { it.isNeutral },
+            mask = clip.mask?.takeIf { it.isActive },
+            blend = clip.blend,
             source = sourceOf(clip),
             clipId = clip.id,
             sourceKey = sourceKey,
@@ -384,9 +387,11 @@ object RenderPlanBuilder {
             transform = LayerTransform(rect, shown.rotation),
             opacity = shown.alpha,
             crop = null,
+            // Text and stickers are rasterised by the Compose overlay and the
+            // exporter's canvas, so the GL grade is not applied to them.
             adjustments = null,
-            mask = null,
-            blend = BlendMode.NORMAL,
+            mask = clip.mask?.takeIf { it.isActive },
+            blend = clip.blend,
             source = if (text != null) {
                 LayerSource.Text(text)
             } else {

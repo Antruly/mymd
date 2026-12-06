@@ -21,6 +21,8 @@ class EditorToolRowsTest {
                 EditorTool.STICKER,
                 EditorTool.PIP,
                 EditorTool.ADJUST,
+                EditorTool.BLEND,
+                EditorTool.MASK,
                 EditorTool.RATIO,
                 EditorTool.EXPORT,
             ),

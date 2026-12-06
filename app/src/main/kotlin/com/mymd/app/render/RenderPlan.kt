@@ -1,8 +1,10 @@
 package com.mymd.app.render
 
+import com.mymd.app.model.BlendMode
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
+import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.SpeedCurve
 import com.mymd.app.model.TextAnimFrame
 import com.mymd.app.model.TextOverlay
@@ -120,14 +122,6 @@ enum class LayerKind {
     PIP,
 }
 
-/**
- * Layer blend mode. Only [NORMAL] is implemented today; the twelve CapCut
- * modes land with the 混合 panel (V2-3, #71) and are inert until then.
- */
-enum class BlendMode {
-    NORMAL,
-}
-
 /** Axis-aligned rectangle in project frame pixels, y down. */
 data class LayerRect(
     val left: Float,
@@ -176,16 +170,6 @@ data class CropRect(
         val FULL = CropRect()
     }
 }
-
-/**
- * Mask placeholder for the 蒙版 panel (V2-3, #71: 4 shapes + feather +
- * keyframes). Carried through the model so a saved plan round-trips, but no
- * renderer reads it yet.
- */
-data class MaskSpec(
-    val shape: String = "NONE",
-    val feather: Float = 0f,
-)
 
 /** The pixels a layer shows. */
 sealed class LayerSource {

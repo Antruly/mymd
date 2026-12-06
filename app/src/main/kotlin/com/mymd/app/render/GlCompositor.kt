@@ -16,6 +16,9 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import com.mymd.app.model.BlendMode
+import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.MaskSpec
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
@@ -35,6 +38,11 @@ import kotlin.math.floor
  * (sampled through `GL_TEXTURE_EXTERNAL_OES`); [external] must be true for
  * such ids and false for uploaded bitmaps.
  *
+ * [adjustments], [mask] and [blend] are the per-layer 调节 / 蒙版 / 混合
+ * settings of issue #71. The fragment shader applies adjustments and the mask
+ * in the same pass, and non-[BlendMode.NORMAL] layers are composited through
+ * an off-screen RGBA pass with the blend equation in the shader.
+ *
  * Alpha is premultiplied on output: textures arrive premultiplied (Android
  * bitmaps and `SurfaceTexture` frames both are), the shader scales that by
  * [alpha], and the compositor blends with `ONE, ONE_MINUS_SRC_ALPHA`.
@@ -46,6 +54,12 @@ data class GlLayer(
     val z: Int,
     val external: Boolean = false,
     val texMatrix: FloatArray? = null,
+    val adjustments: ColorAdjust? = null,
+    val mask: MaskSpec? = null,
+    val blend: BlendMode = BlendMode.NORMAL,
+    /** Size of the layer's destination quad in frame pixels, for feather. */
+    val destWidth: Float = 0f,
+    val destHeight: Float = 0f,
 ) {
     companion object {
         /**
@@ -65,6 +79,11 @@ data class GlLayer(
             z = op.z,
             external = texture.external,
             texMatrix = texture.texMatrix,
+            adjustments = op.adjustments,
+            mask = op.mask,
+            blend = op.blend,
+            destWidth = op.destRect.width,
+            destHeight = op.destRect.height,
         )
     }
 }
@@ -137,12 +156,50 @@ class GlCompositor(private val output: Surface) {
     private var alphaLocation = -1
     private var textureLocation = -1
     private var texMatrixLocation = -1
+    private var adjustLocation = -1
+    private var sharpenLocation = -1
+    private var texelLocation = -1
+    private var maskShapeLocation = -1
+    private var maskFeatherLocation = -1
+    private var maskAspectLocation = -1
+    private var maskInvertLocation = -1
 
     private var externalProgram = 0
     private var externalMvpLocation = -1
     private var externalAlphaLocation = -1
     private var externalTextureLocation = -1
     private var externalTexMatrixLocation = -1
+    private var externalAdjustLocation = -1
+    private var externalSharpenLocation = -1
+    private var externalTexelLocation = -1
+    private var externalMaskShapeLocation = -1
+    private var externalMaskFeatherLocation = -1
+    private var externalMaskAspectLocation = -1
+    private var externalMaskInvertLocation = -1
+
+    /** Off-screen pass used by the 混合 modes (issue #71). */
+    private var compositeProgram = 0
+    private var compositeBaseLocation = -1
+    private var compositeLayerLocation = -1
+    private var compositeModeLocation = -1
+    private var compositeMvpLocation = -1
+    private var compositeTexMatrixLocation = -1
+
+    /**
+     * RGBA colour buffers for blending. [accum] is the composited result so
+     * far, [ping]/[pong] alternate as its next copy, and [layer] holds one
+     * layer's own pixels before the blend equation runs.
+     */
+    private class ColorTarget {
+        var framebuffer = 0
+        var texture = 0
+        var width = 0
+        var height = 0
+    }
+
+    private val accumTarget = ColorTarget()
+    private val pingTarget = ColorTarget()
+    private val layerTarget = ColorTarget()
 
     private var viewportWidth = 0
     private var viewportHeight = 0
@@ -470,6 +527,11 @@ class GlCompositor(private val output: Surface) {
                     z = it.z,
                     external = it.external,
                     texMatrix = it.texMatrix?.copyOf(),
+                    adjustments = it.adjustments,
+                    mask = it.mask,
+                    blend = it.blend,
+                    destWidth = it.destWidth,
+                    destHeight = it.destHeight,
                 )
             }
 
@@ -628,16 +690,9 @@ class GlCompositor(private val output: Surface) {
         }
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-
-        // Premultiplied alpha: the fragment shader multiplies colour and alpha
-        // by the layer alpha, and the blend adds the premultiplied source to
-        // the destination scaled by one-minus-alpha. Straight-alpha source
-        // colour with SRC_ALPHA blending would darken the edges, so the same
-        // pair handles both bitmap and video layers.
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
         val projection = contentProjection()
         GLES30.glBindVertexArray(vao)
@@ -654,50 +709,13 @@ class GlCompositor(private val output: Surface) {
             }
         }
 
-        var activeProgram = -1
-        frame.layers.forEach { layer ->
-            if (layer.external) {
-                val entry = externalTextures[layer.textureId] ?: return@forEach
-                if (entry.glName == 0 || layer.matrix.size != 16) return@forEach
-                if (activeProgram != externalProgram) {
-                    GLES30.glUseProgram(externalProgram)
-                    GLES30.glUniform1i(externalTextureLocation, 0)
-                    activeProgram = externalProgram
-                }
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, entry.glName)
-                GLES30.glUniform1f(
-                    externalAlphaLocation, layer.alpha.coerceIn(0f, 1f),
-                )
-                GLES30.glUniformMatrix4fv(
-                    externalMvpLocation, 1, false,
-                    GlMatrix.multiply(projection, layer.matrix), 0,
-                )
-                // Our quad has v=0 on its top edge (bitmap convention); the
-                // SurfaceTexture matrix expects the opposite, so compose with
-                // a vertical flip.
-                val st = layer.texMatrix ?: IDENTITY
-                GLES30.glUniformMatrix4fv(
-                    externalTexMatrixLocation, 1, false, GlMatrix.multiply(st, FLIP_V), 0,
-                )
-                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-            } else {
-                // Non-texture ids (0, or the renderer's -1 black placeholder
-                // if that upload failed) draw nothing rather than sampling an
-                // unbound name (issue #16).
-                if (layer.textureId <= 0 || layer.matrix.size != 16) return@forEach
-                if (activeProgram != program) {
-                    GLES30.glUseProgram(program)
-                    GLES30.glUniform1i(textureLocation, 0)
-                    activeProgram = program
-                }
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
-                GLES30.glUniform1f(alphaLocation, layer.alpha.coerceIn(0f, 1f))
-                GLES30.glUniformMatrix4fv(
-                    mvpLocation, 1, false, GlMatrix.multiply(projection, layer.matrix), 0,
-                )
-                GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, IDENTITY, 0)
-                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-            }
+        // 混合 modes need to read the accumulated picture, which the default
+        // framebuffer cannot do, so they render through colour buffers. A plan
+        // without a blend mode keeps the original single-pass path.
+        val needsBlend = frame.layers.any { it.blend != BlendMode.NORMAL }
+        val blended = needsBlend && renderBlended(frame.layers, projection)
+        if (!blended) {
+            renderDirect(frame.layers, projection)
         }
 
         GLES30.glBindVertexArray(0)
@@ -730,6 +748,324 @@ class GlCompositor(private val output: Surface) {
                 }
                 else -> Log.w(TAG, "eglSwapBuffers failed 0x${Integer.toHexString(error)}")
             }
+        }
+    }
+
+    // ---- layer drawing / blend passes (issue #71) ----------------------------
+
+    /** The single-pass path: every layer straight into the bound framebuffer. */
+    private fun renderDirect(layers: List<GlLayer>, projection: FloatArray) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        // Premultiplied alpha: the fragment shader multiplies colour and alpha
+        // by the layer alpha, and the blend adds the premultiplied source to
+        // the destination scaled by one-minus-alpha.
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        layers.forEach { layer ->
+            drawLayer(layer, projection, contentWidth, contentHeight)
+        }
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    /**
+     * Multi-pass path for 混合 modes: each layer is drawn into its own
+     * transparent colour buffer, then the blend equation folds it into the
+     * accumulated picture. Layers with 正常 blend only need the copy the
+     * equation performs anyway ("over").
+     *
+     * Colour work (调节 and 蒙版) happens in the layer pass, so the blend
+     * shader always sees premultiplied, already-graded pixels. Returns false
+     * when the colour buffers cannot be created, letting the caller fall back
+     * to the single-pass path.
+     */
+    private fun renderBlended(layers: List<GlLayer>, projection: FloatArray): Boolean {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return false
+        if (!ensureTargets(viewportWidth, viewportHeight)) return false
+        val width = viewportWidth
+        val height = viewportHeight
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, accumTarget.framebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        var current = accumTarget
+        var scratch = pingTarget
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        layers.forEach { layer ->
+            // 1. The layer alone, premultiplied, on transparent black.
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, layerTarget.framebuffer)
+            GLES30.glViewport(0, 0, width, height)
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            drawLayer(layer, projection, contentWidth, contentHeight)
+
+            // 2. Fold it into the accumulated picture with the mode's equation.
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scratch.framebuffer)
+            GLES30.glViewport(0, 0, width, height)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            GLES30.glUseProgram(compositeProgram)
+            GLES30.glUniform1i(compositeBaseLocation, 0)
+            GLES30.glUniform1i(compositeLayerLocation, 1)
+            GLES30.glUniform1i(compositeModeLocation, layer.blend.shaderId)
+            GLES30.glUniformMatrix4fv(compositeMvpLocation, 1, false, IDENTITY, 0)
+            GLES30.glUniformMatrix4fv(compositeTexMatrixLocation, 1, false, IDENTITY, 0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, current.texture)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layerTarget.texture)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            GLES30.glEnable(GLES30.GL_BLEND)
+
+            val previous = current
+            current = scratch
+            scratch = previous
+        }
+
+        blitToOutput(current.texture)
+        return true
+    }
+
+    /** Draws the accumulated colour buffer into the default framebuffer. */
+    private fun blitToOutput(textureId: Int) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glUseProgram(program)
+        GLES30.glUniform1i(textureLocation, 0)
+        GLES30.glUniform1f(alphaLocation, 1f)
+        GLES30.glUniformMatrix4fv(mvpLocation, 1, false, IDENTITY, 0)
+        // The colour buffer shares the output's lower-left origin, not the
+        // bitmap's top-first UV convention, so flip v on the way out.
+        GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, FLIP_V, 0)
+        GLES30.glUniform4f(adjustLocation, 0f, 0f, 0f, 0f)
+        GLES30.glUniform1f(sharpenLocation, 0f)
+        GLES30.glUniform2f(texelLocation, 0f, 0f)
+        GLES30.glUniform1i(maskShapeLocation, 0)
+        GLES30.glUniform1f(maskFeatherLocation, 0f)
+        GLES30.glUniform1f(maskAspectLocation, 1f)
+        GLES30.glUniform1i(maskInvertLocation, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
+    /**
+     * Draws one layer with its 调节 and 蒙版 applied in the fragment shader.
+     * The caller has bound the destination framebuffer and set the viewport;
+     * this function leaves the blend state as it found it.
+     */
+    private fun drawLayer(
+        layer: GlLayer,
+        projection: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+    ) {
+        val mask = layer.mask?.takeIf { it.isActive }
+        val adjust = layer.adjustments?.normalized() ?: ColorAdjust()
+        val destHeight = layer.destHeight.takeIf { it > 0f } ?: frameHeight.toFloat()
+            .coerceAtLeast(1f)
+        val destWidth = layer.destWidth.takeIf { it > 0f } ?: frameWidth.toFloat()
+            .coerceAtLeast(1f)
+        val maskAspect = (destWidth / destHeight).coerceIn(0.01f, 100f)
+        val feather = ((mask?.feather ?: 0f) / destHeight).coerceIn(0f, 1f)
+        // One project pixel in source UV, for the 锐化 3x3 taps.
+        val sampleWidth = frameWidth.takeIf { it > 0 } ?: viewportWidth.coerceAtLeast(1)
+        val sampleHeight = frameHeight.takeIf { it > 0 } ?: viewportHeight.coerceAtLeast(1)
+        val texelX = 1f / sampleWidth
+        val texelY = 1f / sampleHeight
+
+        if (layer.external) {
+            val entry = externalTextures[layer.textureId] ?: return
+            if (entry.glName == 0 || layer.matrix.size != 16) return
+            GLES30.glUseProgram(externalProgram)
+            GLES30.glUniform1i(externalTextureLocation, 0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, entry.glName)
+            GLES30.glUniform1f(externalAlphaLocation, layer.alpha.coerceIn(0f, 1f))
+            GLES30.glUniformMatrix4fv(
+                externalMvpLocation, 1, false,
+                GlMatrix.multiply(projection, layer.matrix), 0,
+            )
+            // Our quad has v=0 on its top edge (bitmap convention); the
+            // SurfaceTexture matrix expects the opposite, so compose with
+            // a vertical flip.
+            val st = layer.texMatrix ?: IDENTITY
+            GLES30.glUniformMatrix4fv(
+                externalTexMatrixLocation, 1, false, GlMatrix.multiply(st, FLIP_V), 0,
+            )
+            setMaterialUniforms(
+                adjust = adjust,
+                maskShape = mask?.shape?.shaderId ?: 0,
+                feather = feather,
+                maskAspect = maskAspect,
+                invert = mask?.invert == true,
+                texelX = texelX,
+                texelY = texelY,
+                locations = MaterialLocations(
+                    adjust = externalAdjustLocation,
+                    sharpen = externalSharpenLocation,
+                    texel = externalTexelLocation,
+                    maskShape = externalMaskShapeLocation,
+                    maskFeather = externalMaskFeatherLocation,
+                    maskAspect = externalMaskAspectLocation,
+                    maskInvert = externalMaskInvertLocation,
+                ),
+            )
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        } else {
+            // Non-texture ids (0, or the renderer's -1 black placeholder
+            // if that upload failed) draw nothing rather than sampling an
+            // unbound name (issue #16).
+            if (layer.textureId <= 0 || layer.matrix.size != 16) return
+            GLES30.glUseProgram(program)
+            GLES30.glUniform1i(textureLocation, 0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
+            GLES30.glUniform1f(alphaLocation, layer.alpha.coerceIn(0f, 1f))
+            GLES30.glUniformMatrix4fv(
+                mvpLocation, 1, false, GlMatrix.multiply(projection, layer.matrix), 0,
+            )
+            GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, IDENTITY, 0)
+            setMaterialUniforms(
+                adjust = adjust,
+                maskShape = mask?.shape?.shaderId ?: 0,
+                feather = feather,
+                maskAspect = maskAspect,
+                invert = mask?.invert == true,
+                texelX = texelX,
+                texelY = texelY,
+                locations = MaterialLocations(
+                    adjust = adjustLocation,
+                    sharpen = sharpenLocation,
+                    texel = texelLocation,
+                    maskShape = maskShapeLocation,
+                    maskFeather = maskFeatherLocation,
+                    maskAspect = maskAspectLocation,
+                    maskInvert = maskInvertLocation,
+                ),
+            )
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        }
+    }
+
+    private class MaterialLocations(
+        val adjust: Int,
+        val sharpen: Int,
+        val texel: Int,
+        val maskShape: Int,
+        val maskFeather: Int,
+        val maskAspect: Int,
+        val maskInvert: Int,
+    )
+
+    /** Uploads the 调节/蒙版 uniforms to the program currently in use. */
+    private fun setMaterialUniforms(
+        adjust: ColorAdjust,
+        maskShape: Int,
+        feather: Float,
+        maskAspect: Float,
+        invert: Boolean,
+        texelX: Float,
+        texelY: Float,
+        locations: MaterialLocations,
+    ) {
+        GLES30.glUniform4f(
+            locations.adjust,
+            adjust.brightness / 100f,
+            adjust.contrast / 100f,
+            adjust.saturation / 100f,
+            adjust.warmth / 100f,
+        )
+        // Sharpen is 0..100 in the panel; 0..1 is a useful strength range.
+        GLES30.glUniform1f(locations.sharpen, adjust.sharpen.coerceIn(0, 100) / 100f)
+        GLES30.glUniform2f(locations.texel, texelX, texelY)
+        GLES30.glUniform1i(locations.maskShape, maskShape)
+        GLES30.glUniform1f(locations.maskFeather, feather)
+        GLES30.glUniform1f(locations.maskAspect, maskAspect)
+        GLES30.glUniform1i(locations.maskInvert, if (invert) 1 else 0)
+    }
+
+    // ---- colour buffers ------------------------------------------------------
+
+    private fun ensureTargets(width: Int, height: Int): Boolean {
+        if (accumTarget.width == width && accumTarget.height == height &&
+            accumTarget.texture != 0 && pingTarget.texture != 0 &&
+            layerTarget.texture != 0
+        ) {
+            return true
+        }
+        releaseTargets()
+        return createTarget(accumTarget, width, height) &&
+            createTarget(pingTarget, width, height) &&
+            createTarget(layerTarget, width, height)
+    }
+
+    private fun createTarget(target: ColorTarget, width: Int, height: Int): Boolean {
+        val textures = IntArray(1)
+        GLES30.glGenTextures(1, textures, 0)
+        val texture = textures[0]
+        if (texture == 0) return false
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE,
+        )
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null,
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        val buffers = IntArray(1)
+        GLES30.glGenFramebuffers(1, buffers, 0)
+        val framebuffer = buffers[0]
+        if (framebuffer == 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
+            return false
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, texture, 0,
+        )
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            Log.w(TAG, "colour buffer incomplete: 0x${Integer.toHexString(status)}")
+            GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
+            return false
+        }
+        target.framebuffer = framebuffer
+        target.texture = texture
+        target.width = width
+        target.height = height
+        return true
+    }
+
+    private fun releaseTargets() {
+        listOf(accumTarget, pingTarget, layerTarget).forEach { target ->
+            if (target.framebuffer != 0) {
+                GLES30.glDeleteFramebuffers(1, intArrayOf(target.framebuffer), 0)
+            }
+            if (target.texture != 0) {
+                GLES30.glDeleteTextures(1, intArrayOf(target.texture), 0)
+            }
+            resetTarget(target)
         }
     }
 
@@ -868,24 +1204,56 @@ class GlCompositor(private val output: Surface) {
         display = EGL14.EGL_NO_DISPLAY
         program = 0
         externalProgram = 0
+        compositeProgram = 0
         vao = 0
         vbo = 0
         mvpLocation = -1
         alphaLocation = -1
         textureLocation = -1
         texMatrixLocation = -1
+        adjustLocation = -1
+        sharpenLocation = -1
+        texelLocation = -1
+        maskShapeLocation = -1
+        maskFeatherLocation = -1
+        maskAspectLocation = -1
+        maskInvertLocation = -1
         externalMvpLocation = -1
         externalAlphaLocation = -1
         externalTextureLocation = -1
         externalTexMatrixLocation = -1
+        externalAdjustLocation = -1
+        externalSharpenLocation = -1
+        externalTexelLocation = -1
+        externalMaskShapeLocation = -1
+        externalMaskFeatherLocation = -1
+        externalMaskAspectLocation = -1
+        externalMaskInvertLocation = -1
+        compositeBaseLocation = -1
+        compositeLayerLocation = -1
+        compositeModeLocation = -1
+        compositeMvpLocation = -1
+        compositeTexMatrixLocation = -1
+        resetTarget(accumTarget)
+        resetTarget(pingTarget)
+        resetTarget(layerTarget)
+    }
+
+    private fun resetTarget(target: ColorTarget) {
+        target.framebuffer = 0
+        target.texture = 0
+        target.width = 0
+        target.height = 0
     }
 
     private fun releaseGl() {
         if (display != EGL14.EGL_NO_DISPLAY) {
             if (program != 0) GLES30.glDeleteProgram(program)
             if (externalProgram != 0) GLES30.glDeleteProgram(externalProgram)
+            if (compositeProgram != 0) GLES30.glDeleteProgram(compositeProgram)
             if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             if (vbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+            releaseTargets()
         }
         // The compositor owns these textures; free them with the context. A
         // caller that already released its handle finds the map empty.
@@ -908,6 +1276,13 @@ class GlCompositor(private val output: Surface) {
         alphaLocation = GLES30.glGetUniformLocation(bitmapProgram, "uAlpha")
         textureLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTex")
         texMatrixLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTexMat")
+        adjustLocation = GLES30.glGetUniformLocation(bitmapProgram, "uAdjust")
+        sharpenLocation = GLES30.glGetUniformLocation(bitmapProgram, "uSharpen")
+        texelLocation = GLES30.glGetUniformLocation(bitmapProgram, "uTexel")
+        maskShapeLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskShape")
+        maskFeatherLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskFeather")
+        maskAspectLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskAspect")
+        maskInvertLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskInvert")
 
         val videoProgram = linkProgram(EXTERNAL_FRAGMENT_SHADER)
         if (videoProgram == 0) {
@@ -920,6 +1295,29 @@ class GlCompositor(private val output: Surface) {
         externalAlphaLocation = GLES30.glGetUniformLocation(videoProgram, "uAlpha")
         externalTextureLocation = GLES30.glGetUniformLocation(videoProgram, "uTex")
         externalTexMatrixLocation = GLES30.glGetUniformLocation(videoProgram, "uTexMat")
+        externalAdjustLocation = GLES30.glGetUniformLocation(videoProgram, "uAdjust")
+        externalSharpenLocation = GLES30.glGetUniformLocation(videoProgram, "uSharpen")
+        externalTexelLocation = GLES30.glGetUniformLocation(videoProgram, "uTexel")
+        externalMaskShapeLocation = GLES30.glGetUniformLocation(videoProgram, "uMaskShape")
+        externalMaskFeatherLocation =
+            GLES30.glGetUniformLocation(videoProgram, "uMaskFeather")
+        externalMaskAspectLocation = GLES30.glGetUniformLocation(videoProgram, "uMaskAspect")
+        externalMaskInvertLocation = GLES30.glGetUniformLocation(videoProgram, "uMaskInvert")
+
+        val blendProgram = linkProgram(COMPOSITE_FRAGMENT_SHADER)
+        if (blendProgram == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            GLES30.glDeleteProgram(videoProgram)
+            program = 0
+            externalProgram = 0
+            return false
+        }
+        compositeProgram = blendProgram
+        compositeBaseLocation = GLES30.glGetUniformLocation(blendProgram, "uBase")
+        compositeLayerLocation = GLES30.glGetUniformLocation(blendProgram, "uLayer")
+        compositeModeLocation = GLES30.glGetUniformLocation(blendProgram, "uMode")
+        compositeMvpLocation = GLES30.glGetUniformLocation(blendProgram, "uMvp")
+        compositeTexMatrixLocation = GLES30.glGetUniformLocation(blendProgram, "uTexMat")
 
         val data = floatArrayOf(
             -1f, -1f, 0f, 1f,
@@ -1161,22 +1559,116 @@ class GlCompositor(private val output: Surface) {
             }
         """.trimIndent()
 
+        // Uniform block shared by both layer shaders (issue #71): 调节 and
+        // 蒙版 run in the same pass as the texture fetch. Distances are in
+        // quad space where x is scaled by the layer aspect, so one unit is
+        // one layer height in pixels and feather stays physically square.
+        val MATERIAL = """
+            const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+            uniform vec4 uAdjust;
+            uniform float uSharpen;
+            uniform vec2 uTexel;
+            uniform int uMaskShape;
+            uniform float uMaskFeather;
+            uniform float uMaskAspect;
+            uniform int uMaskInvert;
+
+            vec3 unpremul(vec4 c) {
+                return c.rgb / max(c.a, 0.0001);
+            }
+
+            vec3 applyAdjust(vec3 c) {
+                // Brightness: additive shift.
+                c += uAdjust.x;
+                // Contrast: pivot around mid grey.
+                c = (c - 0.5) * (1.0 + uAdjust.y) + 0.5;
+                // Saturation: interpolate away from luma.
+                float luma = dot(c, LUMA);
+                c = mix(vec3(luma), c, 1.0 + uAdjust.z);
+                // Warmth: positive warms (red up, blue down).
+                c += vec3(uAdjust.w * 0.10, uAdjust.w * 0.02, -uAdjust.w * 0.10);
+                return clamp(c, 0.0, 1.0);
+            }
+
+            float heartField(vec2 h) {
+                float a = h.x * h.x + h.y * h.y - 1.0;
+                return a * a * a - h.x * h.x * h.y * h.y * h.y;
+            }
+
+            float heartDistance(vec2 q) {
+                // Fit the implicit heart into the [-0.5, 0.5] square; the
+                // cusp points down (y is negative at the cusp in GL space).
+                vec2 h = vec2(q.x, -q.y) / 0.42;
+                float eps = 0.01;
+                float f = heartField(h);
+                float gx = heartField(h + vec2(eps, 0.0)) - heartField(h - vec2(eps, 0.0));
+                float gy = heartField(h + vec2(0.0, eps)) - heartField(h - vec2(0.0, eps));
+                float grad = max(length(vec2(gx, gy)) / (2.0 * eps), 0.0001);
+                // Back to quad units (the same space as the other shapes).
+                return (f / grad) * 0.42;
+            }
+
+            float maskAlpha(vec2 uv) {
+                if (uMaskShape == 0) return 1.0;
+                // p has one unit = layer height; q normalises by the shorter
+                // side so every shape is inscribed in the layer, never wider
+                // than the picture it masks.
+                vec2 p = uv - 0.5;
+                p.x *= uMaskAspect;
+                float s = min(1.0, uMaskAspect);
+                vec2 q = p / max(s, 0.0001);
+                float feather = uMaskFeather / max(s, 0.0001);
+                float d;
+                if (uMaskShape == 1) {
+                    // Linear: straight edge across the middle, top half shown.
+                    d = q.y;
+                } else if (uMaskShape == 2) {
+                    // Rectangle: centred box filling the shorter side.
+                    d = max(abs(q.x), abs(q.y)) - 0.5;
+                } else if (uMaskShape == 3) {
+                    // Circle inscribed in the layer.
+                    d = length(q) - 0.5;
+                } else {
+                    // Heart.
+                    d = heartDistance(q);
+                }
+                float a;
+                if (feather <= 0.0001) {
+                    a = d < 0.0 ? 1.0 : 0.0;
+                } else {
+                    a = smoothstep(-feather, feather, d);
+                }
+                if (uMaskInvert == 1) a = 1.0 - a;
+                return a;
+            }
+        """.trimIndent()
+
         val FRAGMENT_SHADER = """
             #version 300 es
             precision mediump float;
             uniform sampler2D uTex;
             uniform float uAlpha;
+            $MATERIAL
             in vec2 vTexCoord;
             out vec4 fragColor;
+            vec3 sharpenColor(sampler2D tex, vec2 uv) {
+                vec3 center = unpremul(texture(tex, uv));
+                vec3 left = unpremul(texture(tex, uv + vec2(-uTexel.x, 0.0)));
+                vec3 right = unpremul(texture(tex, uv + vec2(uTexel.x, 0.0)));
+                vec3 up = unpremul(texture(tex, uv + vec2(0.0, -uTexel.y)));
+                vec3 down = unpremul(texture(tex, uv + vec2(0.0, uTexel.y)));
+                vec3 blur = (left + right + up + down) * 0.25;
+                return center + uSharpen * (center - blur);
+            }
             void main() {
-                // Android bitmaps and SurfaceTexture frames are premultiplied
-                // (colour already scaled by alpha), as is OES video output. So
-                // the layer alpha scales the premultiplied texel directly and
-                // the result stays premultiplied for GL_ONE blending. Scaling
-                // rgb by c.a again would double-premultiply soft edges and
-                // leave a dark halo at partial alpha.
                 vec4 c = texture(uTex, vTexCoord);
-                fragColor = vec4(c.rgb * uAlpha, c.a * uAlpha);
+                vec3 rgb = uSharpen > 0.0
+                    ? sharpenColor(uTex, vTexCoord)
+                    : unpremul(c);
+                rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
+                float a = c.a * uAlpha * maskAlpha(vTexCoord);
+                // Premultiplied output; see the class comment.
+                fragColor = vec4(rgb * a, a);
             }
         """.trimIndent()
 
@@ -1186,13 +1678,102 @@ class GlCompositor(private val output: Surface) {
             precision mediump float;
             uniform samplerExternalOES uTex;
             uniform float uAlpha;
+            $MATERIAL
             in vec2 vTexCoord;
             out vec4 fragColor;
+            vec3 sharpenColorExt(vec2 uv) {
+                vec3 center = unpremul(texture(uTex, uv));
+                vec3 left = unpremul(texture(uTex, uv + vec2(-uTexel.x, 0.0)));
+                vec3 right = unpremul(texture(uTex, uv + vec2(uTexel.x, 0.0)));
+                vec3 up = unpremul(texture(uTex, uv + vec2(0.0, -uTexel.y)));
+                vec3 down = unpremul(texture(uTex, uv + vec2(0.0, uTexel.y)));
+                vec3 blur = (left + right + up + down) * 0.25;
+                return center + uSharpen * (center - blur);
+            }
             void main() {
-                // OES video frames are opaque and premultiplied; see
-                // FRAGMENT_SHADER for why rgb is not scaled by c.a again.
                 vec4 c = texture(uTex, vTexCoord);
-                fragColor = vec4(c.rgb * uAlpha, c.a * uAlpha);
+                vec3 rgb = uSharpen > 0.0
+                    ? sharpenColorExt(vTexCoord)
+                    : unpremul(c);
+                rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
+                float a = c.a * uAlpha * maskAlpha(vTexCoord);
+                fragColor = vec4(rgb * a, a);
+            }
+        """.trimIndent()
+
+        // Blend equations (issue #71). B/S are straight-alpha pixels; the
+        // composite stays premultiplied. See docs/BLEND-MODES.md.
+        val COMPOSITE_FRAGMENT_SHADER = """
+            #version 300 es
+            precision mediump float;
+            uniform sampler2D uBase;
+            uniform sampler2D uLayer;
+            uniform int uMode;
+            uniform mat4 uMvp;
+            uniform mat4 uTexMat;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+
+            vec3 rgb2hsv(vec3 c) {
+                vec4 k = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+                vec4 p = mix(vec4(c.bg, k.wz), vec4(c.gb, k.xy), step(c.b, c.g));
+                vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+                float d = q.x - min(q.w, q.y);
+                float e = 1.0e-10;
+                return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)),
+                    d / (q.x + e), q.x);
+            }
+
+            vec3 hsv2rgb(vec3 c) {
+                vec4 k = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+                vec3 p = abs(fract(c.xxx + k.xyz) * 6.0 - k.www);
+                return c.z * mix(k.xxx, clamp(p - k.xxx, 0.0, 1.0), c.y);
+            }
+
+            vec3 softLight(vec3 b, vec3 s) {
+                vec3 d = mix(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, step(0.25, b));
+                return mix(
+                    b - (1.0 - 2.0 * s) * b * (1.0 - b),
+                    b + (2.0 * s - 1.0) * (d - b),
+                    step(0.5, s)
+                );
+            }
+
+            vec3 blend(vec3 b, vec3 s) {
+                if (uMode == 0) return s;
+                if (uMode == 1) return b * s;
+                if (uMode == 2) return b + s - b * s;
+                if (uMode == 3) return mix(2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s), step(0.5, b));
+                if (uMode == 4) return softLight(b, s);
+                if (uMode == 5) return mix(2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s), step(0.5, s));
+                if (uMode == 6) return max(b, s);
+                if (uMode == 7) return min(b, s);
+                if (uMode == 8) return abs(b - s);
+                if (uMode == 9) return b + s - 2.0 * b * s;
+                if (uMode == 10) {
+                    vec3 hb = rgb2hsv(b);
+                    vec3 hs = rgb2hsv(s);
+                    return hsv2rgb(vec3(hs.x, hb.y, hb.z));
+                }
+                if (uMode == 11) {
+                    vec3 hb = rgb2hsv(b);
+                    vec3 hs = rgb2hsv(s);
+                    return hsv2rgb(vec3(hs.x, hs.y, hb.z));
+                }
+                return s;
+            }
+
+            void main() {
+                vec4 base = texture(uBase, vTexCoord);
+                vec4 src = texture(uLayer, vTexCoord);
+                float ba = clamp(base.a, 0.0, 1.0);
+                float sa = clamp(src.a, 0.0, 1.0);
+                vec3 b = base.rgb / max(base.a, 0.0001);
+                vec3 s = src.rgb / max(src.a, 0.0001);
+                vec3 c = blend(clamp(b, 0.0, 1.0), clamp(s, 0.0, 1.0));
+                float oa = sa + ba * (1.0 - sa);
+                vec3 oc = (1.0 - sa) * base.rgb + sa * (1.0 - ba) * s + sa * ba * c;
+                fragColor = vec4(oc, oa);
             }
         """.trimIndent()
 

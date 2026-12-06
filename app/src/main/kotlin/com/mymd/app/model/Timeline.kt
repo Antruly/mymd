@@ -33,9 +33,9 @@ const val REGULAR_MAX_SPEED = 4f
 const val MAX_FADE_MS = 5_000
 
 /**
- * 调节 panel values (issue #68). Stored on the project and round-tripped, but
- * not rendered yet: the GL compositor applies them in V2-3. Each field is a
- * placeholder in -100..100 where 0 is neutral.
+ * 调节 panel values (issue #68). Rendered by the GL compositor in one
+ * fragment-shader pass for both preview and export (issue #71). Each field is
+ * in -100..100 where 0 is neutral; [sharpen] only uses 0..100 in the panel.
  */
 data class ColorAdjust(
     val brightness: Int = 0,
@@ -180,6 +180,75 @@ data class Track(
 )
 
 /**
+ * The twelve 混合 modes offered by the 混合 panel (issue #71). [shaderId] is
+ * the `uMode` uniform of the compositor's blend shader; the render plan and
+ * both render paths consume the same enum, so preview and export cannot
+ * diverge. The formulas are written out in `docs/BLEND-MODES.md`.
+ */
+enum class BlendMode(val label: String, val shaderId: Int) {
+    NORMAL("正常", 0),
+    MULTIPLY("正片叠底", 1),
+    SCREEN("滤色", 2),
+    OVERLAY("叠加", 3),
+    SOFT_LIGHT("柔光", 4),
+    HARD_LIGHT("强光", 5),
+    LIGHTEN("变亮", 6),
+    DARKEN("变暗", 7),
+    DIFFERENCE("差值", 8),
+    EXCLUSION("排除", 9),
+    HUE("色相", 10),
+    COLOR("颜色", 11),
+    ;
+
+    companion object {
+        /** Enum by stored name; unknown or missing values fall back to 正常. */
+        fun from(name: String?): BlendMode =
+            entries.firstOrNull { it.name == name } ?: NORMAL
+    }
+}
+
+/** One of the four 蒙版 shapes (issue #71). [shaderId] is `uMaskShape`. */
+enum class MaskShape(val label: String, val shaderId: Int) {
+    NONE("无", 0),
+    LINEAR("线性", 1),
+    RECTANGLE("矩形", 2),
+    CIRCLE("圆形", 3),
+    HEART("爱心", 4),
+    ;
+
+    companion object {
+        fun from(name: String?): MaskShape =
+            entries.firstOrNull { it.name == name } ?: NONE
+    }
+}
+
+/**
+ * A per-layer 蒙版 (issue #71). [feather] is 0–100 **pixels of the layer's
+ * destination height**, so the soft edge keeps its physical size whatever the
+ * layer scale. The shape is resolved in the layer's own quad, so a moved,
+ * scaled or rotated layer masks in its own space and preview/export agree by
+ * construction. Animatable later through keyframes; the shader receives the
+ * evaluated values as uniforms.
+ */
+data class MaskSpec(
+    val shape: MaskShape = MaskShape.NONE,
+    val feather: Float = 0f,
+    val invert: Boolean = false,
+) {
+    val isActive: Boolean get() = shape != MaskShape.NONE
+
+    /** Feather clamped to the panel's 0–100 px range. */
+    fun normalized(): MaskSpec = copy(
+        feather = if (feather.isFinite()) feather.coerceIn(0f, MAX_FEATHER_PX) else 0f,
+    )
+
+    companion object {
+        const val MAX_FEATHER_PX = 100f
+        val NONE = MaskSpec()
+    }
+}
+
+/**
  * One clip on a track. For VIDEO clips [inMs]/[outMs] select a range of the
  * source; for TEXT/STICKER clips the source is empty and the clip lasts
  * `outMs - inMs` on the timeline.
@@ -235,6 +304,10 @@ data class Clip(
      * (EDITOR-SPEC §9, issue #16). Null means a hard cut.
      */
     val transitionIn: Transition? = null,
+    /** 混合 mode of this layer against the tracks below it (issue #71). */
+    val blend: BlendMode = BlendMode.NORMAL,
+    /** Per-layer 蒙版; null draws the whole picture (issue #71). */
+    val mask: MaskSpec? = null,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -1295,6 +1368,14 @@ object TimelineJson {
                 put("durationMs", transition.durationMs)
             })
         }
+        if (clip.blend != BlendMode.NORMAL) put("blend", clip.blend.name)
+        clip.mask?.takeIf { it.isActive }?.normalized()?.let { mask ->
+            put("mask", JSONObject().apply {
+                put("shape", mask.shape.name)
+                put("feather", mask.feather.toDouble())
+                put("invert", mask.invert)
+            })
+        }
         if (clip.keyframes.isNotEmpty()) {
             put("keyframes", JSONArray().apply {
                 clip.keyframes.forEach { key ->
@@ -1395,6 +1476,14 @@ object TimelineJson {
                     )
                 }
             }.orEmpty(),
+            blend = BlendMode.from(json.optString("blend")),
+            mask = json.optJSONObject("mask")?.let { mask ->
+                MaskSpec(
+                    shape = MaskShape.from(mask.optString("shape")),
+                    feather = mask.optDouble("feather", 0.0).toFloat(),
+                    invert = mask.optBoolean("invert", false),
+                ).normalized()
+            }?.takeIf { it.isActive },
         )
     }
 }

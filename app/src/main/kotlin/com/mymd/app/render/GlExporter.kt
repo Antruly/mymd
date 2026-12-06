@@ -26,6 +26,7 @@ import com.mymd.app.edit.missedBitrate
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateBps
 import com.mymd.app.edit.withoutMissingSources
+import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Project
 import com.mymd.app.model.effectiveDurationMs
 import java.io.File
@@ -457,11 +458,18 @@ class GlExporter(
                 }
                 Log.w(TAG, "ffmpeg fallback failed: ${fallback.error}")
                 // The compatibility pass owns the output location now: nothing
-                // of the GL attempt is kept for a resume.
+                // of the GL attempt is kept for a resume. A GL-only effect
+                // (调节/混合/蒙版) cannot be reproduced by ffmpeg, so name the
+                // real reason instead of a generic failure (issue #71).
+                val message = if (project.usesGlOnlyEffects()) {
+                    "该设备的 GL 导出失败；调节、混合与蒙版只支持 GL 导出"
+                } else {
+                    fallback.error ?: failureMessage(t)
+                }
                 return TimelineExportResult(
                     false,
                     null,
-                    fallback.error ?: failureMessage(t),
+                    message,
                     failedStage = failedStage,
                 )
             }
@@ -634,12 +642,21 @@ class GlExporter(
     }
 
     /**
-     * Whether [com.mymd.app.edit.TimelineExportPlan] can stand in for the GL
-     * pass. The compatibility graph now overlays every PIP video track on the
-     * base chain in z-order (issue #52), so it is usable for any project. A GL
-     * failure still falls back rather than leaving the user without a file.
+     * Whether the compatibility pipeline can stand in for the GL pass.
+     *
+     * The ffmpeg graph has no 调节, 混合 or 蒙版 stages (issue #71), so a
+     * project that uses any of them must not silently export without the
+     * effect: those exports fail with a clear message instead of producing a
+     * file that disagrees with the preview. Everything else may fall back.
      */
-    private fun canUseCompatibilityExporter(project: Project): Boolean = true
+    private fun canUseCompatibilityExporter(project: Project): Boolean =
+        !project.usesGlOnlyEffects()
+
+    private fun Project.usesGlOnlyEffects(): Boolean =
+        !colorAdjust.isNeutral ||
+            tracks.any { track ->
+                track.clips.any { clip -> clip.blend != BlendMode.NORMAL || clip.mask != null }
+            }
 
     private fun uniqueOutput(
         dir: File,

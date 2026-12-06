@@ -60,6 +60,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Animation
 import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.Style
@@ -180,6 +181,7 @@ import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
+import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EditorTool
@@ -192,6 +194,8 @@ import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.MAX_TEXT_ANIM_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_CLIP_SPEED
+import com.mymd.app.model.MaskShape
+import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
 import com.mymd.app.model.MIN_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MAX_CURVE_SPEED
@@ -302,6 +306,8 @@ internal enum class EditorPanelKind(val title: String) {
     TEXT("文字"),
     STICKER("贴纸"),
     ADJUST("调节"),
+    BLEND("混合"),
+    MASK("蒙版"),
     AUDIO("音频"),
     RATIO("比例"),
     ANIMATION("动画"),
@@ -1453,6 +1459,21 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         project = base.copy(colorAdjust = next.normalized())
     }
 
+    /** 混合 mode of the selected clip (issue #71), one undoable step. */
+    fun setClipBlend(clip: Clip, mode: BlendMode) {
+        if (clip.blend == mode) return
+        commitEdit { p -> p.updateClip(clip.id) { it.copy(blend = mode) } }
+    }
+
+    /** Live 蒙版 edit while the feather slider is dragged (issue #71). */
+    fun setClipMaskLive(clip: Clip, mask: MaskSpec?) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        val value = mask?.normalized()?.takeIf { it.isActive }
+        project = base.updateClip(clip.id) { it.copy(mask = value) }
+        refreshPlayback()
+    }
+
     /** A live inspector edit that [beginEdit]/[finishEdit] wrap into one step. */
     fun applyClipLive(updated: Clip) {
         val base = project ?: return
@@ -2096,6 +2117,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     active = { tool ->
                         when (tool) {
                             EditorTool.ADJUST -> panelKind == EditorPanelKind.ADJUST
+                            EditorTool.BLEND -> panelKind == EditorPanelKind.BLEND
+                            EditorTool.MASK -> panelKind == EditorPanelKind.MASK
                             EditorTool.RATIO -> panelKind == EditorPanelKind.RATIO
                             EditorTool.AUDIO -> panelKind == EditorPanelKind.AUDIO
                             EditorTool.STYLE -> clipPanelOpen(kind, panelKind) &&
@@ -2132,6 +2155,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 addSheet = true
                             }
                             EditorTool.ADJUST -> openPanel(EditorPanelKind.ADJUST)
+                            EditorTool.BLEND -> openPanel(EditorPanelKind.BLEND)
+                            EditorTool.MASK -> openPanel(EditorPanelKind.MASK)
                             EditorTool.RATIO -> openPanel(EditorPanelKind.RATIO)
                             EditorTool.EXPORT -> openExportSheet()
 
@@ -2768,6 +2793,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     EditorPanelKind.ANIMATION -> "关键帧与动画"
                     EditorPanelKind.AUDIO -> "音量、淡入淡出与分离"
                     EditorPanelKind.ADJUST -> "亮度 · 对比 · 饱和 · 色温 · 锐化"
+                    EditorPanelKind.BLEND -> "当前片段的混合模式"
+                    EditorPanelKind.MASK -> "线性 · 矩形 · 圆形 · 爱心"
                     EditorPanelKind.RATIO -> "工程画面比例"
                 },
                 fraction = panelFraction,
@@ -2939,6 +2966,39 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             showToast("已重置调节")
                         },
                     )
+
+                    EditorPanelKind.BLEND -> {
+                        val target = clip
+                        if (target == null) {
+                            PanelHint("选择一个视频或贴纸片段")
+                        } else {
+                            BlendPanel(
+                                current = target.blend,
+                                onPick = { mode -> setClipBlend(target, mode) },
+                            )
+                        }
+                    }
+
+                    EditorPanelKind.MASK -> {
+                        val target = clip
+                        if (target == null) {
+                            PanelHint("选择一个片段")
+                        } else {
+                            MaskPanel(
+                                mask = target.mask,
+                                onShapeChange = { shape ->
+                                    val next = (target.mask ?: MaskSpec())
+                                        .copy(shape = shape)
+                                        .normalized()
+                                        .takeIf { it.isActive }
+                                    commitEdit { p -> p.updateClip(target.id) { it.copy(mask = next) } }
+                                },
+                                onLiveChange = { next -> setClipMaskLive(target, next) },
+                                onEditStart = { beginEdit() },
+                                onEditEnd = { finishEdit() },
+                            )
+                        }
+                    }
 
                     EditorPanelKind.RATIO -> {
                         val proj = current
@@ -3529,6 +3589,8 @@ private fun toolIcon(tool: EditorTool, filled: Boolean = false): ImageVector = w
     }
     EditorTool.PIP -> Icons.Outlined.PictureInPictureAlt
     EditorTool.ADJUST -> Icons.Outlined.Tune
+    EditorTool.BLEND -> Icons.Outlined.Tune
+    EditorTool.MASK -> Icons.Outlined.CropSquare
     EditorTool.RATIO -> Icons.Outlined.AspectRatio
     EditorTool.EXPORT -> if (filled) Icons.Filled.IosShare else Icons.Outlined.IosShare
     EditorTool.SPLIT -> if (filled) Icons.Filled.ContentCut else Icons.Outlined.ContentCut
@@ -6195,8 +6257,9 @@ private fun PanelSlider(
 }
 
 /**
- * 调节 panel (issue #68): placeholder values stored on the project. They
- * round-trip through project.json but are not rendered until V2-3.
+ * 调节 panel (issue #68/#71): five sliders applied by the GL compositor in the
+ * same pass as the mask, so the preview and the export share one
+ * implementation. Values live on the project and round-trip through JSON.
  */
 @Composable
 private fun ColorAdjustPanel(
@@ -6208,7 +6271,7 @@ private fun ColorAdjustPanel(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-            text = "数值会保存到工程；画面渲染在 V2-3 接入。",
+            text = "预览与导出使用同一段 GL 着色器，所见即所得。",
             style = MaterialTheme.typography.labelSmall,
             color = Palette.Muted,
         )
@@ -6271,6 +6334,137 @@ private fun ColorAdjustPanel(
                 text = if (adjust.isNeutral) "当前无调节" else "已应用调节",
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.Muted,
+            )
+        }
+    }
+}
+
+/**
+ * 混合 panel (issue #71): the twelve CapCut modes in a 3 × 4 grid. The mode is
+ * stored on the clip and composited by the GL shader for preview and export.
+ */
+@Composable
+private fun BlendPanel(
+    current: BlendMode,
+    onPick: (BlendMode) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "混合模式作用于当前片段与其下方轨道的画面。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        BlendMode.entries.chunked(3).forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                row.forEach { mode ->
+                    Box(modifier = Modifier.weight(1f)) {
+                        BlendCell(
+                            mode = mode,
+                            active = mode == current,
+                            onClick = { onPick(mode) },
+                        )
+                    }
+                }
+                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+        Text(
+            text = "当前：${current.label}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+    }
+}
+
+@Composable
+private fun BlendCell(mode: BlendMode, active: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(Radii.controlShape)
+            .background(if (active) Palette.Accent.copy(alpha = 0.18f) else Palette.SurfaceHi)
+            // 2 dp outline on the active cell, not colour alone (SPEC §16).
+            .border(
+                width = if (active) 2.dp else 1.dp,
+                color = if (active) Palette.Accent else Palette.Line,
+                shape = Radii.controlShape,
+            )
+            .clickable(onClickLabel = mode.label, onClick = onClick)
+            .a11yButton(mode.label, selected = active, onTap = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = mode.label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) Palette.Accent else Palette.Ink,
+        )
+    }
+}
+
+/**
+ * 蒙版 panel (issue #71): four shapes, feather 0–100 px and invert. The mask
+ * is per clip and resolved in the layer's own quad by the GL shader, so the
+ * preview and the export mask identically.
+ */
+@Composable
+private fun MaskPanel(
+    mask: MaskSpec?,
+    onShapeChange: (MaskShape) -> Unit,
+    onLiveChange: (MaskSpec) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    val current = mask ?: MaskSpec()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "蒙版随片段一起移动、缩放和旋转。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MaskShape.entries.filter { it != MaskShape.NONE }.forEach { shape ->
+                TimeChip(
+                    label = shape.label,
+                    active = current.shape == shape,
+                    onClick = { onShapeChange(shape) },
+                )
+            }
+            TimeChip(
+                label = "无",
+                active = current.shape == MaskShape.NONE,
+                onClick = { onShapeChange(MaskShape.NONE) },
+            )
+        }
+        PanelSlider(
+            label = "羽化",
+            valueText = "${current.feather.roundToInt()} px",
+            value = current.feather,
+            range = 0f..MaskSpec.MAX_FEATHER_PX,
+            onValueChange = { onLiveChange(current.copy(feather = it)) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TimeChip(
+                label = if (current.invert) "反选 开" else "反选 关",
+                active = current.invert,
+                onClick = { onLiveChange(current.copy(invert = !current.invert)) },
+            )
+            Text(
+                text = if (current.isActive) "已应用蒙版" else "当前无蒙版",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(start = 8.dp),
             )
         }
     }

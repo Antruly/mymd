@@ -1,6 +1,10 @@
 package com.mymd.app.render
 
+import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
+import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.MaskShape
+import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
@@ -151,5 +155,49 @@ class RenderPlanTest {
         )
         val plan = RenderPlanBuilder.from(project, atMs = 250L)
         assertEquals(plan.composeAt(250L), plan.composeAt(250L))
+    }
+
+    @Test
+    fun clipBlendAndMaskReachTheDrawOp() {
+        val masked = clip("a").copy(
+            blend = BlendMode.SOFT_LIGHT,
+            mask = MaskSpec(MaskShape.HEART, feather = 40f, invert = true),
+        )
+        val op = RenderPlanBuilder.from(project(videoTrack("v", masked)), atMs = 100L)
+            .composeAt(100L)
+            .single()
+        assertEquals(BlendMode.SOFT_LIGHT, op.blend)
+        assertEquals(MaskShape.HEART, op.mask?.shape)
+        assertEquals(40f, op.mask?.feather ?: -1f, 0.001f)
+        assertTrue(op.mask?.invert == true)
+    }
+
+    @Test
+    fun projectAdjustIsAppliedToVideoLayersOnly() {
+        val graded = Project(
+            id = "p",
+            name = "p",
+            createdAt = 0L,
+            updatedAt = 0L,
+            tracks = listOf(
+                videoTrack("v", clip("a")),
+                textTrack("t", clip("t1", text = TextOverlay("标题"))),
+            ),
+            colorAdjust = ColorAdjust(brightness = 20, warmth = -10),
+        )
+        val ops = RenderPlanBuilder.from(graded, atMs = 100L).composeAt(100L)
+        assertEquals(ColorAdjust(brightness = 20, warmth = -10), ops[0].adjustments)
+        // Overlays rasterise themselves, so the project grade stays off them.
+        assertEquals(null, ops[1].adjustments)
+    }
+
+    @Test
+    fun neutralAdjustAndNoMaskStayNull() {
+        val op = RenderPlanBuilder.from(project(videoTrack("v", clip("a"))), atMs = 100L)
+            .composeAt(100L)
+            .single()
+        assertEquals(null, op.adjustments)
+        assertEquals(null, op.mask)
+        assertEquals(BlendMode.NORMAL, op.blend)
     }
 }

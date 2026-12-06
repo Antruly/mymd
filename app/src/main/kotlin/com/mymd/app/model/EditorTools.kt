@@ -18,6 +18,8 @@ enum class EditorTool(val label: String) {
     STICKER("贴纸"),
     PIP("画中画"),
     ADJUST("调节"),
+    BLEND("混合"),
+    MASK("蒙版"),
     RATIO("比例"),
     EXPORT("导出"),
 
@@ -71,6 +73,8 @@ object EditorToolRows {
             EditorTool.STICKER,
             EditorTool.PIP,
             EditorTool.ADJUST,
+            EditorTool.BLEND,
+            EditorTool.MASK,
             EditorTool.RATIO,
             EditorTool.EXPORT,
         )

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Storage
@@ -229,6 +230,13 @@ fun SettingsScreen(
                         clipboard.setPrimaryClip(ClipData.newPlainText("path", path))
                         scope.launch { snackbarHostState.showSnackbar("已复制") }
                     },
+                )
+                // Cache sizes and explicit cleanup (issue #74).
+                SettingRow(
+                    icon = Icons.Filled.CleaningServices,
+                    title = "存储空间",
+                    value = "缓存占用、分类清理 · 不影响草稿",
+                    onClick = { state.go(Screen.Storage) },
                 )
                 // Full plaintext library (issue #50).
                 SettingRow(

@@ -39,6 +39,7 @@ import com.mymd.app.ui.PhotoViewer
 import com.mymd.app.ui.PlayerScreen
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.SettingsScreen
+import com.mymd.app.ui.StorageScreen
 import com.mymd.app.ui.TrimScreen
 import com.mymd.app.ui.VaultEditScreen
 import com.mymd.app.ui.VaultMediaScreen
@@ -145,6 +146,7 @@ class MainActivity : FragmentActivity() {
                                 onThemeChange = { themeMode = it },
                             )
                             Screen.FileManager -> FileManagerScreen(repository)
+                            Screen.Storage -> StorageScreen()
                             Screen.MediaTrash -> MediaTrashScreen(repository)
                             Screen.About -> AboutScreen()
                             Screen.DebugRender -> com.mymd.app.ui.DebugRenderScreen()

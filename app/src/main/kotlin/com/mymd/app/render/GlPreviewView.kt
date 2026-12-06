@@ -250,6 +250,8 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private var framesInWindow = 0
     private var fpsWindowStartNs = 0L
+    /** Frames coalesced because the playhead advanced more than one project frame. */
+    private var coalescedFrames = 0L
     /** Missed display callbacks while playing (issue #22 measurement). */
     private var droppedFrames = 0L
     private var lastVsyncNs = 0L
@@ -280,7 +282,12 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     // ---- surface lifecycle ---------------------------------------------------
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        val compositor = GlCompositor(holder.surface)
+        // Direct mode (issue #85): the Choreographer callback below draws and
+        // swaps straight into this surface, without the compositor's handler
+        // thread and latch round-trip. If the surface is not usable the frame
+        // is skipped exactly like the queued path skipped it when EGL could
+        // not be created; the next display tick retries.
+        val compositor = GlCompositor(holder.surface, direct = true)
         this.compositor = compositor
         compositor.setGeometryListener(::deliverGeometry)
         project?.let { compositor.setContentSize(it.width, it.height) }
@@ -459,6 +466,15 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val scrubbing = !playing && ms != previous
         val backwards = previous != Long.MIN_VALUE && ms < previous - SEEK_BACKWARD_MS
         val forwards = previous != Long.MIN_VALUE && ms > previous + SEEK_FORWARD_JUMP_MS
+        // Only the newest position is drawn (issue #85). While playing, a step
+        // larger than one project frame means the renderer is more than a frame
+        // behind and the in-between pictures were coalesced away; count them
+        // for the debug log rather than queueing stale frames.
+        if (playing && !first) {
+            val projectFrameMs = (1_000L / project.fps.coerceAtLeast(1)).coerceAtLeast(1L)
+            val steps = (ms - previous) / projectFrameMs
+            if (steps > 1L) coalescedFrames += steps - 1L
+        }
         if (!first && (scrubbing || backwards || forwards)) {
             // The clock is authoritative: flush every decoder to the clip's
             // source position rather than decoding through a long jump. The
@@ -928,7 +944,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         onFps?.invoke(fps)
         onDroppedFrames?.invoke(droppedFrames)
         if (BuildConfig.DEBUG) {
-            Log.i(TAG, "preview fps=$fps dropped=$droppedFrames")
+            Log.i(TAG, "preview fps=$fps dropped=$droppedFrames coalesced=$coalescedFrames")
         }
         fpsHistory.addLast(fps)
         while (fpsHistory.size > FPS_WINDOW_S) fpsHistory.removeFirst()

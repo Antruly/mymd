@@ -153,21 +153,76 @@ object GlViewport {
         panX: Float = 0f,
         panY: Float = 0f,
     ): PictureViewport {
-        val base = pictureRect(viewportWidth, viewportHeight, contentWidth, contentHeight)
-        if (base.isEmpty) return base
-        val z = zoom.takeIf { it.isFinite() }?.coerceIn(1f, 3f) ?: 1f
-        if (z == 1f) return base
-        val clamped = clampPreviewPan(panX, panY, z, base, viewportWidth, viewportHeight)
-        val width = base.width * z
-        val height = base.height * z
-        val centreX = viewportWidth / 2f + clamped.first * viewportWidth
-        val centreY = viewportHeight / 2f + clamped.second * viewportHeight
-        return PictureViewport(
-            left = centreX - width / 2f,
-            top = centreY - height / 2f,
-            width = width,
-            height = height,
+        val out = FloatArray(4)
+        writePreviewPictureRect(
+            out, viewportWidth, viewportHeight, contentWidth, contentHeight,
+            zoom, panX, panY,
         )
+        val empty = out[2] <= 0f || out[3] <= 0f
+        return if (empty) PictureViewport.EMPTY
+        else PictureViewport(out[0], out[1], out[2], out[3])
+    }
+
+    /**
+     * [previewPictureRect] written into [out] as `left, top, width, height`
+     * without allocating (issue #85). The compositor calls this every frame;
+     * the allocating overload is implemented through it so both cannot drift.
+     * [out] must hold at least four floats.
+     */
+    fun writePreviewPictureRect(
+        out: FloatArray,
+        viewportWidth: Int,
+        viewportHeight: Int,
+        contentWidth: Int,
+        contentHeight: Int,
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+    ) {
+        // The base fit is computed inline (PictureViewport.fit allocates, and
+        // this runs every frame); the formula matches it exactly.
+        if (viewportWidth <= 0 || viewportHeight <= 0) {
+            out[0] = 0f; out[1] = 0f; out[2] = 0f; out[3] = 0f
+            return
+        }
+        val cw = if (contentWidth > 0) contentWidth else viewportWidth
+        val ch = if (contentHeight > 0) contentHeight else viewportHeight
+        val contentAspect = cw.toFloat() / ch
+        val viewportAspect = viewportWidth.toFloat() / viewportHeight
+        val baseWidth: Float
+        val baseHeight: Float
+        if (contentAspect >= viewportAspect) {
+            baseWidth = viewportWidth.toFloat()
+            baseHeight = viewportWidth / contentAspect
+        } else {
+            baseWidth = viewportHeight * contentAspect
+            baseHeight = viewportHeight.toFloat()
+        }
+        val baseLeft = (viewportWidth - baseWidth) / 2f
+        val baseTop = (viewportHeight - baseHeight) / 2f
+        // No takeIf here: it would box the Float on a per-frame path.
+        val z = if (zoom.isFinite()) zoom.coerceIn(1f, 3f) else 1f
+        if (z == 1f) {
+            out[0] = baseLeft; out[1] = baseTop
+            out[2] = baseWidth; out[3] = baseHeight
+            return
+        }
+        // Same rule as clampPreviewPan, inlined: this path runs every frame and
+        // must not allocate (clampPreviewPan returns a Pair).
+        val maxX = ((baseWidth * z - viewportWidth) / 2f)
+            .coerceAtLeast(0f) / viewportWidth.coerceAtLeast(1)
+        val maxY = ((baseHeight * z - viewportHeight) / 2f)
+            .coerceAtLeast(0f) / viewportHeight.coerceAtLeast(1)
+        val clampedPanX = panX.coerceIn(-maxX, maxX)
+        val clampedPanY = panY.coerceIn(-maxY, maxY)
+        val width = baseWidth * z
+        val height = baseHeight * z
+        val centreX = viewportWidth / 2f + clampedPanX * viewportWidth
+        val centreY = viewportHeight / 2f + clampedPanY * viewportHeight
+        out[0] = centreX - width / 2f
+        out[1] = centreY - height / 2f
+        out[2] = width
+        out[3] = height
     }
 
     /**

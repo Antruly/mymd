@@ -273,7 +273,9 @@ private class KotlinHarness(private val width: Int, private val height: Int) {
     private val reader = ImageReader.newInstance(
         width, height, PixelFormat.RGBA_8888, 2,
     )
-    private val compositor = GlCompositor(reader.surface)
+    // Issue #85: measure the production preview shape (direct, no handler
+    // round-trip) rather than the old queued submit.
+    private val compositor = GlCompositor(reader.surface, direct = true)
 
     init {
         compositor.start(width, height)
@@ -302,7 +304,9 @@ private class KotlinHarness(private val width: Int, private val height: Int) {
         ops: List<DrawOp>,
         textures: Map<String, DrawTexture>,
     ): Bitmap? {
-        compositor.drawOpsSync(ops, width, height, textures, 0L)
+        // The pixels are read back on the CPU, so this is the one place a
+        // glFinish is correct (issue #85).
+        compositor.drawOpsSync(ops, width, height, textures, 0L, readback = true)
         val image = acquireImage() ?: return null
         return try {
             imageToBitmap(image)

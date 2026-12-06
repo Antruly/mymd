@@ -16,6 +16,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import com.mymd.app.BuildConfig
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectKind
@@ -92,8 +93,16 @@ data class GlLayer(
 }
 
 /**
- * Minimal EGL14 / GLES3 compositor. All GL work happens on a private
- * [HandlerThread]; every public method may be called from any thread.
+ * Minimal EGL14 / GLES3 compositor.
+ *
+ * By default all GL work happens on a private [HandlerThread] and every public
+ * method may be called from any thread. A compositor created with
+ * `direct = true` (issue #85) instead renders on the calling thread, straight
+ * into [output]: the preview's Choreographer callback calls
+ * [drawOps]/[drawFrame] and the frame is swapped before the call returns, so
+ * there is no submit → handler → latch round-trip. The direct path still
+ * serialises every GL call on one lock and keeps the EGL context current on
+ * whichever thread is drawing.
  *
  * The caller owns [output] and must not release it while the compositor is
  * running. A renderer is bound to one [Surface]: when the `SurfaceView`
@@ -112,8 +121,21 @@ data class GlLayer(
  * Video decoding feeds [ExternalTexture]s: a [SurfaceTexture] attached to an
  * OES texture in this context. Those are likewise detached and re-attached
  * across context loss, so a [TrackDecoder]'s output surface keeps working.
+ *
+ * The draw loop itself is allocation-free (issue #85): matrices are composed
+ * into reused buffers and the quad is a static VBO/VAO. `glFinish` is never
+ * issued here; the only waits are [finishGpu] before a CPU read-back and the
+ * debug harness hook [setDebugGpuFinishSync].
  */
-class GlCompositor(private val output: Surface) {
+class GlCompositor(
+    private val output: Surface,
+    /**
+     * Render on the calling thread instead of a private `HandlerThread`
+     * (issue #85). Only for a single producer that already runs at display
+     * refresh (the editor preview); exports keep the queued, ordered path.
+     */
+    private val direct: Boolean = false,
+) {
 
     /** A video texture fed by a decoder; release it with [releaseExternalTexture]. */
     class ExternalTexture internal constructor(
@@ -137,18 +159,40 @@ class GlCompositor(private val output: Surface) {
         val presentationTimeNs: Long? = null,
         /** Effect / 滤镜 passes in draw order (issue #84). */
         val effects: List<EffectSpec> = emptyList(),
+        /** Shallow copy made at submission; direct mode renders it in place. */
+        val snapshot: Boolean = true,
     )
 
-    private val thread = HandlerThread("GlCompositor").apply { start() }
-    private val handler = Handler(thread.looper)
+    /** Serialises GL calls in direct mode; the worker thread is single-threaded anyway. */
+    private val glLock = Any()
+    /** Thread whose EGL context is current; guarded by [glLock]. */
+    private var glThread: Thread? = null
+
+    /** Created only when the queued (non-direct) path is used. */
+    @Volatile private var workerThread: HandlerThread? = null
+    @Volatile private var workerHandler: Handler? = null
 
     private val stopped = AtomicBoolean(false)
     /** Issue #76 harness only; see [setDebugGpuFinishSync]. */
     private val awaitGpuOnReturn = AtomicBoolean(false)
     private val frameQueued = AtomicBoolean(false)
     private val pendingFrame = AtomicReference<FrameRequest?>(null)
+    /** Frames replaced in [pendingFrame] before the render thread took them. */
+    private var droppedFrames = 0L
 
     // ---- render-thread state -------------------------------------------------
+
+    /**
+     * Reused per-frame scratch (issue #85). The draw loop must not allocate:
+     * these hold the projection, per-layer MVP and SurfaceTexture matrices, and
+     * the effect list and z-sorted layers for the multi-pass paths.
+     */
+    private val projectionScratch = FloatArray(16)
+    private val mvpScratch = FloatArray(16)
+    private val texMatrixScratch = FloatArray(16)
+    private val pictureScratch = FloatArray(4)
+    private val activeEffects = ArrayList<EffectSpec>(4)
+    private val sortedLayers = ArrayList<GlLayer>(8)
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -250,6 +294,14 @@ class GlCompositor(private val output: Surface) {
 
     /** Video textures by handle; their GL names are context-local. */
     private val externalTextures = LinkedHashMap<Int, ExternalEntry>()
+    /**
+     * Snapshot of [externalTextures] values for the per-frame
+     * `updateTexImage` loop; iterating the map directly allocates an iterator
+     * every frame (issue #85). Rebuilt only when [externalEntriesDirty] is set
+     * by an add/remove, never in the steady state.
+     */
+    private val externalEntries = ArrayList<ExternalEntry>(8)
+    private var externalEntriesDirty = true
     private var nextExternalHandle = 1
 
     // -------------------------------------------------------------------------
@@ -264,9 +316,7 @@ class GlCompositor(private val output: Surface) {
      */
     fun start(width: Int, height: Int) {
         if (stopped.get()) return
-        handler.post {
-            if (stopped.get()) return@post
-            if (!ensureEgl()) return@post
+        callGl {
             val nextWidth = if (width > 0) width else querySurfaceWidth()
             val nextHeight = if (height > 0) height else querySurfaceHeight()
             applyViewport(nextWidth, nextHeight)
@@ -281,8 +331,7 @@ class GlCompositor(private val output: Surface) {
      */
     fun setContentSize(width: Int, height: Int) {
         if (stopped.get()) return
-        handler.post {
-            if (stopped.get()) return@post
+        callGl {
             if (width > 0 && height > 0) {
                 contentWidth = width
                 contentHeight = height
@@ -302,14 +351,15 @@ class GlCompositor(private val output: Surface) {
      */
     fun setPreviewTransform(zoom: Float, panX: Float, panY: Float) {
         if (stopped.get()) return
-        handler.post {
-            if (stopped.get()) return@post
-            val z = zoom.takeIf { it.isFinite() }?.coerceIn(1f, PREVIEW_MAX_ZOOM) ?: 1f
-            if (z == previewZoom && panX == previewPanX && panY == previewPanY) return@post
-            previewZoom = z
-            previewPanX = panX
-            previewPanY = panY
-            publishPictureRect()
+        callGl {
+            // No takeIf here: it boxes the nullable Float on a per-frame path.
+        val z = if (zoom.isFinite()) zoom.coerceIn(1f, PREVIEW_MAX_ZOOM) else 1f
+            if (z != previewZoom || panX != previewPanX || panY != previewPanY) {
+                previewZoom = z
+                previewPanX = panX
+                previewPanY = panY
+                publishPictureRect()
+            }
         }
     }
 
@@ -341,9 +391,7 @@ class GlCompositor(private val output: Surface) {
     fun setGeometryListener(listener: ((GlGeometry) -> Unit)?) {
         geometryListener.set(listener)
         if (listener == null) return
-        handler.post {
-            publishedGeometry.get()?.let(listener)
-        }
+        callGl { publishedGeometry.get()?.let(listener) }
     }
 
     /** Recomputes and publishes the geometry after a size change. */
@@ -373,19 +421,27 @@ class GlCompositor(private val output: Surface) {
      * bars around it. Layers are authored in the project frame; the frame is
      * fitted into the viewport (no stretch), leaving black bars. The half-pixel
      * correction keeps a layer centred on NDC 0 on a pixel centre.
+     *
+     * Writes into [projectionScratch] and returns the same buffer; the caller
+     * uploads or multiplies it before the next call. No allocation (issue #85).
      */
     private fun contentProjection(): FloatArray {
+        val out = projectionScratch
         val vw = viewportWidth
         val vh = viewportHeight
         val cw = if (contentWidth > 0) contentWidth else vw
         val ch = if (contentHeight > 0) contentHeight else vh
-        if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return GlMatrix.identity()
+        if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) {
+            IDENTITY.copyInto(out, 0)
+            return out
+        }
         // One source of truth with the overlay layer (issue #49): the fit is
         // GlViewport's, so the published picture rect and the projected quad
         // cannot diverge. The preview zoom/pan (issue #69) scales and shifts
-        // that same rect; export never sets it.
-        val fit = GlViewport.pictureRect(vw, vh, cw, ch)
-        val picture = GlViewport.previewPictureRect(
+        // that same rect; export never sets it. The write-into overload keeps
+        // this allocation-free.
+        GlViewport.writePreviewPictureRect(
+            pictureScratch,
             vw,
             vh,
             cw,
@@ -394,10 +450,14 @@ class GlCompositor(private val output: Surface) {
             previewPanX,
             previewPanY,
         )
-        val fitX = picture.width / vw
-        val fitY = picture.height / vh
-        val centreShiftX = (picture.left + picture.width / 2f - vw / 2f) * 2f / vw
-        val centreShiftY = (picture.top + picture.height / 2f - vh / 2f) * 2f / vh
+        val left = pictureScratch[0]
+        val top = pictureScratch[1]
+        val width = pictureScratch[2]
+        val height = pictureScratch[3]
+        val fitX = width / vw
+        val fitY = height / vh
+        val centreShiftX = (left + width / 2f - vw / 2f) * 2f / vw
+        val centreShiftY = (top + height / 2f - vh / 2f) * 2f / vh
         // The content rectangle is centred on the viewport. Nudge it (and every
         // layer with it) by the sub-pixel amount that puts the centre on a
         // pixel centre, not a pixel boundary: without this a layer centred at
@@ -405,12 +465,14 @@ class GlCompositor(private val output: Surface) {
         // of a pixel in slow motion.
         val shiftX = 2f * halfPixelDelta(vw / 2f) / vw
         val shiftY = 2f * halfPixelDelta(vh / 2f) / vh
-        return floatArrayOf(
-            fitX, 0f, 0f, 0f,
-            0f, fitY, 0f, 0f,
-            0f, 0f, 1f, 0f,
-            shiftX + centreShiftX, shiftY + centreShiftY, 0f, 1f,
-        )
+        java.util.Arrays.fill(out, 0f)
+        out[0] = fitX
+        out[5] = fitY
+        out[10] = 1f
+        out[12] = shiftX + centreShiftX
+        out[13] = shiftY + centreShiftY
+        out[15] = 1f
+        return out
     }
 
     /** Distance to the nearest pixel centre (pixel centres sit at `k + 0.5`). */
@@ -433,12 +495,12 @@ class GlCompositor(private val output: Surface) {
         textures: Map<String, DrawTexture>,
         timeMs: Long,
         effects: List<EffectSpec> = emptyList(),
-    ) {
+    ): Boolean {
         val layers = ops.mapNotNull { op ->
             val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
-        drawFrame(layers, timeMs, effects)
+        return drawFrame(layers, timeMs, effects)
     }
 
     /**
@@ -450,28 +512,79 @@ class GlCompositor(private val output: Surface) {
         if (luts.isEmpty()) return
         lutQueue = luts
         if (stopped.get()) return
-        handler.post { ensureEgl() }
+        callGl { true }
     }
 
     /**
-     * Submits a frame. The request is coalesced: if frames are produced faster
-     * than they render, only the latest one is drawn. [timeMs] is reserved for
+     * Submits a frame. In queued mode the request is coalesced: if frames are
+     * produced faster than they render, only the latest one is drawn and the
+     * replaced ones are counted (issue #85). In [direct] mode the frame is
+     * drawn and swapped before this returns, so the layer list is not copied
+     * and must not be mutated until the call returns. [timeMs] is reserved for
      * time-dependent layer animation.
+     *
+     * Returns false only when the surface could not take the frame (for
+     * example it is being destroyed); callers keep showing the previous frame.
      */
-    fun drawFrame(layers: List<GlLayer>, timeMs: Long, effects: List<EffectSpec> = emptyList()) {
-        if (stopped.get()) return
+    fun drawFrame(layers: List<GlLayer>, timeMs: Long, effects: List<EffectSpec> = emptyList()): Boolean {
+        if (stopped.get()) return false
+        if (direct) {
+            return renderInline(layers, timeMs, null, effects)
+        }
         // Copy matrices now: callers are free to mutate or reuse their arrays,
         // and sort once here so the render thread only walks a stable list.
-        val snapshot = snapshot(layers)
-        pendingFrame.set(FrameRequest(snapshot, timeMs, effects = effects.sortedBy { it.z }))
+        enqueue(FrameRequest(snapshot(layers), timeMs, effects = orderedEffects(effects)))
+        return true
+    }
+
+    /** Sorts effect passes only when the caller gave more than one. */
+    private fun orderedEffects(effects: List<EffectSpec>): List<EffectSpec> =
+        if (effects.size < 2) effects else effects.sortedBy { it.z }
+
+    /**
+     * Renders one frame on the calling thread and swaps it before returning
+     * (issue #85). Used by the display-driven preview, where a handler
+     * round-trip per frame bought nothing. [debugFinish] keeps the #76 timing
+     * harness's "submit + GPU done" contract.
+     */
+    private fun renderInline(
+        layers: List<GlLayer>,
+        timeMs: Long,
+        presentationTimeNs: Long?,
+        effects: List<EffectSpec>,
+        readback: Boolean = false,
+    ): Boolean {
+        synchronized(glLock) {
+            if (stopped.get() || !bindGlThread()) return false
+            render(FrameRequest(layers, timeMs, presentationTimeNs, orderedEffects(effects), snapshot = false))
+            if (readback || awaitGpuOnReturn.get()) GLES30.glFinish()
+            return true
+        }
+    }
+
+    /**
+     * Queues a frame on the private handler thread. A frame still waiting is
+     * replaced and counted, so a slow renderer never builds a backlog.
+     */
+    private fun enqueue(frame: FrameRequest) {
+        val previous = pendingFrame.getAndSet(frame)
+        if (previous != null) {
+            droppedFrames++
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "frame coalesced, dropped=$droppedFrames")
+            }
+        }
         if (frameQueued.compareAndSet(false, true)) {
-            val posted = handler.post(renderRunnable)
+            val posted = glHandler().post(renderRunnable)
             if (!posted) {
                 frameQueued.set(false)
                 stopped.set(true)
             }
         }
     }
+
+    /** Frames replaced before rendering in queued mode (issue #85 metric). */
+    fun droppedFrameCount(): Long = droppedFrames
 
     /**
      * Draws [layers] and swaps the buffer before returning (issue #12b).
@@ -488,9 +601,16 @@ class GlCompositor(private val output: Surface) {
         timeMs: Long,
         presentationTimeNs: Long? = null,
         effects: List<EffectSpec> = emptyList(),
+        /** True when the caller reads the pixels back and needs the GPU done. */
+        readback: Boolean = false,
     ): Boolean {
         if (stopped.get()) return false
-        if (Looper.myLooper() == thread.looper) {
+        if (direct) {
+            // The caller is already on the render thread: draw in place, no
+            // snapshot, no latch.
+            return renderInline(layers, timeMs, presentationTimeNs, effects, readback)
+        }
+        if (Looper.myLooper() === workerThread?.looper) {
             // Never deadlock a GL callback; the capture/export loops run on
             // their own thread, so this path is only a defensive fallback.
             return false
@@ -501,15 +621,15 @@ class GlCompositor(private val output: Surface) {
         // Issue #76 harness: after the swap, wait for the GPU to drain so a
         // timing loop can treat the call as "submit + GPU done", the same
         // contract as the native prototype's glFinish. No-op in production.
-        val debugFinish = awaitGpuOnReturn.get()
-        val posted = handler.post {
-            if (!stopped.get() && ensureEgl()) {
+        val debugFinish = readback || awaitGpuOnReturn.get()
+        val posted = glHandler().post {
+            if (!stopped.get() && bindGlThread()) {
                 // A queued asynchronous frame would otherwise render after
                 // this one and leave a stale image on the encoder surface.
                 pendingFrame.set(null)
                 render(
                     FrameRequest(
-                        snapshot, timeMs, presentationTimeNs, effects.sortedBy { it.z },
+                        snapshot, timeMs, presentationTimeNs, orderedEffects(effects),
                     ),
                 )
                 if (debugFinish) GLES30.glFinish()
@@ -527,6 +647,16 @@ class GlCompositor(private val output: Surface) {
     }
 
     /**
+     * Blocks until every submitted GL command has completed. Call this before
+     * reading pixels back to the CPU (thumbnails, debug captures); the preview
+     * loop never does, and never issues a `glFinish` of its own (issue #85).
+     */
+    fun finishGpu() {
+        if (stopped.get()) return
+        callGl { GLES30.glFinish() }
+    }
+
+    /**
      * Blocking counterpart of [drawOps] for the exporter (issue #73): every
      * frame reaches the encoder surface in order and [presentationTimeNs]
      * timestamps it. Returns false on pipeline loss.
@@ -539,12 +669,14 @@ class GlCompositor(private val output: Surface) {
         timeMs: Long,
         presentationTimeNs: Long? = null,
         effects: List<EffectSpec> = emptyList(),
+        /** True when the caller reads the pixels back and needs the GPU done. */
+        readback: Boolean = false,
     ): Boolean {
         val layers = ops.mapNotNull { op ->
             val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
-        return drawFrameSync(layers, timeMs, presentationTimeNs, effects)
+        return drawFrameSync(layers, timeMs, presentationTimeNs, effects, readback)
     }
 
     /**
@@ -584,20 +716,8 @@ class GlCompositor(private val output: Surface) {
      */
     fun upload(bitmap: Bitmap): Int {
         if (stopped.get()) return -1
-        if (Looper.myLooper() == thread.looper) return uploadOnGlThread(bitmap)
-        val latch = CountDownLatch(1)
-        var result = -1
-        val posted = handler.post {
-            result = uploadOnGlThread(bitmap)
-            latch.countDown()
-        }
-        if (!posted) return -1
-        return try {
-            if (latch.await(5, TimeUnit.SECONDS)) result else -1
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            -1
-        }
+        if (Looper.myLooper() === workerThread?.looper) return uploadOnGlThread(bitmap)
+        return callGl { uploadOnGlThread(bitmap) } ?: -1
     }
 
     /**
@@ -607,20 +727,8 @@ class GlCompositor(private val output: Surface) {
      */
     fun updateTexture(id: Int, bitmap: Bitmap): Boolean {
         if (stopped.get() || id <= 0) return false
-        if (Looper.myLooper() == thread.looper) return updateTextureOnGlThread(id, bitmap)
-        val latch = CountDownLatch(1)
-        var result = false
-        val posted = handler.post {
-            result = updateTextureOnGlThread(id, bitmap)
-            latch.countDown()
-        }
-        if (!posted) return false
-        return try {
-            if (latch.await(5, TimeUnit.SECONDS)) result else false
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
+        if (Looper.myLooper() === workerThread?.looper) return updateTextureOnGlThread(id, bitmap)
+        return callGl { updateTextureOnGlThread(id, bitmap) } ?: false
     }
 
     private fun updateTextureOnGlThread(id: Int, bitmap: Bitmap): Boolean {
@@ -642,20 +750,8 @@ class GlCompositor(private val output: Surface) {
      */
     fun createExternalTexture(): ExternalTexture? {
         if (stopped.get()) return null
-        if (Looper.myLooper() == thread.looper) return createExternalTextureOnGlThread()
-        val latch = CountDownLatch(1)
-        val result = AtomicReference<ExternalTexture?>(null)
-        val posted = handler.post {
-            result.set(createExternalTextureOnGlThread())
-            latch.countDown()
-        }
-        if (!posted) return null
-        return try {
-            if (latch.await(5, TimeUnit.SECONDS)) result.get() else null
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            null
-        }
+        if (Looper.myLooper() === workerThread?.looper) return createExternalTextureOnGlThread()
+        return callGl { createExternalTextureOnGlThread() }
     }
 
     /**
@@ -664,13 +760,31 @@ class GlCompositor(private val output: Surface) {
      * detached it). Idempotent.
      */
     fun releaseExternalTexture(handle: Int) {
-        val posted = handler.post {
+        if (direct) {
+            synchronized(glLock) {
+                val entry = externalTextures.remove(handle)
+                if (entry != null) {
+                    externalEntriesDirty = true
+                    if (!stopped.get() && bindGlThread()) {
+                        releaseExternalEntry(entry)
+                    } else {
+                        // The render thread/context is gone; the SurfaceTexture
+                        // can still be freed on its own.
+                        runCatching { entry.surfaceTexture.release() }
+                    }
+                }
+            }
+            return
+        }
+        val posted = glHandler().post {
             val entry = externalTextures.remove(handle) ?: return@post
+            externalEntriesDirty = true
             releaseExternalEntry(entry)
         }
         if (!posted) {
             // The render thread is gone; the SurfaceTexture can still be freed.
             externalTextures.remove(handle)?.surfaceTexture?.let {
+                externalEntriesDirty = true
                 runCatching { it.release() }
             }
         }
@@ -683,11 +797,17 @@ class GlCompositor(private val output: Surface) {
      */
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
-        val onRenderThread = Looper.myLooper() == thread.looper
+        if (direct) {
+            synchronized(glLock) { releaseGl() }
+            pendingFrame.set(null)
+            return
+        }
+        val worker = workerThread
+        val handler = workerHandler
+        val onRenderThread = worker != null && Looper.myLooper() === worker.looper
         if (onRenderThread) {
             releaseGl()
-            thread.quitSafely()
-        } else {
+        } else if (handler != null) {
             val latch = CountDownLatch(1)
             if (handler.post {
                     releaseGl()
@@ -702,31 +822,93 @@ class GlCompositor(private val output: Surface) {
                     Thread.currentThread().interrupt()
                 }
             }
-            thread.quitSafely()
-            try {
-                thread.join(500)
-            } catch (interrupted: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+        }
+        worker?.quitSafely()
+        try {
+            worker?.join(500)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
         pendingFrame.set(null)
     }
 
     // ---- frame loop ----------------------------------------------------------
 
+    /** Lazily starts the queued render thread; direct mode never needs it. */
+    private fun glHandler(): Handler {
+        workerHandler?.let { return it }
+        synchronized(glLock) {
+            workerHandler?.let { return it }
+            val thread = HandlerThread("GlCompositor").apply { start() }
+            workerThread = thread
+            val created = Handler(thread.looper)
+            workerHandler = created
+            return created
+        }
+    }
+
+    /**
+     * Makes this EGL context current on the calling thread if a different
+     * thread used it last (issue #85). Direct mode draws from the caller's
+     * thread; the queued path always runs on its own.
+     */
+    private fun bindGlThread(): Boolean {
+        if (!ensureEgl()) return false
+        val current = Thread.currentThread()
+        if (glThread !== current) {
+            if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
+                logEglError("eglMakeCurrent")
+                teardownEgl()
+                return false
+            }
+            glThread = current
+        }
+        return true
+    }
+
+    /**
+     * Runs [block] on the render thread, inline in direct mode and posted (and
+     * awaited) in queued mode. Returns null when the compositor is stopped or
+     * the GL surface cannot be made current.
+     */
+    private fun <T> callGl(block: () -> T): T? {
+        if (stopped.get()) return null
+        if (direct) {
+            synchronized(glLock) {
+                if (stopped.get() || !bindGlThread()) return null
+                return block()
+            }
+        }
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<T>()
+        val posted = glHandler().post {
+            if (!stopped.get() && bindGlThread()) result.set(block())
+            latch.countDown()
+        }
+        if (!posted) return null
+        return try {
+            if (latch.await(5, TimeUnit.SECONDS)) result.get() else null
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        }
+    }
+
     private val renderRunnable = Runnable {
         frameQueued.set(false)
         val frame = pendingFrame.getAndSet(null) ?: return@Runnable
         if (stopped.get()) return@Runnable
-        if (!ensureEgl()) return@Runnable
+        // The worker owns the context; make it current even after direct-mode
+        // calls (or a previous worker) touched it.
+        if (!bindGlThread()) return@Runnable
         render(frame)
     }
 
-    private fun render(frame: FrameRequest) {
+    private fun render(frame: FrameRequest): Boolean {
         if (viewportWidth <= 0 || viewportHeight <= 0) {
             viewportWidth = querySurfaceWidth()
             viewportHeight = querySurfaceHeight()
-            if (viewportWidth <= 0 || viewportHeight <= 0) return
+            if (viewportWidth <= 0 || viewportHeight <= 0) return false
             publishPictureRect()
         }
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -740,9 +922,17 @@ class GlCompositor(private val output: Surface) {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
         // Pull the latest decoder frame into every OES texture, even for layers
-        // this frame does not draw, so stale frames cannot queue up.
-        externalTextures.values.forEach { entry ->
-            if (entry.glName == 0) return@forEach
+        // this frame does not draw, so stale frames cannot queue up. Iterates
+        // the cached snapshot with an index: no iterator allocation per frame
+        // (issue #85).
+        if (externalEntriesDirty) {
+            externalEntries.clear()
+            externalEntries.addAll(externalTextures.values)
+            externalEntriesDirty = false
+        }
+        for (i in externalEntries.indices) {
+            val entry = externalEntries[i]
+            if (entry.glName == 0) continue
             try {
                 entry.surfaceTexture.updateTexImage()
             } catch (t: Throwable) {
@@ -752,17 +942,28 @@ class GlCompositor(private val output: Surface) {
 
         // 混合 modes need to read the accumulated picture, which the default
         // framebuffer cannot do, so they render through colour buffers. A plan
-        // without a blend mode keeps the original single-pass path.
-        val effects = frame.effects.filter { it.shaderMode != 0 }
-        Log.i(TAG, "dispatch layers=${frame.layers.size} effects=${frame.effects.size} modes=${frame.effects.map { it.shaderMode }} zs=${frame.layers.map { it.z }}")
-        if (effects.isNotEmpty()) {
-            val ok = renderWithEffects(frame.layers, effects, projection)
-            Log.i(TAG, "renderWithEffects returned $ok")
+        // without a blend mode keeps the original single-pass path. Indexed
+        // loops throughout: `forEach`/`any` would allocate an iterator each
+        // frame (issue #85).
+        activeEffects.clear()
+        val effects = frame.effects
+        for (i in effects.indices) {
+            if (effects[i].shaderMode != 0) activeEffects.add(effects[i])
+        }
+        if (activeEffects.isNotEmpty()) {
+            renderWithEffects(frame.layers, activeEffects, projection)
         } else {
-            val needsBlend = frame.layers.any { it.blend != BlendMode.NORMAL }
-            val blended = needsBlend && renderBlended(frame.layers, projection)
+            var needsBlend = false
+            val layers = frame.layers
+            for (i in layers.indices) {
+                if (layers[i].blend != BlendMode.NORMAL) {
+                    needsBlend = true
+                    break
+                }
+            }
+            val blended = needsBlend && renderBlended(layers, projection)
             if (!blended) {
-                renderDirect(frame.layers, projection)
+                renderDirect(layers, projection)
             }
         }
 
@@ -773,7 +974,7 @@ class GlCompositor(private val output: Surface) {
             // A lost context cannot be recovered in place; drop it and let the
             // next frame rebuild the EGL state and re-upload the textures.
             teardownEgl()
-            return
+            return false
         }
 
         // Encoder input surfaces timestamp frames from EGL, not from a
@@ -796,7 +997,11 @@ class GlCompositor(private val output: Surface) {
                 }
                 else -> Log.w(TAG, "eglSwapBuffers failed 0x${Integer.toHexString(error)}")
             }
+            return false
         }
+        // No glFinish here: the preview loop must never wait for the GPU
+        // (issue #85). Readers call [finishGpu] first.
+        return true
     }
 
     // ---- layer drawing / blend passes (issue #71) ----------------------------
@@ -812,8 +1017,8 @@ class GlCompositor(private val output: Surface) {
         // the destination scaled by one-minus-alpha.
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-        layers.forEach { layer ->
-            drawLayer(layer, projection, contentWidth, contentHeight)
+        for (i in layers.indices) {
+            drawLayer(layers[i], projection, contentWidth, contentHeight)
         }
         GLES30.glDisable(GLES30.GL_BLEND)
     }
@@ -903,7 +1108,11 @@ class GlCompositor(private val output: Surface) {
         if (!ensureTargets(viewportWidth, viewportHeight)) return false
         val width = viewportWidth
         val height = viewportHeight
-        val sorted = layers.sortedBy { it.z }
+        // Reused, stable sort (issue #85): no list or comparator allocation
+        // in the draw loop.
+        sortedLayers.clear()
+        sortedLayers.addAll(layers)
+        sortedLayers.sortWith(Z_ORDER)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, accumTarget.framebuffer)
         GLES30.glViewport(0, 0, width, height)
@@ -913,46 +1122,43 @@ class GlCompositor(private val output: Surface) {
         var scratch = effectTarget
         var cursor = 0
 
-        fun drawRange(end: Int, target: ColorTarget) {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
-            GLES30.glViewport(0, 0, width, height)
-            GLES30.glEnable(GLES30.GL_BLEND)
-            GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-            while (cursor < end) {
-                drawLayer(sorted[cursor], projection, contentWidth, contentHeight)
-                cursor++
-            }
-            GLES30.glDisable(GLES30.GL_BLEND)
-        }
-
-        effects.forEach { effect ->
-            val barrier = sorted.indexOfFirst { it.z > effect.z }
-            val end = if (barrier < 0) sorted.size else barrier
-            Log.i(TAG, "effect mode=${effect.shaderMode} z=${effect.z} barrier=$barrier end=$end cursor=$cursor")
-            drawRange(end, current)
-            Log.i(TAG, "after drawRange err=${GLES30.glGetError()} cur=${current.texture}${debugPeek(current)}")
-            Log.i(TAG, "after effect err=${GLES30.glGetError()} scr=${scratch.texture}${debugPeek(scratch)}")
+        for (effectIndex in effects.indices) {
+            val effect = effects[effectIndex]
+            val barrier = sortedLayers.indexOfFirst { it.z > effect.z }
+            val end = if (barrier < 0) sortedLayers.size else barrier
+            cursor = drawLayerRange(sortedLayers, cursor, end, current, projection, width, height)
             // Pass: current -> scratch with the effect shader.
             if (!applyEffect(effect, current.texture, scratch)) return false
             val previous = current
             current = scratch
             scratch = previous
         }
-        drawRange(sorted.size, current)
-        Log.i(TAG, "final target framebuffer=${current.framebuffer} tex=${current.texture} ${current.width}x${current.height}")
+        drawLayerRange(sortedLayers, cursor, sortedLayers.size, current, projection, width, height)
         blitToOutput(current.texture)
-        Log.i(TAG, "after blit err=${GLES30.glGetError()}")
         return true
     }
 
-    /** TEMP debug: average RGB of a colour target. */
-    private fun debugPeek(target: ColorTarget): String {
-        val buf = java.nio.ByteBuffer.allocateDirect(target.width * target.height * 4)
+    /** Draws [layers] `[from, until)` into [target] and returns the new cursor. */
+    private fun drawLayerRange(
+        layers: List<GlLayer>,
+        from: Int,
+        until: Int,
+        target: ColorTarget,
+        projection: FloatArray,
+        width: Int,
+        height: Int,
+    ): Int {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
-        GLES30.glReadPixels(0, 0, target.width, target.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
-        var r = 0L; var g = 0L; var b = 0L; val n = target.width * target.height
-        for (i in 0 until n) { val o = i * 4; r += buf.get(o).toInt() and 0xFF; g += buf.get(o+1).toInt() and 0xFF; b += buf.get(o+2).toInt() and 0xFF }
-        return " avg=${r/n},${g/n},${b/n}"
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        var index = from
+        while (index < until) {
+            drawLayer(layers[index], projection, contentWidth, contentHeight)
+            index++
+        }
+        GLES30.glDisable(GLES30.GL_BLEND)
+        return index
     }
 
     /** Runs one effect shader from [sourceTexture] into [target]. */
@@ -1003,19 +1209,17 @@ class GlCompositor(private val output: Surface) {
     fun prepareLut(lut: LutCube) {
         lutQueue = lutQueue.filterNot { it.hash == lut.hash } + lut
         if (stopped.get()) return
-        handler.post {
-            if (stopped.get() || !ensureEgl()) return@post
-            lutTextureFor(lut.hash, lut.size)
-        }
+        callGl { lutTextureFor(lut.hash, lut.size) }
     }
 
     /** Forgets a LUT (it was deleted): the next frame uses the identity. */
     fun releaseLut(hash: String) {
         lutQueue = lutQueue.filterNot { it.hash == hash }
         if (stopped.get()) return
-        handler.post {
-            val name = lutTextures.remove(hash) ?: return@post
-            GLES30.glDeleteTextures(1, intArrayOf(name), 0)
+        callGl {
+            val name = lutTextures.remove(hash)
+            if (name != null) GLES30.glDeleteTextures(1, intArrayOf(name), 0)
+            true
         }
     }
 
@@ -1119,18 +1323,23 @@ class GlCompositor(private val output: Surface) {
         frameHeight: Int,
     ) {
         val mask = layer.mask?.takeIf { it.isActive }
-        val adjust = layer.adjustments?.normalized() ?: ColorAdjust()
-        val destHeight = layer.destHeight.takeIf { it > 0f } ?: frameHeight.toFloat()
-            .coerceAtLeast(1f)
-        val destWidth = layer.destWidth.takeIf { it > 0f } ?: frameWidth.toFloat()
-            .coerceAtLeast(1f)
+        val adjust = layer.adjustments
+        // No takeIf here: it boxes the nullable Float on a per-frame path.
+        val destHeight = if (layer.destHeight > 0f) layer.destHeight else
+            frameHeight.toFloat().coerceAtLeast(1f)
+        val destWidth = if (layer.destWidth > 0f) layer.destWidth else
+            frameWidth.toFloat().coerceAtLeast(1f)
         val maskAspect = (destWidth / destHeight).coerceIn(0.01f, 100f)
         val feather = ((mask?.feather ?: 0f) / destHeight).coerceIn(0f, 1f)
         // One project pixel in source UV, for the 锐化 3x3 taps.
-        val sampleWidth = frameWidth.takeIf { it > 0 } ?: viewportWidth.coerceAtLeast(1)
-        val sampleHeight = frameHeight.takeIf { it > 0 } ?: viewportHeight.coerceAtLeast(1)
+        val sampleWidth = if (frameWidth > 0) frameWidth else viewportWidth.coerceAtLeast(1)
+        val sampleHeight = if (frameHeight > 0) frameHeight else viewportHeight.coerceAtLeast(1)
         val texelX = 1f / sampleWidth
         val texelY = 1f / sampleHeight
+
+        // MVP = projection · layer matrix. Composed into a reused buffer so the
+        // draw loop allocates nothing (issue #85).
+        GlMatrix.multiplyInto(mvpScratch, projection, layer.matrix)
 
         if (layer.external) {
             val entry = externalTextures[layer.textureId] ?: return
@@ -1139,16 +1348,14 @@ class GlCompositor(private val output: Surface) {
             GLES30.glUniform1i(externalTextureLocation, 0)
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, entry.glName)
             GLES30.glUniform1f(externalAlphaLocation, layer.alpha.coerceIn(0f, 1f))
-            GLES30.glUniformMatrix4fv(
-                externalMvpLocation, 1, false,
-                GlMatrix.multiply(projection, layer.matrix), 0,
-            )
+            GLES30.glUniformMatrix4fv(externalMvpLocation, 1, false, mvpScratch, 0)
             // Our quad has v=0 on its top edge (bitmap convention); the
             // SurfaceTexture matrix expects the opposite, so compose with
             // a vertical flip.
             val st = layer.texMatrix ?: IDENTITY
+            GlMatrix.multiplyInto(texMatrixScratch, st, FLIP_V)
             GLES30.glUniformMatrix4fv(
-                externalTexMatrixLocation, 1, false, GlMatrix.multiply(st, FLIP_V), 0,
+                externalTexMatrixLocation, 1, false, texMatrixScratch, 0,
             )
             setMaterialUniforms(
                 adjust = adjust,
@@ -1158,15 +1365,13 @@ class GlCompositor(private val output: Surface) {
                 invert = mask?.invert == true,
                 texelX = texelX,
                 texelY = texelY,
-                locations = MaterialLocations(
-                    adjust = externalAdjustLocation,
-                    sharpen = externalSharpenLocation,
-                    texel = externalTexelLocation,
-                    maskShape = externalMaskShapeLocation,
-                    maskFeather = externalMaskFeatherLocation,
-                    maskAspect = externalMaskAspectLocation,
-                    maskInvert = externalMaskInvertLocation,
-                ),
+                adjustLocation = externalAdjustLocation,
+                sharpenLocation = externalSharpenLocation,
+                texelLocation = externalTexelLocation,
+                maskShapeLocation = externalMaskShapeLocation,
+                maskFeatherLocation = externalMaskFeatherLocation,
+                maskAspectLocation = externalMaskAspectLocation,
+                maskInvertLocation = externalMaskInvertLocation,
             )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         } else {
@@ -1178,9 +1383,7 @@ class GlCompositor(private val output: Surface) {
             GLES30.glUniform1i(textureLocation, 0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
             GLES30.glUniform1f(alphaLocation, layer.alpha.coerceIn(0f, 1f))
-            GLES30.glUniformMatrix4fv(
-                mvpLocation, 1, false, GlMatrix.multiply(projection, layer.matrix), 0,
-            )
+            GLES30.glUniformMatrix4fv(mvpLocation, 1, false, mvpScratch, 0)
             GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, IDENTITY, 0)
             setMaterialUniforms(
                 adjust = adjust,
@@ -1190,55 +1393,60 @@ class GlCompositor(private val output: Surface) {
                 invert = mask?.invert == true,
                 texelX = texelX,
                 texelY = texelY,
-                locations = MaterialLocations(
-                    adjust = adjustLocation,
-                    sharpen = sharpenLocation,
-                    texel = texelLocation,
-                    maskShape = maskShapeLocation,
-                    maskFeather = maskFeatherLocation,
-                    maskAspect = maskAspectLocation,
-                    maskInvert = maskInvertLocation,
-                ),
+                adjustLocation = adjustLocation,
+                sharpenLocation = sharpenLocation,
+                texelLocation = texelLocation,
+                maskShapeLocation = maskShapeLocation,
+                maskFeatherLocation = maskFeatherLocation,
+                maskAspectLocation = maskAspectLocation,
+                maskInvertLocation = maskInvertLocation,
             )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
     }
 
-    private class MaterialLocations(
-        val adjust: Int,
-        val sharpen: Int,
-        val texel: Int,
-        val maskShape: Int,
-        val maskFeather: Int,
-        val maskAspect: Int,
-        val maskInvert: Int,
-    )
-
-    /** Uploads the 调节/蒙版 uniforms to the program currently in use. */
+    /**
+     * Uploads the 调节/蒙版 uniforms to the program currently in use. Takes the
+     * uniform locations as ints rather than a holder object so the draw loop
+     * allocates nothing (issue #85).
+     */
     private fun setMaterialUniforms(
-        adjust: ColorAdjust,
+        adjust: ColorAdjust?,
         maskShape: Int,
         feather: Float,
         maskAspect: Float,
         invert: Boolean,
         texelX: Float,
         texelY: Float,
-        locations: MaterialLocations,
+        adjustLocation: Int,
+        sharpenLocation: Int,
+        texelLocation: Int,
+        maskShapeLocation: Int,
+        maskFeatherLocation: Int,
+        maskAspectLocation: Int,
+        maskInvertLocation: Int,
     ) {
+        // Clamp in place instead of ColorAdjust.normalized(): the draw loop must
+        // not allocate (issue #85).
+        val brightness = (adjust?.brightness ?: 0).coerceIn(ColorAdjust.MIN_VALUE, ColorAdjust.MAX_VALUE)
+        val contrast = (adjust?.contrast ?: 0).coerceIn(ColorAdjust.MIN_VALUE, ColorAdjust.MAX_VALUE)
+        val saturation = (adjust?.saturation ?: 0).coerceIn(ColorAdjust.MIN_VALUE, ColorAdjust.MAX_VALUE)
+        val warmth = (adjust?.warmth ?: 0).coerceIn(ColorAdjust.MIN_VALUE, ColorAdjust.MAX_VALUE)
+        val sharpen = (adjust?.sharpen ?: 0).coerceIn(ColorAdjust.MIN_VALUE, ColorAdjust.MAX_VALUE)
         GLES30.glUniform4f(
-            locations.adjust,
-            adjust.brightness / 100f,
-            adjust.contrast / 100f,
-            adjust.saturation / 100f,
-            adjust.warmth / 100f,
+            adjustLocation,
+            brightness / 100f,
+            contrast / 100f,
+            saturation / 100f,
+            warmth / 100f,
         )
         // Sharpen is 0..100 in the panel; 0..1 is a useful strength range.
-        GLES30.glUniform1f(locations.sharpen, adjust.sharpen.coerceIn(0, 100) / 100f)
-        GLES30.glUniform2f(locations.texel, texelX, texelY)
-        GLES30.glUniform1i(locations.maskShape, maskShape)
-        GLES30.glUniform1f(locations.maskFeather, feather)
-        GLES30.glUniform1f(locations.maskAspect, maskAspect)
-        GLES30.glUniform1i(locations.maskInvert, if (invert) 1 else 0)
+        GLES30.glUniform1f(sharpenLocation, sharpen.coerceIn(0, 100) / 100f)
+        GLES30.glUniform2f(texelLocation, texelX, texelY)
+        GLES30.glUniform1i(maskShapeLocation, maskShape)
+        GLES30.glUniform1f(maskFeatherLocation, feather)
+        GLES30.glUniform1f(maskAspectLocation, maskAspect)
+        GLES30.glUniform1i(maskInvertLocation, if (invert) 1 else 0)
     }
 
     // ---- colour buffers ------------------------------------------------------
@@ -1416,7 +1624,12 @@ class GlCompositor(private val output: Surface) {
             teardownEgl()
             return false
         }
-        EGL14.eglSwapInterval(display, 1)
+        glThread = Thread.currentThread()
+        // Direct mode presents from the caller (the main thread) inside the
+        // Choreographer callback. Swap interval 1 would block that thread until
+        // the next vsync; the display callback already paces frames, so
+        // present without waiting and let coalescing drop stale ones.
+        EGL14.eglSwapInterval(display, if (direct) 0 else 1)
 
         if (!buildPrograms()) {
             teardownEgl()
@@ -1453,6 +1666,7 @@ class GlCompositor(private val output: Surface) {
         eglSurface = EGL14.EGL_NO_SURFACE
         context = EGL14.EGL_NO_CONTEXT
         display = EGL14.EGL_NO_DISPLAY
+        glThread = null
         program = 0
         externalProgram = 0
         compositeProgram = 0
@@ -1529,6 +1743,8 @@ class GlCompositor(private val output: Surface) {
             runCatching { entry.surfaceTexture.release() }
         }
         externalTextures.clear()
+        externalEntriesDirty = true
+        externalEntries.clear()
         teardownEgl()
         uploaded.clear()
     }
@@ -1724,8 +1940,10 @@ class GlCompositor(private val output: Surface) {
         val handle = nextExternalHandle++
         val entry = ExternalEntry(handle, SurfaceTexture(false))
         externalTextures[handle] = entry
+        externalEntriesDirty = true
         if (!attachExternal(entry)) {
             externalTextures.remove(handle)
+            externalEntriesDirty = true
             runCatching { entry.surfaceTexture.release() }
             return null
         }
@@ -1829,6 +2047,9 @@ class GlCompositor(private val output: Surface) {
 
         /** `GL_CONTEXT_LOST` as returned by `glGetError` when the context died. */
         const val GL_CONTEXT_LOST = 0x0507
+
+        /** Stable layer order for the effect path; static, so sorting allocates nothing. */
+        val Z_ORDER = Comparator<GlLayer> { a, b -> a.z.compareTo(b.z) }
 
         // GLSL ES 3.00. The vertex quad spans NDC and carries UVs with v=0 at
         // the bitmap's first row, so Android bitmaps appear upright. Video

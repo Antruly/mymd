@@ -63,13 +63,20 @@ object EditorToolRows {
         TrackKind.EFFECT, TrackKind.FILTER -> EditorToolRow.CLIP
     }
 
-    /** Contextual actions of [kind], in display order. */
-    fun toolsFor(kind: TrackKind?): List<EditorTool> = contextualTools(kind) + listOf(
-        EditorTool.UNDO,
-        EditorTool.REDO,
-    )
+    /**
+     * Contextual actions of [kind], in display order. History is not part of
+     * the row: 撤销/重做 live in the editor header, so every tool row stays at
+     * eight slots or fewer and fits without scrolling (#94).
+     */
+    fun toolsFor(kind: TrackKind?): List<EditorTool> = contextualTools(kind)
 
-    /** The contextual part of the row, without the history pair. */
+    /**
+     * The contextual part of the row, without the history pair.
+     *
+     * The project row has exactly eight slots (issue #94): the seven primary
+     * tools plus 更多, which opens a sheet holding 调节 / 比例 / 蒙版 / 混合.
+     * 导出 lives in the header, so it does not take a slot here.
+     */
     fun contextualTools(kind: TrackKind?): List<EditorTool> = when (rowFor(kind)) {
         EditorToolRow.PROJECT -> listOf(
             EditorTool.EDIT,
@@ -77,13 +84,9 @@ object EditorToolRows {
             EditorTool.TEXT,
             EditorTool.STICKER,
             EditorTool.PIP,
-            EditorTool.ADJUST,
-            EditorTool.BLEND,
-            EditorTool.MASK,
             EditorTool.EFFECT,
             EditorTool.FILTER,
-            EditorTool.RATIO,
-            EditorTool.EXPORT,
+            EditorTool.MORE,
         )
         EditorToolRow.CLIP -> listOf(
             EditorTool.SPLIT,

@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -6661,8 +6662,15 @@ private fun SecondaryPanel(
         // The panel covers the preview and timeline but stops above the
         // pinned tool row (doc rule 3): 45–55 % of the height, measured
         // inside that remaining area (#90).
-        val toolRowDp = EditorLayout.TOOL_ROW_DP.dp
-        val available = (maxHeight - toolRowDp).coerceAtLeast(1.dp)
+        //
+        // The bottom bar is 56 dp of tools *plus* the gesture-bar inset, so
+        // the clearance must count both: padding by 56 dp alone buried the
+        // row's top 24 dp under the sheet, swallowing taps on the icons (#94).
+        val gestureBottom = with(density) {
+            WindowInsets.navigationBars.getBottom(this).toDp()
+        }
+        val barDp = EditorLayout.TOOL_ROW_DP.dp + gestureBottom
+        val available = (maxHeight - barDp).coerceAtLeast(1.dp)
         val panelHeight = available * fraction
         // Scrim over everything above the tool row; the row itself is part
         // of the Scaffold bottom bar and stays clear and clickable.
@@ -6670,7 +6678,7 @@ private fun SecondaryPanel(
             Modifier
                 .fillMaxWidth()
                 .fillMaxHeight()
-                .padding(bottom = toolRowDp)
+                .padding(bottom = barDp)
                 .background(Palette.Canvas.copy(alpha = 0.55f))
                 .clickable(onClickLabel = "关闭面板", onClick = onDismiss),
         )
@@ -6678,7 +6686,7 @@ private fun SecondaryPanel(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(bottom = toolRowDp)
+                .padding(bottom = barDp)
                 .height(panelHeight)
                 .clip(
                     RoundedCornerShape(

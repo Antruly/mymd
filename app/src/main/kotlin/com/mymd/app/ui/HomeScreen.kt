@@ -115,6 +115,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.mymd.app.data.AppDirs
+import com.mymd.app.data.DraftCover
 import com.mymd.app.data.MediaDateRange
 import com.mymd.app.data.MediaFilter
 import com.mymd.app.data.MediaNaming
@@ -237,6 +238,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     var tool by remember { mutableStateOf<Tool?>(null) }
     var projectSheet by remember { mutableStateOf(false) }
     var projects by remember { mutableStateOf<List<Project>>(emptyList()) }
+    var projectCovers by remember { mutableStateOf<Map<String, File?>>(emptyMap()) }
+    var projectSizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    // Crash recovery prompt (issue #107): staged unsaved version found at startup.
+    var pendingRecovery by remember { mutableStateOf<Pair<String, Project>?>(null) }
     val projectStore = remember { ProjectStore(File(context.filesDir, "projects")) }
     // Projects use the `.mymdproj` zip bundle (edit-spec §14); the launchers
     // only hand over bytes — all zip work runs on IO.
@@ -257,6 +262,31 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     // Issue #36: share + rename from the workbench.
     var renameTarget by remember { mutableStateOf<MediaItem?>(null) }
 
+    /**
+     * Reloads the project list with cached 240 px covers and directory sizes
+     * for the draft box (issue #107). Runs directory I/O off the main thread.
+     */
+    suspend fun reloadProjects() {
+        val list = withContext(Dispatchers.IO) {
+            runCatching { projectStore.list() }.getOrDefault(emptyList())
+        }
+        projects = list
+        val projectRoot = File(context.filesDir, "projects")
+        projectCovers = withContext(Dispatchers.IO) {
+            list.associate { project ->
+                project.id to runCatching {
+                    DraftCover.ensureCover(project, File(projectRoot, project.id))
+                }.getOrNull()
+            }
+        }
+        projectSizes = withContext(Dispatchers.IO) {
+            list.associate { project ->
+                project.id to runCatching { projectStore.projectSizeBytes(project.id) }
+                    .getOrDefault(0L)
+            }
+        }
+    }
+
     suspend fun refresh() {
         val (v, p, a) = coroutineScope {
             val vv = async { repository.listVideos() }
@@ -275,9 +305,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         )
         recent = (v + p + a).sortedByDescending { it.addedAt }.take(4)
         // Keeps the hero's `N 个草稿` badge and the sheet in step on resume.
-        projects = withContext(Dispatchers.IO) {
-            runCatching { projectStore.list() }.getOrDefault(emptyList())
-        }
+        reloadProjects()
         loaded = true
     }
 
@@ -302,7 +330,14 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         searchQuery = searchText
     }
 
-    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(Unit) {
+        refresh()
+        // Startup crash-recovery check: staged versions survive process death.
+        val staged = withContext(Dispatchers.IO) {
+            runCatching { projectStore.pendingRecoveries().firstOrNull() }.getOrNull()
+        }
+        if (staged != null) pendingRecovery = staged.dirId to staged.project
+    }
     // Refresh the resume bars when the player hands control back (issue #45).
     // The player writes progress.json on dispose and owns its own store, so
     // this screen must re-read the file rather than trust its cached map.
@@ -432,7 +467,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             }
             result.fold(
                 onSuccess = { imported ->
-                    projects = withContext(Dispatchers.IO) { projectStore.list() }
+                    reloadProjects()
                     snack("已导入「${imported.project.name}」")
                 },
                 onFailure = { error ->
@@ -463,7 +498,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 snackbarHostState.showSnackbar("删除失败")
                 return@launch
             }
-            projects = withContext(Dispatchers.IO) { projectStore.list() }
+            reloadProjects()
             val action = withTimeoutOrNull(5_000L) {
                 snackbarHostState.showSnackbar(
                     message = "已移入回收站",
@@ -474,7 +509,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             }
             if (action == SnackbarResult.ActionPerformed) {
                 withContext(Dispatchers.IO) { projectStore.restore(project.id) }
-                projects = withContext(Dispatchers.IO) { projectStore.list() }
+                reloadProjects()
             }
         }
     }
@@ -487,7 +522,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             if (copy == null) {
                 snack("复制失败")
             } else {
-                projects = withContext(Dispatchers.IO) { projectStore.list() }
+                reloadProjects()
                 snack("已复制为「${copy.name}」")
             }
         }
@@ -500,7 +535,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             if (renamed == null) {
                 snack("重命名失败")
             } else {
-                projects = withContext(Dispatchers.IO) { projectStore.list() }
+                reloadProjects()
                 snack("已重命名为「${renamed.name}」")
             }
         }
@@ -515,7 +550,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
         scope.launch {
             val restored = withContext(Dispatchers.IO) { projectStore.restore(entry.id) }
             trashEntries = withContext(Dispatchers.IO) { projectStore.listTrash() }
-            projects = withContext(Dispatchers.IO) { projectStore.list() }
+            reloadProjects()
             snack(if (restored != null) "已恢复「${restored.name}」" else "恢复失败")
         }
     }
@@ -694,9 +729,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
 
     fun openProjects() {
         projectSheet = true
-        scope.launch {
-            projects = withContext(Dispatchers.IO) { projectStore.list() }
-        }
+        scope.launch { reloadProjects() }
     }
 
     val video = stats[MediaKind.VIDEO] ?: KindStat(0, 0L)
@@ -1035,6 +1068,8 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     if (projectSheet) {
         ProjectSheet(
             projects = projects,
+            covers = projectCovers,
+            sizes = projectSizes,
             onDismiss = { projectSheet = false },
             onCreate = {
                 projectSheet = false
@@ -1059,6 +1094,46 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 importProject()
             },
             onOpenTrash = ::openTrash,
+        )
+    }
+
+    pendingRecovery?.let { (dirId, staged) ->
+        AlertDialog(
+            onDismissRequest = { pendingRecovery = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("检测到未保存的编辑") },
+            text = {
+                Text("「${staged.name}」上次编辑在保存前中断，可恢复上次编辑。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRecovery = null
+                    scope.launch {
+                        val restored = withContext(Dispatchers.IO) {
+                            runCatching { projectStore.acceptRecovery(dirId) }.getOrNull()
+                        }
+                        if (restored == null) {
+                            snack("恢复失败")
+                        } else {
+                            reloadProjects()
+                            projectSheet = false
+                            state.go(Screen.ProjectEditor(restored.id))
+                        }
+                    }
+                }) { Text("恢复上次编辑", color = Palette.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingRecovery = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { projectStore.discardRecovery(dirId) }
+                        reloadProjects()
+                        snack("已放弃未保存的编辑")
+                    }
+                }) { Text("放弃", color = Palette.Muted) }
+            },
         )
     }
 
@@ -2563,10 +2638,20 @@ private fun SheetActionRow(
     }
 }
 
+/** Draft-box sort orders (issue #107). */
+private enum class DraftSort(val label: String) {
+    RECENT("最近编辑"),
+    NAME("名称"),
+    DURATION("时长"),
+    SIZE("大小"),
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun ProjectSheet(
     projects: List<Project>,
+    covers: Map<String, File?>,
+    sizes: Map<String, Long>,
     onDismiss: () -> Unit,
     onCreate: () -> Unit,
     onOpen: (Project) -> Unit,
@@ -2578,6 +2663,22 @@ private fun ProjectSheet(
     onOpenTrash: () -> Unit,
 ) {
     var menuFor by remember { mutableStateOf<Project?>(null) }
+    var draftQuery by remember { mutableStateOf("") }
+    var draftSort by remember { mutableStateOf(DraftSort.RECENT) }
+    var draftSortMenu by remember { mutableStateOf(false) }
+    val rawDrafts = projects.filter { it.exportedAt == null }
+    val drafts = remember(projects, draftQuery, draftSort, sizes) {
+        rawDrafts
+            .filter { draftQuery.isBlank() || it.name.contains(draftQuery.trim(), ignoreCase = true) }
+            .let { list ->
+                when (draftSort) {
+                    DraftSort.RECENT -> list.sortedByDescending { it.updatedAt }
+                    DraftSort.NAME -> list.sortedBy { it.name.lowercase() }
+                    DraftSort.DURATION -> list.sortedByDescending { it.durationMs() }
+                    DraftSort.SIZE -> list.sortedByDescending { sizes[it.id] ?: 0L }
+                }
+            }
+    }
     SheetScaffold(onDismiss = onDismiss) {
         Text(
             text = "多轨编辑",
@@ -2604,33 +2705,110 @@ private fun ProjectSheet(
             subtitle = "从 .mymdproj 文件恢复",
             onClick = onImport,
         )
-        val drafts = projects.filter { it.exportedAt == null }
         val exported = projects.filter { it.exportedAt != null }
-        if (drafts.isNotEmpty()) {
-            Text(
-                text = "草稿",
-                style = MaterialTheme.typography.labelSmall,
-                color = Palette.Muted,
-                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
-            )
-            LazyColumn(
+        if (rawDrafts.isNotEmpty()) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 240.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .padding(top = 8.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                items(drafts, key = { "draft-" + it.id }) { project ->
-                    ProjectRow(
-                        project = project,
-                        draft = true,
-                        menuFor = menuFor,
-                        onMenuFor = { menuFor = it },
-                        onOpen = onOpen,
-                        onRename = onRename,
-                        onDuplicate = onDuplicate,
-                        onExport = onExport,
-                        onDelete = onDelete,
+                OutlinedTextField(
+                    value = draftQuery,
+                    onValueChange = { draftQuery = it },
+                    modifier = Modifier
+                        .weight(1f)
+                        .a11yLabel("搜索草稿"),
+                    singleLine = true,
+                    placeholder = { Text("搜索草稿", style = MaterialTheme.typography.bodySmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = Palette.Muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Palette.Accent.copy(alpha = 0.7f),
+                        unfocusedBorderColor = Palette.Line,
+                        focusedContainerColor = Palette.Surface,
+                        unfocusedContainerColor = Palette.Surface,
+                        cursorColor = Palette.Accent,
+                        focusedTextColor = Palette.Ink,
+                        unfocusedTextColor = Palette.Ink,
+                    ),
+                )
+                Box {
+                    FilterChip(
+                        label = draftSort.label,
+                        selected = draftSort != DraftSort.RECENT,
+                        leadingIcon = Icons.Filled.Sort,
+                        onClick = { draftSortMenu = true },
                     )
+                    DropdownMenu(
+                        expanded = draftSortMenu,
+                        onDismissRequest = { draftSortMenu = false },
+                        containerColor = Palette.SurfaceHi,
+                    ) {
+                        DraftSort.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = option.label,
+                                        color = if (option == draftSort) Palette.Accent else Palette.Ink,
+                                    )
+                                },
+                                onClick = {
+                                    draftSort = option
+                                    draftSortMenu = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                text = if (draftQuery.isBlank()) {
+                    "草稿 · ${drafts.size}"
+                } else {
+                    "草稿 · ${drafts.size} 个匹配"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+            )
+            if (drafts.isEmpty()) {
+                Text(
+                    text = "没有匹配的草稿",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.Muted,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(drafts, key = { "draft-" + it.id }) { project ->
+                        ProjectRow(
+                            project = project,
+                            draft = true,
+                            cover = covers[project.id],
+                            sizeBytes = sizes[project.id] ?: 0L,
+                            menuFor = menuFor,
+                            onMenuFor = { menuFor = it },
+                            onOpen = onOpen,
+                            onRename = onRename,
+                            onDuplicate = onDuplicate,
+                            onExport = onExport,
+                            onDelete = onDelete,
+                        )
+                    }
                 }
             }
         }
@@ -2682,6 +2860,8 @@ private fun ProjectSheet(
 private fun ProjectRow(
     project: Project,
     draft: Boolean,
+    cover: File? = null,
+    sizeBytes: Long = 0L,
     menuFor: Project?,
     onMenuFor: (Project?) -> Unit,
     onOpen: (Project) -> Unit,
@@ -2702,13 +2882,48 @@ private fun ProjectRow(
                 .a11yLabel(
                     (if (draft) "草稿 " else "工程 ") + project.name + "，" +
                         "${formatDuration(project.durationMs())}，" +
-                        formatRelative(project.updatedAt) +
-                        if (draft) "，点按继续" else "",
+                        (if (draft) {
+                            "${project.tracks.sumOf { it.clips.size }} 个片段，" +
+                                "${formatSize(sizeBytes)}，" +
+                                formatRelative(project.updatedAt) + "，点按继续"
+                        } else {
+                            formatRelative(project.updatedAt)
+                        }),
                     onTap = { onOpen(project) },
                 )
                 .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (draft) {
+                val shape = RoundedCornerShape(10.dp)
+                Box(
+                    modifier = Modifier
+                        .padding(end = 10.dp)
+                        .width(64.dp)
+                        .height(80.dp)
+                        .clip(shape)
+                        .background(Palette.Surface),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (cover != null) {
+                        AsyncImage(
+                            model = cover,
+                            contentDescription = "草稿封面 · ${project.name}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(64.dp)
+                                .height(80.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Movie,
+                            contentDescription = null,
+                            tint = Palette.Muted,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+            }
             Column(Modifier.weight(1f)) {
                 Text(
                     text = project.name,
@@ -2717,16 +2932,31 @@ private fun ProjectRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = buildString {
-                        if (draft) append("草稿 · ")
-                        append(formatDuration(project.durationMs()))
-                        append(" · ")
-                        append(formatRelative(project.updatedAt))
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Palette.Muted,
-                )
+                if (draft) {
+                    Text(
+                        text = "${formatDuration(project.durationMs())} · " +
+                            "${project.tracks.sumOf { it.clips.size }} 个片段",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                    Text(
+                        text = "${formatSize(sizeBytes)} · ${formatRelative(project.updatedAt)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
+                } else {
+                    Text(
+                        text = buildString {
+                            append(formatDuration(project.durationMs()))
+                            append(" · ")
+                            append(formatRelative(project.updatedAt))
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                    )
+                }
             }
             if (draft) {
                 Text(

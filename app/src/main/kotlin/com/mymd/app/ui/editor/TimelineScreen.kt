@@ -170,6 +170,8 @@ import com.mymd.app.data.MediaRepository
 import com.mymd.app.data.LutEntry
 import com.mymd.app.data.LutImportResult
 import com.mymd.app.data.LutStore
+import com.mymd.app.data.DraftCover
+import com.mymd.app.data.ProjectLoad
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.data.VaultStore
 import com.mymd.app.debug.PerfEntry
@@ -425,6 +427,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var project by remember { mutableStateOf<Project?>(null) }
+    // Staged unsaved version found on open; the user chooses 恢复上次编辑 (#107).
+    var pendingRecovery by remember { mutableStateOf<Project?>(null) }
     var loading by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     // Multi-select (issue #46): `multiSelect` turns on after a long press and
@@ -559,7 +563,19 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         loading = true
         beatAnalyses = emptyMap()
         beatTransitionKind = null
-        val loaded = withContext(Dispatchers.IO) { store.loadWithRecovery(projectId) }
+        pendingRecovery = null
+        val saved = withContext(Dispatchers.IO) { store.load(projectId) }
+        val staged = if (saved != null) {
+            withContext(Dispatchers.IO) { store.pendingRecovery(projectId) }
+        } else {
+            null
+        }
+        if (staged != null) pendingRecovery = staged
+        val loaded = if (saved != null) {
+            ProjectLoad(saved, false)
+        } else {
+            withContext(Dispatchers.IO) { store.loadWithRecovery(projectId) }
+        }
         project = loaded?.project
         loading = false
         if (loaded != null) {
@@ -698,8 +714,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             delay(2_000L)
             val snap = project ?: continue
             val position = playback.playheadMs
+            if (pendingRecovery != null) continue
             withContext(Dispatchers.IO) {
-                runCatching { store.save(snap.copy(playheadMs = position)) }
+                runCatching { store.savePlayhead(snap.id, position) }
             }
         }
     }
@@ -986,9 +1003,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         playback.pause()
         val snapshot = project
         val position = playback.playheadMs
-        if (snapshot != null) {
+        if (snapshot != null && pendingRecovery == null) {
             scope.launch(Dispatchers.IO) {
                 runCatching { store.save(snapshot.copy(playheadMs = position)) }
+                runCatching { DraftCover.ensureCover(snapshot, store.projectDir(snapshot.id)) }
             }
         }
         appState.back()
@@ -1418,14 +1436,21 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         }
     }
 
-    // Debounced autosave: any structural change lands within 400 ms, stamping
-    // the live playhead so reopening resumes where the user left off.
-    LaunchedEffect(project) {
+    // Debounced autosave (issue #107): a short 300 ms stage writes a crash-
+    // recovery copy, then the structural save lands at 3 s after the last
+    // edit, stamping the live playhead so reopening resumes where it stopped.
+    LaunchedEffect(project, pendingRecovery) {
         val snapshot = project ?: return@LaunchedEffect
-        delay(400L)
+        if (pendingRecovery != null) return@LaunchedEffect
+        delay(300L)
+        withContext(Dispatchers.IO) {
+            runCatching { store.stageRecovery(snapshot.copy(playheadMs = playback.playheadMs)) }
+        }
+        delay(ProjectStore.AUTOSAVE_DEBOUNCE_MS - 300L)
         val position = playback.playheadMs
         withContext(Dispatchers.IO) {
             runCatching { store.save(snapshot.copy(playheadMs = position)) }
+            runCatching { DraftCover.ensureCover(snapshot, store.projectDir(snapshot.id)) }
         }
     }
 
@@ -1436,10 +1461,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     playback.pause()
                     pipPlayback.pause()
                     val snapshot = project
-                    if (snapshot != null) {
+                    if (snapshot != null && pendingRecovery == null) {
                         val position = playback.playheadMs
                         scope.launch(Dispatchers.IO) {
                             runCatching { store.save(snapshot.copy(playheadMs = position)) }
+                            runCatching { DraftCover.ensureCover(snapshot, store.projectDir(snapshot.id)) }
                         }
                     }
                 }
@@ -4061,6 +4087,41 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 }
             } else {
                 null
+            },
+        )
+    }
+
+    pendingRecovery?.let { staged ->
+        AlertDialog(
+            onDismissRequest = { pendingRecovery = null },
+            containerColor = Palette.SurfaceHi,
+            titleContentColor = Palette.Ink,
+            textContentColor = Palette.Muted,
+            title = { Text("检测到未保存的编辑") },
+            text = { Text("「${staged.name}」上次编辑在保存前中断，可恢复上次编辑。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRecovery = null
+                    scope.launch {
+                        val accepted = withContext(Dispatchers.IO) {
+                            runCatching { store.acceptRecovery(projectId) }.getOrNull()
+                        } ?: staged
+                        project = accepted
+                        history.reset(accepted)
+                        historyVersion++
+                        playback.seek(accepted, accepted.playheadMs)
+                        showToast("已恢复上次编辑")
+                    }
+                }) { Text("恢复上次编辑", color = Palette.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingRecovery = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { store.discardRecovery(projectId) }
+                        showToast("已放弃未保存的编辑")
+                    }
+                }) { Text("放弃", color = Palette.Muted) }
             },
         )
     }

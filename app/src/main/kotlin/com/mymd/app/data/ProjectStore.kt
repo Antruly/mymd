@@ -10,10 +10,14 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Locale
 import java.util.UUID
 
 /** Result of [ProjectStore.loadWithRecovery]: [recovered] marks a tmp restore. */
 data class ProjectLoad(val project: Project, val recovered: Boolean)
+
+/** An unsaved staged project version waiting for the user to decide (#107). */
+data class PendingRecovery(val dirId: String, val project: Project)
 
 /** What `清理保险箱素材` removed (issue #24). */
 data class VaultCleanupResult(
@@ -68,8 +72,8 @@ class ProjectStore(
             .sortedByDescending { it.updatedAt }
     }
 
-    /** Loads one project; null when the file is missing or the JSON is corrupt. */
-    fun load(id: String): Project? = loadChecked(id)?.project
+    /** Loads one project's saved file; null when missing or corrupt. */
+    fun load(id: String): Project? = loadChecked(id, preferStaged = false)?.project
 
     /** Projects that have never had a successful export (issue #32). */
     fun drafts(): List<Project> = list().filter { it.exportedAt == null }
@@ -86,19 +90,154 @@ class ProjectStore(
     }
 
     /**
-     * Loads one project and reports whether a stale `project.json.tmp` had to
-     * be promoted because the real file was missing (crash recovery, §14).
+     * Loads one project and reports whether a staged `project.json.tmp` holds
+     * unsaved edits (crash recovery, §14). When the real file is missing a
+     * valid temp is promoted in place (legacy behaviour); when a real file
+     * exists the staged version is returned read-only so the UI can offer
+     * 「恢复上次编辑」 via [acceptRecovery] / [discardRecovery].
      */
-    fun loadWithRecovery(id: String): ProjectLoad? = loadChecked(id)
+    fun loadWithRecovery(id: String): ProjectLoad? = loadChecked(id, preferStaged = true)
 
-    /** Atomic save: writes a temp file in the same directory, then renames. */
-    fun save(project: Project): Project {
+    /**
+     * Atomic save: writes `project.json.part` in the same directory, then
+     * renames. Before replacing the previous file its text is kept as one of
+     * the last [MAX_VERSIONS] versions, unless only the playhead or timestamp
+     * changed. A successful save also clears the crash-recovery staging files.
+     */
+    fun save(project: Project): Project = synchronized(WRITE_LOCK) {
         val saved = project.copy(updatedAt = now())
         val projectDir = ensureDir(File(projectsDir, saved.id))
         val target = File(projectDir, PROJECT_FILE)
-        val temp = File(projectDir, TEMP_FILE)
-        atomicWrite(target, temp, TimelineJson.encode(saved))
-        return saved
+        if (target.isFile) {
+            val previousText = runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
+            val previous = previousText?.let { decodeText(it) }
+            if (previousText != null && previous != null && !sameIgnoringStamp(previous, saved)) {
+                snapshotVersion(projectDir, previousText)
+            }
+        }
+        atomicWrite(target, File(projectDir, WRITE_TEMP_FILE), TimelineJson.encode(saved))
+        File(projectDir, TEMP_FILE).delete()
+        File(projectDir, DIRTY_FILE).delete()
+        saved
+    }
+
+    /**
+     * Saves only the playhead position of the on-disk project (2 s throttle,
+     * §14). Unlike [save] it never snapshots a version and never clears a
+     * staged recovery copy, so playback ticks cannot race the 3 s structural
+     * autosave or consume version slots.
+     */
+    fun savePlayhead(id: String, positionMs: Long): Project? = synchronized(WRITE_LOCK) {
+        if (!isSafeId(id)) return null
+        val mainFile = projectFile(id)
+        val project = (if (mainFile.isFile) decode(mainFile) else null) ?: return null
+        val clamped = positionMs.coerceAtLeast(0L)
+        if (project.playheadMs == clamped) return project
+        val updated = project.copy(playheadMs = clamped, updatedAt = now())
+        val projectDir = ensureDir(File(projectsDir, id))
+        atomicWrite(
+            File(projectDir, PROJECT_FILE),
+            File(projectDir, WRITE_TEMP_FILE),
+            TimelineJson.encode(updated),
+        )
+        updated
+    }
+
+    /**
+     * Stages unsaved edits as `project.json.tmp` plus a `dirty` marker without
+     * touching `project.json`. A crash before the debounced save then leaves a
+     * recoverable version ([pendingRecovery]). Returns false on I/O failure.
+     */
+    fun stageRecovery(project: Project): Boolean = synchronized(WRITE_LOCK) {
+        if (!isSafeId(project.id)) return false
+        runCatching {
+            val projectDir = ensureDir(File(projectsDir, project.id))
+            atomicWrite(
+                File(projectDir, TEMP_FILE),
+                File(projectDir, WRITE_TEMP_FILE),
+                TimelineJson.encode(project),
+            )
+            atomicWrite(
+                File(projectDir, DIRTY_FILE),
+                File(projectDir, "$DIRTY_FILE.part"),
+                now().toString(),
+            )
+            true
+        }.getOrDefault(false)
+    }
+
+    /** True when a staged version or dirty marker exists for [id]. */
+    fun hasUnsaved(id: String): Boolean {
+        if (!isSafeId(id)) return false
+        val dir = File(projectsDir, id)
+        return File(dir, DIRTY_FILE).isFile || pendingRecovery(id) != null
+    }
+
+    /**
+     * Returns the staged, not-yet-saved project version when it parses and
+     * differs from the saved `project.json`; null otherwise. Read-only.
+     */
+    fun pendingRecovery(id: String): Project? = synchronized(WRITE_LOCK) {
+        if (!isSafeId(id)) return null
+        migrateLegacy(id)
+        val dir = File(projectsDir, id)
+        val temp = File(dir, TEMP_FILE)
+        if (!temp.isFile) return null
+        val staged = decode(temp) ?: return null
+        val mainFile = File(dir, PROJECT_FILE)
+        if (!mainFile.isFile) return staged
+        val main = decode(mainFile) ?: return staged
+        return if (sameIgnoringStamp(main, staged)) null else staged
+    }
+
+    /** All projects with a recoverable staged version, newest first. */
+    fun pendingRecoveries(): List<PendingRecovery> {
+        if (!projectsDir.isDirectory) return emptyList()
+        return projectsDir.listFiles().orEmpty()
+            .filter { it.isDirectory && it.name != TRASH_DIR_NAME && !it.name.startsWith(".") }
+            .filter { isSafeId(it.name) }
+            .mapNotNull { dir ->
+                pendingRecovery(dir.name)?.let { PendingRecovery(dir.name, it) }
+            }
+            .sortedByDescending { it.project.updatedAt }
+    }
+
+    /** Promotes a staged version to `project.json`, keeping the old one as a version. */
+    fun acceptRecovery(id: String): Project? {
+        val staged = pendingRecovery(id) ?: return null
+        return save(staged)
+    }
+
+    /** Drops the staged version and dirty marker, keeping the saved project. */
+    fun discardRecovery(id: String) {
+        if (!isSafeId(id)) return
+        synchronized(WRITE_LOCK) {
+            val dir = File(projectsDir, id)
+            File(dir, TEMP_FILE).delete()
+            File(dir, DIRTY_FILE).delete()
+        }
+    }
+
+    /** Kept versions of [id], newest first (at most [MAX_VERSIONS]). */
+    fun versions(id: String): List<Project> {
+        if (!isSafeId(id)) return emptyList()
+        val dir = File(File(projectsDir, id), VERSIONS_DIR)
+        if (!dir.isDirectory) return emptyList()
+        return dir.listFiles().orEmpty()
+            .filter { it.isFile && VERSION_FILE.matches(it.name) }
+            .sortedByDescending { it.name }
+            .take(MAX_VERSIONS)
+            .mapNotNull { decode(it) }
+    }
+
+    /** Total bytes of one project's directory (draft list size, #107). */
+    fun projectSizeBytes(id: String): Long {
+        if (!isSafeId(id)) return 0L
+        val dir = File(projectsDir, id)
+        if (!dir.isDirectory) return 0L
+        return runCatching {
+            dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
     }
 
     /** Moves [id] to the recycle bin; false when it cannot be read or moved. */
@@ -321,12 +460,20 @@ class ProjectStore(
     fun projectFile(id: String): File = File(File(projectsDir, id), PROJECT_FILE)
 
     /** Loads, lazily migrating an old flat `<id>.json` and recovering a tmp. */
-    private fun loadChecked(id: String): ProjectLoad? {
+    private fun loadChecked(id: String, preferStaged: Boolean): ProjectLoad? {
         if (!isSafeId(id)) return null
         migrateLegacy(id)
         val file = projectFile(id)
         if (file.isFile) {
             val project = decode(file) ?: return null
+            if (preferStaged) {
+                val staged = pendingRecovery(id)
+                if (staged != null) return ProjectLoad(staged, true)
+                // Leftover staging files with no newer copy are stale.
+                val dir = File(projectsDir, id)
+                File(dir, DIRTY_FILE).takeIf { it.isFile }?.delete()
+                File(dir, TEMP_FILE).takeIf { it.isFile }?.delete()
+            }
             return ProjectLoad(project, false)
         }
         val temp = File(File(projectsDir, id), TEMP_FILE)
@@ -335,6 +482,7 @@ class ProjectStore(
             // is not silently turned into the project.
             val recovered = decode(temp) ?: return null
             if (!moveFile(temp, file)) return null
+            File(File(projectsDir, id), DIRTY_FILE).delete()
             return ProjectLoad(recovered, true)
         }
         return null
@@ -354,6 +502,27 @@ class ProjectStore(
 
     private fun decode(file: File): Project? =
         runCatching { TimelineJson.decode(file.readText(Charsets.UTF_8)) }.getOrNull()
+
+    private fun decodeText(text: String): Project? =
+        runCatching { TimelineJson.decode(text) }.getOrNull()
+
+    /** Equality for versioning: playhead ticks and updatedAt don't make a version. */
+    private fun sameIgnoringStamp(a: Project, b: Project): Boolean =
+        a.copy(updatedAt = 0L, playheadMs = 0L) == b.copy(updatedAt = 0L, playheadMs = 0L)
+
+    /** Stores the previous `project.json` text as the next version, pruning to 3. */
+    private fun snapshotVersion(projectDir: File, previousText: String) {
+        val versionsDir = ensureDir(File(projectDir, VERSIONS_DIR))
+        val existing = versionsDir.listFiles().orEmpty()
+            .filter { it.isFile && VERSION_FILE.matches(it.name) }
+            .sortedBy { it.name }
+        val lastSeq = existing.lastOrNull()?.name
+            ?.removePrefix("v")?.removeSuffix(".json")?.toIntOrNull() ?: 0
+        val name = String.format(Locale.ROOT, "v%06d.json", lastSeq + 1)
+        val target = File(versionsDir, name)
+        atomicWrite(target, File(versionsDir, "$name.part"), previousText)
+        (existing + target).sortedBy { it.name }.dropLast(MAX_VERSIONS).forEach { it.delete() }
+    }
 
     private fun atomicWrite(target: File, temp: File, text: String) {
         temp.writeText(text, Charsets.UTF_8)
@@ -429,11 +598,21 @@ class ProjectStore(
         const val TRASH_DIR_NAME = ".trash"
         const val PROJECT_FILE = "project.json"
         const val TEMP_FILE = "project.json.tmp"
+        /** In-flight temp name for atomic writes; never confused with recovery. */
+        const val WRITE_TEMP_FILE = "project.json.part"
+        /** Marker written with a staged edit and cleared on a successful save. */
+        const val DIRTY_FILE = "dirty"
+        const val VERSIONS_DIR = "versions"
+        const val MAX_VERSIONS = 3
+        /** Debounce before structural edits are auto-saved (issue #107). */
+        const val AUTOSAVE_DEBOUNCE_MS = 3_000L
         const val DELETED_AT_FILE = "deletedAt"
         const val MAX_NAME_CODE_POINTS = 40
         const val FALLBACK_NAME = "未命名工程"
 
         private val SAFE_ID = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+        private val VERSION_FILE = Regex("v\\d{6}\\.json")
+        private val WRITE_LOCK = Any()
 
         /** Ids are directory names, so never let `..` or separators through. */
         fun isSafeId(id: String): Boolean =

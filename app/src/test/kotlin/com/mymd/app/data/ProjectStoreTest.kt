@@ -310,4 +310,83 @@ class ProjectStoreTest {
         val latest = store.save(first)
         assertEquals(listOf(latest.id, second.id), store.list().map { it.id })
     }
+
+    @Test
+    fun saveKeepsThreeVersionsAndPlayheadSavesDoNotConsumeSlots() {
+        val store = store()
+        var project = store.create("v0")
+        for (i in 1..5) {
+            project = store.save(project.copy(name = "v$i"))
+        }
+        val versions = store.versions(project.id)
+        assertEquals(3, versions.size)
+        assertEquals(listOf("v4", "v3", "v2"), versions.map { it.name })
+        val versionFiles = File(temp.root, "projects/${project.id}/versions")
+            .listFiles()!!.filter { it.name.endsWith(".json") }
+        assertEquals(3, versionFiles.size)
+
+        val before = versions.map { it.name }
+        store.savePlayhead(project.id, 4_200L)
+        assertEquals(4_200L, store.load(project.id)!!.playheadMs)
+        assertEquals(before, store.versions(project.id).map { it.name })
+        assertEquals(3, File(temp.root, "projects/${project.id}/versions").listFiles()!!
+            .count { it.name.endsWith(".json") })
+    }
+
+    @Test
+    fun stagedVersionIsDetectedAndCanBeAcceptedOrDiscarded() {
+        val store = store()
+        val created = store.create("草稿", seedClips = listOf(clip("a", 0L, 1_000L)))
+        val dir = File(temp.root, "projects/${created.id}")
+        val edited = created.copy(name = "未保存修改", playheadMs = 123L)
+        assertTrue(store.stageRecovery(edited))
+        assertTrue(File(dir, "dirty").isFile)
+        assertTrue(File(dir, "project.json.tmp").isFile)
+        assertTrue(store.hasUnsaved(created.id))
+        assertEquals(edited, store.pendingRecovery(created.id))
+        assertEquals(
+            listOf(PendingRecovery(created.id, edited)),
+            store.pendingRecoveries(),
+        )
+        // The saved file is untouched until the user accepts the recovery.
+        assertEquals("草稿", store.load(created.id)!!.name)
+        val viaLoad = store.loadWithRecovery(created.id)!!
+        assertTrue(viaLoad.recovered)
+        assertEquals("未保存修改", viaLoad.project.name)
+
+        val accepted = store.acceptRecovery(created.id)!!
+        assertEquals("未保存修改", accepted.name)
+        assertNull(store.pendingRecovery(created.id))
+        assertFalse(File(dir, "project.json.tmp").exists())
+        assertFalse(File(dir, "dirty").exists())
+        assertEquals(1, store.versions(created.id).size)
+
+        val again = accepted.copy(name = "再次修改")
+        assertTrue(store.stageRecovery(again))
+        assertEquals("再次修改", store.pendingRecovery(created.id)!!.name)
+        store.discardRecovery(created.id)
+        assertNull(store.pendingRecovery(created.id))
+        assertEquals("未保存修改", store.load(created.id)!!.name)
+    }
+
+    @Test
+    fun stagingAnUnchangedProjectIsNotOfferedAsRecovery() {
+        val store = store()
+        val created = store.create("草稿")
+        assertTrue(store.stageRecovery(created))
+        assertNull(store.pendingRecovery(created.id))
+        assertTrue(store.pendingRecoveries().isEmpty())
+    }
+
+    @Test
+    fun projectSizeCountsProjectDirectoryFiles() {
+        val store = store()
+        val created = store.create("大小")
+        val media = File(temp.root, "projects/${created.id}/media")
+        media.mkdirs()
+        File(media, "clip.bin").writeBytes(ByteArray(4_096))
+        val size = store.projectSizeBytes(created.id)
+        assertTrue(size >= 4_096L)
+        assertEquals(0L, store.projectSizeBytes("missing"))
+    }
 }

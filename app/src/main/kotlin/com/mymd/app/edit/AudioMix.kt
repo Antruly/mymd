@@ -1,7 +1,9 @@
 package com.mymd.app.edit
 
 import com.mymd.app.model.Clip
+import com.mymd.app.model.DenoisePreset
 import com.mymd.app.model.KeyframeEval
+import com.mymd.app.model.VoicePreset
 import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.durationMs
 import com.mymd.app.model.endMs
@@ -107,6 +109,10 @@ object AudioMix {
          * concat bed), so it gets only a volume stage and no delay.
          */
         val timed: Boolean = false,
+        /** 变声 preset applied on export (issue #104); preview stays dry. */
+        val voice: VoicePreset? = null,
+        /** 降噪 preset applied on export (issue #104); preview stays dry. */
+        val denoise: DenoisePreset? = null,
     )
 
     /**
@@ -126,12 +132,23 @@ object AudioMix {
                 // The envelope is in source time (issue #70), so it runs
                 // before `atempo` changes the stream's time base.
                 graph.append(input.volumeExpr ?: "volume=${decimal(gain)}")
+                val effects = effectChain(input.voice, input.denoise)
+                if (effects.isNotEmpty()) {
+                    graph.append(",aresample=48000,").append(effects)
+                }
                 if (speed != 1f) graph.append(",${TimelineExportPlan.atempoChain(speed)}")
             } else {
                 graph.append(input.volumeExpr ?: "volume=${decimal(gain)}")
             }
             if (!input.timed) {
                 val duration = input.durationMs.coerceAtLeast(1L)
+                val effects = effectChain(input.voice, input.denoise)
+                if (effects.isNotEmpty()) {
+                    // 变速 changes the stream length; pad/trim back to the
+                    // timeline slot before fades and the mixer (issue #104).
+                    val d = seconds(duration)
+                    graph.append(",apad=whole_dur=$d,atrim=start=0:end=$d")
+                }
                 val fadeIn = input.fadeInMs.coerceIn(0, MAX_FADE_MS)
                 val fadeOut = input.fadeOutMs.coerceIn(0, MAX_FADE_MS)
                 if (fadeIn > 0) {
@@ -160,6 +177,68 @@ object AudioMix {
             ",alimiter=limit=${decimal(LIMITER_LIMIT)}:level=false[$outputLabel];",
         )
         return graph.toString()
+    }
+
+    // ---- 变声 / 降噪 (issue #104) ------------------------------------------
+
+    /**
+     * ffmpeg filter stages for [voice] (one of the six presets) and [denoise]
+     * (afftdn 弱/中/强). Denoise runs first so the voice effect works on the
+     * cleaned signal. These are offline approximations built from the local
+     * ffmpeg-kit filters; no neural model or network asset is used, and the
+     * preview plays the dry source.
+     */
+    fun effectChain(voice: VoicePreset?, denoise: DenoisePreset?): String {
+        val stages = ArrayList<String>(2)
+        if (denoise != null) stages += denoiseFilter(denoise)
+        if (voice != null) stages += voiceFilter(voice)
+        return stages.joinToString(",")
+    }
+
+    /** True when [voice] or [denoise] asks the exporter for a filter pass. */
+    fun hasEffect(voice: VoicePreset?, denoise: DenoisePreset?): Boolean =
+        voice != null || denoise != null
+
+    /** One `afftdn` stage: stronger presets raise both reduction and floor. */
+    fun denoiseFilter(denoise: DenoisePreset): String =
+        "afftdn=nr=${denoise.nr}:nf=${denoise.nf}:nt=w"
+
+    /** One voice preset's ffmpeg filter chain at 48 kHz stereo. */
+    fun voiceFilter(voice: VoicePreset): String = when (voice) {
+        // Pitch down with asetrate, then restore the original duration.
+        VoicePreset.UNCLE ->
+            "asetrate=48000*0.78,aresample=48000,atempo=1.2820513"
+        // Pitch up for a brighter, child-like voice.
+        VoicePreset.LOLI ->
+            "asetrate=48000*1.28,aresample=48000,atempo=0.78125"
+        // Flatten the FFT phase (all bins phase 0) for a metallic robot.
+        VoicePreset.ROBOT ->
+            "afftfilt=real='hypot(re\\,im)*sin(0)':imag='hypot(re\\,im)*cos(0)'" +
+                ":win_size=1024:overlap=0.8"
+        // Short multi-tap reflections: dense, room-like.
+        VoicePreset.REVERB ->
+            "aecho=0.8:0.85:40|55|70:0.35|0.25|0.15"
+        // Two long, clearly separated echoes.
+        VoicePreset.ECHO ->
+            "aecho=0.8:0.9:400|800:0.45|0.25"
+        // Pitch-preserving tempo change; the exporter pads the slot back.
+        VoicePreset.SPEED -> "atempo=1.3"
+    }
+
+    /**
+     * [effectChain] followed by a pad/trim to exactly [durationMs], used by
+     * the GL audio exporter after its timeline resample so segments stay the
+     * same length as their clips (issue #104). Empty without an effect.
+     */
+    fun effectChainTrimmed(
+        voice: VoicePreset?,
+        denoise: DenoisePreset?,
+        durationMs: Long,
+    ): String {
+        val chain = effectChain(voice, denoise)
+        if (chain.isEmpty()) return ""
+        val d = seconds(durationMs.coerceAtLeast(1L))
+        return "$chain,apad=whole_dur=$d,atrim=start=0:end=$d"
     }
 
     /** Milliseconds as seconds for ffmpeg, e.g. 3500 -> `3.500`. */

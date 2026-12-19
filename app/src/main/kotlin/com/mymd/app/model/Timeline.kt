@@ -156,6 +156,42 @@ enum class BeautyPreset(val label: String, val levels: Beauty) {
 }
 
 /**
+ * 变声 presets of one audible clip (issue #104). All six are rendered by
+ * local ffmpeg filters on export only; ExoPlayer preview plays the dry
+ * source, as stated in the panel. No cloud model or network asset is used.
+ */
+enum class VoicePreset(val label: String) {
+    UNCLE("大叔"),
+    LOLI("萝莉"),
+    ROBOT("机器人"),
+    REVERB("混响"),
+    ECHO("回声"),
+    SPEED("变速"),
+    ;
+
+    companion object {
+        fun from(name: String?): VoicePreset? =
+            entries.firstOrNull { it.name == name }
+    }
+}
+
+/**
+ * 降噪 levels (issue #104) mapped to ffmpeg `afftdn` parameters. The offline
+ * spectral filter needs no trained model; the panel says so.
+ */
+enum class DenoisePreset(val label: String, val nr: Int, val nf: Int) {
+    WEAK("弱", nr = 6, nf = -35),
+    MEDIUM("中", nr = 12, nf = -28),
+    STRONG("强", nr = 18, nf = -22),
+    ;
+
+    companion object {
+        fun from(name: String?): DenoisePreset? =
+            entries.firstOrNull { it.name == name }
+    }
+}
+
+/**
  * 画布背景 (issue #102): what fills the part of the project frame a
  * letterboxed source leaves empty. Shown only when the current material's
  * aspect ratio differs from the project frame's. [BLUR] samples the current
@@ -485,6 +521,10 @@ data class Clip(
     val chromaKey: ChromaKey? = null,
     /** 美颜 of a visual clip (issue #103); null keeps the picture unchanged. */
     val beauty: Beauty? = null,
+    /** 变声 of an audible clip (issue #104); export-only, preview is dry. */
+    val voice: VoicePreset? = null,
+    /** 降噪 of an audible clip (issue #104); export-only, preview is dry. */
+    val denoise: DenoisePreset? = null,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -1791,6 +1831,8 @@ object TimelineJson {
                 put("rosy", beauty.rosy)
             })
         }
+        clip.voice?.let { put("voice", it.name) }
+        clip.denoise?.let { put("denoise", it.name) }
         if (clip.blend != BlendMode.NORMAL) put("blend", clip.blend.name)
         clip.mask?.takeIf { it.isActive }?.normalized()?.let { mask ->
             put("mask", JSONObject().apply {
@@ -1938,6 +1980,8 @@ object TimelineJson {
                     rosy = beauty.optInt("rosy", Beauty.DEFAULT_ROSY),
                 ).normalized().takeIf { !it.isNeutral }
             },
+            voice = VoicePreset.from(json.optString("voice")),
+            denoise = DenoisePreset.from(json.optString("denoise")),
             blend = BlendMode.from(json.optString("blend")),
             mask = json.optJSONObject("mask")?.let { mask ->
                 MaskSpec(

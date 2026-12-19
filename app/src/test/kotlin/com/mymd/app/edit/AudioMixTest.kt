@@ -1,6 +1,9 @@
 package com.mymd.app.edit
 
 import com.mymd.app.model.Clip
+import com.mymd.app.model.DenoisePreset
+import com.mymd.app.model.TimelineJson
+import com.mymd.app.model.VoicePreset
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.Project
@@ -135,6 +138,127 @@ class AudioMixTest {
         assertTrue(graph.contains("alimiter=limit=0.89:level=false"))
         // Only one gain stage per source: the clip volume appears once.
         assertEquals(1, Regex("volume=").findAll(graph).count())
+    }
+
+    @Test
+    fun sixVoicePresetsMapToDistinctFfmpegFilters() {
+        assertEquals(6, VoicePreset.entries.size)
+        assertEquals(
+            listOf("大叔", "萝莉", "机器人", "混响", "回声", "变速"),
+            VoicePreset.entries.map { it.label },
+        )
+        assertTrue(AudioMix.voiceFilter(VoicePreset.UNCLE).contains("asetrate=48000*0.78"))
+        assertTrue(AudioMix.voiceFilter(VoicePreset.UNCLE).contains("atempo=1.2820513"))
+        assertTrue(AudioMix.voiceFilter(VoicePreset.LOLI).contains("asetrate=48000*1.28"))
+        assertTrue(AudioMix.voiceFilter(VoicePreset.LOLI).contains("atempo=0.78125"))
+        assertTrue(AudioMix.voiceFilter(VoicePreset.ROBOT).contains("afftfilt="))
+        assertTrue(AudioMix.voiceFilter(VoicePreset.REVERB).contains("aecho=0.8:0.85:40|55|70"))
+        assertTrue(AudioMix.voiceFilter(VoicePreset.ECHO).contains("aecho=0.8:0.9:400|800"))
+        assertEquals("atempo=1.3", AudioMix.voiceFilter(VoicePreset.SPEED))
+        assertEquals(6, VoicePreset.entries.map { AudioMix.voiceFilter(it) }.toSet().size)
+    }
+
+    @Test
+    fun denoisePresetsUseAfftdnWithIncreasingStrength() {
+        assertEquals(listOf("弱", "中", "强"), DenoisePreset.entries.map { it.label })
+        assertEquals("afftdn=nr=6:nf=-35:nt=w", AudioMix.denoiseFilter(DenoisePreset.WEAK))
+        assertEquals("afftdn=nr=12:nf=-28:nt=w", AudioMix.denoiseFilter(DenoisePreset.MEDIUM))
+        assertEquals("afftdn=nr=18:nf=-22:nt=w", AudioMix.denoiseFilter(DenoisePreset.STRONG))
+        val levels = DenoisePreset.entries
+        assertTrue(levels[0].nr < levels[1].nr && levels[1].nr < levels[2].nr)
+        assertTrue(levels[0].nf < levels[1].nf && levels[1].nf < levels[2].nf)
+    }
+
+    @Test
+    fun effectChainOrdersDenoiseBeforeVoiceAndTrimsToClipSlot() {
+        val chain = AudioMix.effectChain(VoicePreset.ECHO, DenoisePreset.MEDIUM)
+        val denoiseAt = chain.indexOf("afftdn=")
+        val voiceAt = chain.indexOf("aecho=")
+        assertTrue(denoiseAt >= 0 && denoiseAt < voiceAt)
+        assertTrue(AudioMix.hasEffect(null, DenoisePreset.WEAK))
+        assertTrue(AudioMix.hasEffect(VoicePreset.SPEED, null))
+        assertFalse(AudioMix.hasEffect(null, null))
+        assertEquals("", AudioMix.effectChain(null, null))
+        assertEquals("", AudioMix.effectChainTrimmed(null, null, 2_000L))
+        val trimmed = AudioMix.effectChainTrimmed(VoicePreset.SPEED, null, 2_000L)
+        assertEquals(
+            "atempo=1.3,apad=whole_dur=2.000,atrim=start=0:end=2.000",
+            trimmed,
+        )
+    }
+
+    @Test
+    fun mixGraphAppliesEffectsBetweenVolumeAndSpeedWithSlotPadding() {
+        val graph = AudioMix.mixGraph(
+            listOf(
+                AudioMix.Input(
+                    label = "0:a",
+                    startMs = 500L,
+                    durationMs = 2_000L,
+                    volume = 0.8f,
+                    fadeInMs = 200,
+                    speed = 1.5f,
+                    voice = VoicePreset.UNCLE,
+                    denoise = DenoisePreset.WEAK,
+                ),
+            ),
+        )
+        val volumeAt = graph.indexOf("volume=0.8")
+        val denoiseAt = graph.indexOf("afftdn=nr=6:nf=-35:nt=w")
+        val voiceAt = graph.indexOf("asetrate=48000*0.78")
+        val speedAt = graph.indexOf("atempo=1.5")
+        val padAt = graph.indexOf("apad=whole_dur=2.000,atrim=start=0:end=2.000")
+        val fadeAt = graph.indexOf("afade=t=in")
+        assertTrue(volumeAt in 0 until denoiseAt)
+        assertTrue(denoiseAt in 0 until voiceAt)
+        assertTrue(voiceAt in 0 until speedAt)
+        assertTrue(speedAt in 0 until padAt)
+        assertTrue(padAt in 0 until fadeAt)
+        // Pre-effect resample to 48 kHz so asetrate's base matches the preset.
+        assertTrue(graph.contains("aresample=48000,afftdn="))
+    }
+
+    @Test
+    fun videoClipEffectsLandInVideoAudioChainOfExportPlan() {
+        val video = Clip(
+            id = "v1",
+            sourcePath = "/video/v.mp4",
+            sourceDurationMs = 4_000L,
+            inMs = 0L,
+            outMs = 4_000L,
+            timelineStartMs = 0L,
+            voice = VoicePreset.ECHO,
+            denoise = DenoisePreset.STRONG,
+        )
+        val p = project(Track("v", TrackKind.VIDEO, listOf(video)))
+        val args = TimelineExportPlan.build(
+            project = p,
+            output = "/tmp/out.mp4",
+            textFiles = emptyMap(),
+            fontFile = "",
+        )
+        val filter = args[args.indexOf("-filter_complex") + 1]
+        val denoiseAt = filter.indexOf("afftdn=nr=18:nf=-22:nt=w")
+        val voiceAt = filter.indexOf("aecho=0.8:0.9:400|800:0.45|0.25")
+        assertTrue(denoiseAt in 0 until voiceAt)
+        assertTrue(filter.contains("apad=whole_dur=4.000,atrim=start=0:end=4.000"))
+    }
+
+    @Test
+    fun clipVoiceAndDenoiseSurviveJsonRoundTrip() {
+        val c = clip().copy(voice = VoicePreset.LOLI, denoise = DenoisePreset.STRONG)
+        val p = project(Track("a1", TrackKind.AUDIO, listOf(c)))
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))
+        assertTrue(decoded != null)
+        val out = decoded!!.tracks.single().clips.single()
+        assertEquals(VoicePreset.LOLI, out.voice)
+        assertEquals(DenoisePreset.STRONG, out.denoise)
+        // Old projects without the keys load as dry / no denoise.
+        val plain = TimelineJson.decode(
+            TimelineJson.encode(project(Track("a1", TrackKind.AUDIO, listOf(clip())))),
+        )!!.tracks.single().clips.single()
+        assertEquals(null, plain.voice)
+        assertEquals(null, plain.denoise)
     }
 
     @Test

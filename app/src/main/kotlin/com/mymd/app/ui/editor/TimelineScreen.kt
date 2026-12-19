@@ -208,6 +208,7 @@ import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
+import com.mymd.app.model.DenoisePreset
 import com.mymd.app.model.EffectPreset
 import com.mymd.app.model.FilterPreset
 import com.mymd.app.model.LutRef
@@ -256,6 +257,7 @@ import com.mymd.app.model.TransitionKind
 import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.VaultClipSupport
 import com.mymd.app.model.VaultEntry
+import com.mymd.app.model.VoicePreset
 import com.mymd.app.model.addClip
 import com.mymd.app.model.addClipToTrack
 import com.mymd.app.model.addEffectItem
@@ -366,6 +368,13 @@ internal enum class TextPanelTab(val label: String) {
     PRESET("花字"),
     ANIMATION("动画"),
     POSITION("位置"),
+}
+
+/** The pages of the 音频 panel (issue #104): 音量 / 变声 / 降噪. */
+internal enum class AudioPanelTab(val label: String) {
+    VOLUME("音量"),
+    VOICE("变声"),
+    DENOISE("降噪"),
 }
 
 /**
@@ -511,6 +520,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var chromaPicking by remember { mutableStateOf(false) }
     var panelFraction by remember { mutableFloatStateOf(0.5f) }
     var textPanelTab by remember { mutableStateOf(TextPanelTab.STYLE) }
+    // 音频 panel page (issue #104): 音量 / 变声 / 降噪.
+    var audioPanelTab by remember { mutableStateOf(AudioPanelTab.VOLUME) }
     // Imported LUTs shown in the 滤镜 picker; refreshed after an import (issue #84).
     var importedLuts by remember { mutableStateOf<List<LutEntry>>(emptyList()) }
     var lutImporting by remember { mutableStateOf(false) }
@@ -1660,6 +1671,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     fun beautyEligible(clip: Clip?, kind: TrackKind?): Boolean =
         clip != null && kind == TrackKind.VIDEO && clip.sourcePath.isNotBlank()
 
+    /** 变声 / 降噪 apply to audible clips on VIDEO or AUDIO tracks (#104). */
+    fun audioEffectEligible(clip: Clip?, kind: TrackKind?): Boolean =
+        clip != null && (kind == TrackKind.AUDIO || kind == TrackKind.VIDEO) &&
+            clip.sourcePath.isNotBlank()
+
     /** Opens one secondary panel; never stacks two panels. */
     fun openPanel(kind: EditorPanelKind, tab: TextPanelTab? = null) {
         playback.pause()
@@ -1668,6 +1684,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         panelFraction = 0.5f
         chromaPicking = false
         if (tab != null) textPanelTab = tab
+        if (kind == EditorPanelKind.AUDIO) audioPanelTab = AudioPanelTab.VOLUME
     }
 
     /** `比例` applies a preset frame to the project (#68). */
@@ -2822,7 +2839,21 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 else -> emptyList()
             }
             val activeTab = textPanelTab.takeIf { it in textTabs } ?: TextPanelTab.STYLE
-            val tabs = textTabs.map { it.label }
+            val audioTabs = if (kind == EditorPanelKind.AUDIO) {
+                AudioPanelTab.entries
+            } else {
+                emptyList()
+            }
+            val tabs = when (kind) {
+                EditorPanelKind.TEXT, EditorPanelKind.STICKER -> textTabs.map { it.label }
+                EditorPanelKind.AUDIO -> audioTabs.map { it.label }
+                else -> emptyList()
+            }
+            val selectedTab = when (kind) {
+                EditorPanelKind.TEXT, EditorPanelKind.STICKER -> tabs.indexOf(activeTab.label)
+                EditorPanelKind.AUDIO -> audioTabs.indexOf(audioPanelTab).coerceAtLeast(0)
+                else -> 0
+            }
             SecondaryPanel(
                 title = kind.title,
                 subtitle = when (kind) {
@@ -2830,7 +2861,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         clip?.text?.text?.takeIf { it.isNotBlank() }
                             ?: clip?.stickerPath?.substringAfterLast('/')
                     EditorPanelKind.ANIMATION -> "关键帧与动画"
-                    EditorPanelKind.AUDIO -> "音量、淡入淡出与分离"
+                    EditorPanelKind.AUDIO -> "音量 · 变声 · 降噪 · 变声/降噪仅导出，预览为干声"
                     EditorPanelKind.ADJUST -> "亮度 · 对比 · 饱和 · 色温 · 锐化"
                     EditorPanelKind.BLEND -> "当前片段的混合模式"
                     EditorPanelKind.MASK -> "线性 · 矩形 · 圆形 · 爱心"
@@ -2848,9 +2879,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 },
                 scrimClickable = !(kind == EditorPanelKind.CHROMA && chromaPicking),
                 tabs = tabs,
-                selectedTab = tabs.indexOf(activeTab.label),
+                selectedTab = selectedTab,
                 onSelectTab = { index ->
-                    textTabs.getOrNull(index)?.let { textPanelTab = it }
+                    when (kind) {
+                        EditorPanelKind.AUDIO ->
+                            audioTabs.getOrNull(index)?.let { audioPanelTab = it }
+                        else ->
+                            textTabs.getOrNull(index)?.let { textPanelTab = it }
+                    }
                 },
             ) {
                 when (kind) {
@@ -3024,42 +3060,80 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         }
                     }
 
-                    EditorPanelKind.AUDIO -> AudioPanel(
-                        clip = clip,
-                        clipKind = selectedClipKind,
-                        playheadMs = playback.playheadMs,
-                        originalAudio = current?.originalAudio ?: true,
-                        extracting = extracting,
-                        recordEnabled = micGranted || !recordDenied,
-                        recordHint = when {
-                            recordDenied -> "麦克风权限未授予，录音已禁用。"
-                            !micGranted -> "首次录音需要授权麦克风。"
-                            else -> null
-                        },
-                        onRecord = {
-                            if (micGranted) startVoiceTake() else recordRationale = true
-                        },
-                        onOpenRecordSettings = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        android.net.Uri.parse("package:${context.packageName}"),
-                                    ),
+                    EditorPanelKind.AUDIO -> when (audioPanelTab) {
+                        AudioPanelTab.VOLUME -> AudioPanel(
+                            clip = clip,
+                            clipKind = selectedClipKind,
+                            playheadMs = playback.playheadMs,
+                            originalAudio = current?.originalAudio ?: true,
+                            extracting = extracting,
+                            recordEnabled = micGranted || !recordDenied,
+                            recordHint = when {
+                                recordDenied -> "麦克风权限未授予，录音已禁用。"
+                                !micGranted -> "首次录音需要授权麦克风。"
+                                else -> null
+                            },
+                            onRecord = {
+                                if (micGranted) startVoiceTake() else recordRationale = true
+                            },
+                            onOpenRecordSettings = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            android.net.Uri.parse("package:${context.packageName}"),
+                                        ),
+                                    )
+                                }
+                            },
+                            onClipChange = { updated ->
+                                commitEdit { p -> p.updateClip(updated.id) { updated } }
+                            },
+                            onClipLive = { applyClipLive(it) },
+                            onEditStart = { beginEdit() },
+                            onEditEnd = { finishEdit() },
+                            onToggleOriginalAudio = {
+                                commitEdit { p -> p.copy(originalAudio = !p.originalAudio) }
+                            },
+                            onSeparate = { target -> separateAudio(target) },
+                        )
+
+                        AudioPanelTab.VOICE -> {
+                            val target = clip?.takeIf {
+                                audioEffectEligible(it, selectedClipKind)
+                            }
+                            if (target == null) {
+                                PanelHint("选择一个视频或音频片段以设置变声")
+                            } else {
+                                VoicePanel(
+                                    voice = target.voice,
+                                    onPick = { next ->
+                                        commitEdit { p ->
+                                            p.updateClip(target.id) { it.copy(voice = next) }
+                                        }
+                                    },
                                 )
                             }
-                        },
-                        onClipChange = { updated ->
-                            commitEdit { p -> p.updateClip(updated.id) { updated } }
-                        },
-                        onClipLive = { applyClipLive(it) },
-                        onEditStart = { beginEdit() },
-                        onEditEnd = { finishEdit() },
-                        onToggleOriginalAudio = {
-                            commitEdit { p -> p.copy(originalAudio = !p.originalAudio) }
-                        },
-                        onSeparate = { target -> separateAudio(target) },
-                    )
+                        }
+
+                        AudioPanelTab.DENOISE -> {
+                            val target = clip?.takeIf {
+                                audioEffectEligible(it, selectedClipKind)
+                            }
+                            if (target == null) {
+                                PanelHint("选择一个视频或音频片段以设置降噪")
+                            } else {
+                                DenoisePanel(
+                                    denoise = target.denoise,
+                                    onPick = { next ->
+                                        commitEdit { p ->
+                                            p.updateClip(target.id) { it.copy(denoise = next) }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
 
                     EditorPanelKind.ADJUST -> ColorAdjustPanel(
                         adjust = current?.colorAdjust ?: ColorAdjust(),
@@ -8313,6 +8387,100 @@ private fun AudioPanel(
                 text = "视频片段的声音不导出，音频轨不受影响。",
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.Audio,
+            )
+        }
+    }
+}
+
+/**
+ * 变声 page of the 音频 panel (issue #104): six export-only ffmpeg presets.
+ * The preview plays the dry source, which the hint and panel subtitle state.
+ */
+@Composable
+private fun VoicePanel(
+    voice: VoicePreset?,
+    onPick: (VoicePreset?) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PanelHint(
+            "变声仅在导出时由本机 ffmpeg 滤镜处理，预览播放为干声（原始声音）；" +
+                "6 种预设均为离线滤波近似，不使用云端变声模型或网络素材。",
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TimeChip(label = "关闭", active = voice == null, onClick = { onPick(null) })
+            VoicePreset.entries.forEach { preset ->
+                TimeChip(
+                    label = preset.label,
+                    active = voice == preset,
+                    onClick = { onPick(preset) },
+                )
+            }
+        }
+        Text(
+            text = if (voice == null) "当前：关闭（干声）" else "当前：${voice.label}",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (voice != null) Palette.Audio else Palette.Muted,
+        )
+        if (voice != null) {
+            Text(
+                text = "导出滤镜：${AudioMix.voiceFilter(voice)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+        Text(
+            text = "可在「降噪」页叠加降噪；导出时先降噪再变声。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+    }
+}
+
+/**
+ * 降噪 page of the 音频 panel (issue #104): afftdn 弱/中/强, export-only.
+ */
+@Composable
+private fun DenoisePanel(
+    denoise: DenoisePreset?,
+    onPick: (DenoisePreset?) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PanelHint(
+            "降噪仅在导出时由本机 ffmpeg afftdn 频谱门限滤镜处理，预览播放为干声（原始声音）；" +
+                "弱/中/强为离线参数近似，不内置神经网络降噪模型。",
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TimeChip(label = "关闭", active = denoise == null, onClick = { onPick(null) })
+            DenoisePreset.entries.forEach { preset ->
+                TimeChip(
+                    label = preset.label,
+                    active = denoise == preset,
+                    onClick = { onPick(preset) },
+                )
+            }
+        }
+        Text(
+            text = if (denoise == null) "当前：关闭（干声）" else "当前：${denoise.label}",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (denoise != null) Palette.Audio else Palette.Muted,
+        )
+        if (denoise != null) {
+            Text(
+                text = "导出滤镜：${AudioMix.denoiseFilter(denoise)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
             )
         }
     }

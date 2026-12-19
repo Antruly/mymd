@@ -243,6 +243,8 @@ object TimelineExportPlan {
                     fallback = clip.volume,
                     sourceSpanMs = (clip.outMs - clip.inMs).coerceAtLeast(0L),
                 ),
+                voice = clip.voice,
+                denoise = clip.denoise,
             )
         }
         val hasAudio = mixInputs.isNotEmpty()
@@ -618,6 +620,7 @@ object TimelineExportPlan {
                     fallback = clip.volume,
                     sourceSpanMs = sourceSpan,
                 )
+                val effects = AudioMix.effectChain(clip.voice, clip.denoise)
                 "[$clipIndex:a]atrim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)}," +
                     "asetpts=PTS-STARTPTS" +
                     (if (envelope != null) {
@@ -627,7 +630,15 @@ object TimelineExportPlan {
                     } else {
                         ""
                     }) +
+                    // 变声 / 降噪 are export-only ffmpeg filters (issue #104).
+                    // Resample to 48 kHz first so asetrate's 48000 base holds.
+                    (if (effects.isNotEmpty()) ",aresample=48000,$effects" else "") +
                     (if (speed != 1f) ",${atempoChain(speed)}" else "") +
+                    (if (effects.isNotEmpty()) {
+                        ",apad=whole_dur=$durationSec,atrim=start=0:end=$durationSec"
+                    } else {
+                        ""
+                    }) +
                     fadeInFilter + fadeOutFilter +
                     ",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
             }

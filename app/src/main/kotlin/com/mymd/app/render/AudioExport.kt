@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
 import com.mymd.app.edit.AudioMix
+import com.mymd.app.edit.FfmpegEditor
 import com.mymd.app.model.Clip
 import com.mymd.app.model.Project
 import com.mymd.app.model.TrackKind
@@ -167,7 +168,14 @@ internal object AudioExport {
             val frames = (source.clip.durationMs() * SAMPLE_RATE / 1000L).toInt()
                 .coerceAtLeast(0)
             if (frames > 0) {
-                segments += Segment(source.clip, source.originalAudio, timeline, frames)
+                // 变声 / 降噪 (issue #104) run only on export through the
+                // same ffmpeg filter chain as the compatibility exporter.
+                val audible = if (AudioMix.hasEffect(source.clip.voice, source.clip.denoise)) {
+                    applyExportEffects(source.clip, timeline, frames, tempDir, index, cancelled)
+                } else {
+                    timeline
+                }
+                segments += Segment(source.clip, source.originalAudio, audible, frames)
             }
             onProgress(0.35f + 0.35f * (index + 1) / decoded.size)
         }
@@ -420,6 +428,64 @@ internal object AudioExport {
                         j++
                     }
                     output.write(bytes.array(), 0, bytes.position())
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs the shared [AudioMix.effectChainTrimmed] over the timeline-aligned
+     * segment with the bundled ffmpeg-kit, then pads/truncates the raw f32le
+     * result to exactly [frames] stereo frames so the mixer never drifts.
+     * Export-only: the preview player keeps playing the dry source.
+     */
+    private fun applyExportEffects(
+        clip: Clip,
+        input: File,
+        frames: Int,
+        tempDir: File,
+        index: Int,
+        cancelled: () -> Boolean,
+    ): File {
+        val filter = AudioMix.effectChainTrimmed(clip.voice, clip.denoise, clip.durationMs())
+        val output = File(tempDir, "seg-$index.fx.f32")
+        val args = listOf(
+            "-y",
+            "-f", "f32le",
+            "-ar", SAMPLE_RATE.toString(),
+            "-ac", CHANNELS.toString(),
+            "-i", input.absolutePath,
+            "-af", filter,
+            "-f", "f32le",
+            "-ar", SAMPLE_RATE.toString(),
+            "-ac", CHANNELS.toString(),
+            output.absolutePath,
+        )
+        val result = FfmpegEditor().run(args, clip.durationMs(), onProgress = {})
+        checkCancelled(cancelled)
+        if (!result.ok) {
+            Log.w(TAG, "audio filter failed for ${clip.id}: ${result.error}")
+            throw IllegalStateException("音频滤镜处理失败：${result.error ?: "未知错误"}")
+        }
+        normalizeF32(output, frames.toLong() * CHANNELS * 4L)
+        return output
+    }
+
+    /** Pads with silence or trims [file] to exactly [expectedBytes]. */
+    private fun normalizeF32(file: File, expectedBytes: Long) {
+        check(file.isFile) { "音频滤镜没有生成输出" }
+        RandomAccessFile(file, "rw").use { raf ->
+            val length = raf.length()
+            if (length > expectedBytes) {
+                raf.setLength(expectedBytes)
+            } else if (length < expectedBytes) {
+                raf.seek(length)
+                val zeros = ByteArray(8192)
+                var remaining = expectedBytes - length
+                while (remaining > 0) {
+                    val count = min(remaining, zeros.size.toLong()).toInt()
+                    raf.write(zeros, 0, count)
+                    remaining -= count
                 }
             }
         }

@@ -904,8 +904,8 @@ private fun DrawScope.drawStrip(
         tick += step
     }
 
-    // Beat ruler (EDITOR-SPEC §11, issue #20): thin ticks above the lanes,
-    // visible only while the project's 节拍 toggle is on.
+    // Persisted beat markers on the ruler (issues #20/#105): a faint guide
+    // through the ruler plus a bright head so every detected beat is visible.
     if (showBeats && beats.isNotEmpty()) {
         StripWindowMath.itemsInWindow(
             items = beats,
@@ -916,10 +916,21 @@ private fun DrawScope.drawStrip(
             val x = originPx + (beatMs / 1000f - offsetSec) * pps
             if (x >= originPx && x <= width) {
                 drawLine(
-                    color = Palette.Vault.copy(alpha = 0.9f),
+                    color = Palette.Accent2.copy(alpha = 0.45f),
+                    start = Offset(x, rulerPx * 0.35f),
+                    end = Offset(x, rulerPx),
+                    strokeWidth = 1f * densityPx,
+                )
+                drawLine(
+                    color = Palette.Accent2,
                     start = Offset(x, 0f),
-                    end = Offset(x, 6f * densityPx),
-                    strokeWidth = 1.5f * densityPx,
+                    end = Offset(x, 9f * densityPx),
+                    strokeWidth = 2f * densityPx,
+                )
+                drawCircle(
+                    color = Palette.Accent2,
+                    radius = 2.5f * densityPx,
+                    center = Offset(x, 5f * densityPx),
                 )
             }
         }

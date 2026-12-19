@@ -1,6 +1,7 @@
 package com.mymd.app.render
 
 import com.mymd.app.model.CanvasBackgroundMode
+import com.mymd.app.model.BeatPulse
 import com.mymd.app.model.Beauty
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
@@ -359,7 +360,7 @@ object RenderPlanBuilder {
             startMs = placed.startMs,
             endMs = placed.endMs,
             transform = LayerTransform(
-                rect = pictureRect(project, clip, localMs, size),
+                rect = pictureRect(project, clip, localMs, size, atMs),
                 rotation = KeyframeEval.valueAt(clip, KeyframeEval.ROTATION, localMs),
             ),
             opacity = alpha,
@@ -624,13 +625,21 @@ object RenderPlanBuilder {
         clip: Clip,
         localMs: Long,
         size: SizePx,
+        timelineMs: Long,
     ): LayerRect {
         val fw = project.width.toFloat()
         val fh = project.height.toFloat()
         val srcW = if (size.width > 0) size.width.toFloat() else fw
         val srcH = if (size.height > 0) size.height.toFloat() else fh
         val fit = minOf(fw / srcW, fh / srcH)
-        val scale = KeyframeEval.valueAt(clip, KeyframeEval.SCALE, localMs)
+        // 节拍缩放脉冲 (issue #105): evaluated here in the one plan builder so
+        // preview and GL export share the same geometry.
+        val pulse = if (project.beatPulse) {
+            BeatPulse.scaleAt(project.markers, timelineMs)
+        } else {
+            1f
+        }
+        val scale = KeyframeEval.valueAt(clip, KeyframeEval.SCALE, localMs) * pulse
         val x = KeyframeEval.valueAt(clip, KeyframeEval.X, localMs)
         val y = KeyframeEval.valueAt(clip, KeyframeEval.Y, localMs)
         return LayerRect.centred(

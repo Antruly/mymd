@@ -202,6 +202,7 @@ import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.upscaleWarning
 import com.mymd.app.model.Beauty
 import com.mymd.app.model.BeautyPreset
+import com.mymd.app.model.BeatSliceOptions
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.CanvasBackground
 import com.mymd.app.model.CanvasBackgroundMode
@@ -225,6 +226,7 @@ import com.mymd.app.model.MAX_FADE_MS
 import com.mymd.app.model.MAX_TEXT_ANIM_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_CLIP_SPEED
+import com.mymd.app.model.Marker
 import com.mymd.app.model.MaskShape
 import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
@@ -263,14 +265,19 @@ import com.mymd.app.model.addClipToTrack
 import com.mymd.app.model.addEffectItem
 import com.mymd.app.model.addTrack
 import com.mymd.app.model.addVideoClip
+import com.mymd.app.model.applyBeatEdit
+import com.mymd.app.model.beatBpmOf
+import com.mymd.app.model.beatTimesForClip
 import com.mymd.app.model.builtinStickerLabel
 import com.mymd.app.model.clampPipAlpha
 import com.mymd.app.model.clampPipTransform
+import com.mymd.app.model.clearBeatMarkers
 import com.mymd.app.model.defaultPipTransform
 import com.mymd.app.model.defaultStickerTransform
 import com.mymd.app.model.defaultTrackName
 import com.mymd.app.model.deleteClip
 import com.mymd.app.model.durationMs
+import com.mymd.app.model.effectiveClipWindow
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.duplicateClip
 import com.mymd.app.model.endMs
@@ -283,9 +290,9 @@ import com.mymd.app.model.moveVideoTrack
 import com.mymd.app.model.reflowTracks
 import com.mymd.app.model.respeedClip
 import com.mymd.app.model.sourceSpanMs
-import com.mymd.app.model.sliceClipAtBeats
 import com.mymd.app.model.splitClipDetailed
 import com.mymd.app.model.trackOf
+import com.mymd.app.model.withBeatMarkersForClip
 import com.mymd.app.model.batchAddTransitions
 import com.mymd.app.model.batchDelete
 import com.mymd.app.model.batchDuplicate
@@ -370,11 +377,12 @@ internal enum class TextPanelTab(val label: String) {
     POSITION("位置"),
 }
 
-/** The pages of the 音频 panel (issue #104): 音量 / 变声 / 降噪. */
+/** The pages of the 音频 panel (issues #104/#105): 音量 / 变声 / 降噪 / 踩点. */
 internal enum class AudioPanelTab(val label: String) {
     VOLUME("音量"),
     VOICE("变声"),
     DENOISE("降噪"),
+    BEAT("踩点"),
 }
 
 /**
@@ -496,10 +504,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     // action sheet opened by long-pressing an existing badge.
     var transitionSheetFor by remember { mutableStateOf<String?>(null) }
     var transitionActionsFor by remember { mutableStateOf<String?>(null) }
-    // Beat analysis per clip (issue #20); kept in memory because the ruler is
-    // a session aid. `beatSheetClipId` opens the 卡点 bottom sheet.
+    // 踩点 2.0 (issues #20/#105): analysis results for this session; beat
+    // markers themselves are persisted in Project.markers. `beatTransitionKind`
+    // is the optional transition selected for the next one-click slice.
     var beatAnalyses by remember { mutableStateOf<Map<String, BeatAnalysis>>(emptyMap()) }
-    var beatSheetClipId by remember { mutableStateOf<String?>(null) }
+    var beatTransitionKind by remember { mutableStateOf<String?>(null) }
     var analysingBeats by remember { mutableStateOf(false) }
     // 大触控模式 (EDITOR-SPEC §16, issue #23b): larger clip minimums and
     // lanes; read from shared prefs so the 设置 switch takes effect on return.
@@ -544,7 +553,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     suspend fun loadProject() {
         loading = true
         beatAnalyses = emptyMap()
-        beatSheetClipId = null
+        beatTransitionKind = null
         val loaded = withContext(Dispatchers.IO) { store.loadWithRecovery(projectId) }
         project = loaded?.project
         loading = false
@@ -1044,13 +1053,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     }
 
     /**
-     * `卡点`: decodes the clip's audio off the main thread, then opens the
-     * result sheet. Video clips are analysed through their own audio track;
-     * silent media surfaces the decoder error as a toast (issue #20).
+     * `分析节拍`: decodes the clip's audio off the main thread and persists
+     * the detected beat points as project markers (issue #105). Video clips
+     * are analysed through their own audio track; silent media surfaces the
+     * decoder error as a toast.
      */
     fun analyseBeats(clip: Clip) {
         if (analysingBeats) return
-        beatSheetClipId = clip.id
         analysingBeats = true
         scope.launch {
             val outcome = withContext(Dispatchers.IO) {
@@ -1059,38 +1068,90 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             analysingBeats = false
             val analysis = outcome.getOrNull()
             if (analysis == null) {
-                beatSheetClipId = null
                 showToast("无法读取该片段的音频")
                 return@launch
             }
             beatAnalyses = beatAnalyses + (clip.id to analysis)
-            if (analysis.timelineBeatsMs.isEmpty()) showToast("未检测到节拍")
+            val base = project ?: return@launch
+            val live = base.tracks.flatMap { it.clips }.firstOrNull { it.id == clip.id } ?: clip
+            val next = base.withBeatMarkersForClip(live.id, analysis.timelineBeatsMs)
+            if (next != base) commitEdit { _ -> next }
+            if (analysis.timelineBeatsMs.isEmpty()) {
+                showToast("未检测到节拍")
+            } else {
+                showToast("已生成 ${analysis.timelineBeatsMs.size} 个节拍标记并保存到工程")
+            }
         }
     }
 
     /**
-     * `按节拍切分`: one commit, so one undo entry, and every slice keeps the
-     * clip's transform/text/stickers through [sliceClipAtBeats]. Low-confidence
-     * tracks are not auto-sliced (EDITOR-SPEC §11).
+     * `一键按节拍切片` (issue #105): one commit, so one undo entry. Slices the
+     * selected clip's range at the detected beats, persists its markers, and
+     * optionally adds beat transitions (0.2 s, clamped/skipped per join) and
+     * the RenderPlan zoom pulse. Low-confidence tracks are not auto-sliced
+     * (EDITOR-SPEC §11).
      */
-    fun sliceAtBeats(clip: Clip, analysis: BeatAnalysis) {
-        if (analysis.confidence < BeatDetector.MIN_CONFIDENCE) {
+    fun sliceAtBeats(clip: Clip, analysis: BeatAnalysis?) {
+        val base = project ?: return
+        val live = base.tracks.flatMap { it.clips }.firstOrNull { it.id == clip.id } ?: clip
+        if (analysis != null && analysis.confidence < BeatDetector.MIN_CONFIDENCE) {
             showToast("节拍不明显，建议手动调整")
             return
         }
-        val cuts = analysis.timelineBeatsMs.filter { atMs ->
-            atMs - clip.timelineStartMs >= MIN_CLIP_MS && clip.endMs() - atMs >= MIN_CLIP_MS
+        val (startMs, endMs) = base.effectiveClipWindow(live.id)
+            ?: (live.timelineStartMs to live.endMs())
+        val persisted = base.beatTimesForClip(live.id)
+        val effectiveAnalysis = analysis?.let { result ->
+            val offset = startMs - live.timelineStartMs
+            result.timelineBeatsMs
+                .filter { it > live.timelineStartMs && it < live.endMs() }
+                .map { it + offset }
+        }.orEmpty()
+        val beats = persisted.ifEmpty { effectiveAnalysis }
+        val cuts = beats.filter { atMs ->
+            atMs - startMs >= MIN_CLIP_MS && endMs - atMs >= MIN_CLIP_MS
         }
         if (cuts.isEmpty()) {
             showToast("没有可用的切分点")
             return
         }
-        commitEdit { p ->
-            p.sliceClipAtBeats(clip.id, cuts).copy(showBeats = true)
+        val trackKind = base.trackOf(live.id)?.kind
+        val options = BeatSliceOptions(
+            transitionKind = beatTransitionKind?.takeIf { trackKind == TrackKind.VIDEO },
+            transitionMs = BeatSliceOptions.DEFAULT_BEAT_TRANSITION_MS,
+            pulse = base.beatPulse,
+        )
+        val next = base.applyBeatEdit(live.id, beats, options)
+        if (next == base) {
+            showToast("没有可应用的节拍编辑")
+            return
         }
-        beatSheetClipId = null
+        commitEdit { _ -> next }
         refreshPlayback()
-        showUndoable("已按节拍切分为 ${cuts.size + 1} 段")
+        val transitioned = next.trackOf(live.id)?.clips?.count { piece ->
+            piece.timelineStartMs >= live.timelineStartMs &&
+                piece.timelineStartMs < live.endMs() &&
+                piece.transitionIn != null
+        } ?: 0
+        val message = buildString {
+            append("已按节拍切分为 ${cuts.size + 1} 段")
+            if (transitioned > 0) append(" · 节拍转场 $transitioned 处")
+            if (next.beatPulse) append(" · 缩放脉冲")
+        }
+        showUndoable(message)
+    }
+
+    /** Clears all persisted beat markers and turns the zoom pulse off (#105). */
+    fun clearAllBeatMarkers() {
+        val base = project ?: return
+        val next = base.clearBeatMarkers()
+        if (next == base) {
+            showToast("没有节拍标记")
+            return
+        }
+        commitEdit { _ -> next }
+        refreshPlayback()
+        showToast("已清除节拍标记")
     }
 
     /**
@@ -1461,6 +1522,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         ) {
             scope.launch {
                 snackbarHostState.showSnackbar("美颜仅支持 GL 导出，兼容（ffmpeg）不做近似")
+            }
+            return
+        }
+        if (actual.encoder != ExportEncoder.GL &&
+            current.beatPulse && current.markers.any { it.beat }
+        ) {
+            scope.launch {
+                snackbarHostState.showSnackbar("缩放脉冲仅支持 GL 导出，兼容（ffmpeg）不做近似")
             }
             return
         }
@@ -2345,13 +2414,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     val stripSlot: @Composable (Modifier, Dp, @Composable RowScope.() -> Unit) -> Unit =
         { slotModifier, bandHeight, optionsLeading ->
         if (current != null) {
-            // Ticks only for clips still in this project; slicing keeps the
-            // left piece's id, so its analysis stays on the ruler.
-            val liveIds = current.tracks.flatMap { it.clips }.map { it.id }.toSet()
-            val beatTicks = beatAnalyses
-                .filterKeys { it in liveIds }
-                .values
-                .flatMap { it.timelineBeatsMs }
+            // Persisted beat markers drive the ruler, snap engine and pulse
+            // (issue #105), so they survive reopening the project.
+            val beatTicks = current.markers
+                .filter { it.beat }
+                .map { it.atMs }
                 .distinct()
                 .sorted()
             // Filmstrip cache lives with the project: decoded frames go to
@@ -2861,7 +2928,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         clip?.text?.text?.takeIf { it.isNotBlank() }
                             ?: clip?.stickerPath?.substringAfterLast('/')
                     EditorPanelKind.ANIMATION -> "关键帧与动画"
-                    EditorPanelKind.AUDIO -> "音量 · 变声 · 降噪 · 变声/降噪仅导出，预览为干声"
+                    EditorPanelKind.AUDIO -> "音量 · 变声 · 降噪 · 踩点（离线节拍）"
                     EditorPanelKind.ADJUST -> "亮度 · 对比 · 饱和 · 色温 · 锐化"
                     EditorPanelKind.BLEND -> "当前片段的混合模式"
                     EditorPanelKind.MASK -> "线性 · 矩形 · 圆形 · 爱心"
@@ -3133,6 +3200,25 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 )
                             }
                         }
+
+                        AudioPanelTab.BEAT -> BeatPanel(
+                            clip = clip,
+                            clipKind = selectedClipKind,
+                            project = current,
+                            analysis = clip?.let { beatAnalyses[it.id] },
+                            analysing = analysingBeats,
+                            transitionKind = beatTransitionKind,
+                            onTransitionKind = { beatTransitionKind = it },
+                            onAnalyse = { clip?.let { analyseBeats(it) } },
+                            onSlice = { clip?.let { sliceAtBeats(it, beatAnalyses[it.id]) } },
+                            onToggleBeats = {
+                                updateProject { p -> p.copy(showBeats = !p.showBeats) }
+                            },
+                            onTogglePulse = {
+                                commitEdit { p -> p.copy(beatPulse = !p.beatPulse) }
+                            },
+                            onClearMarkers = { clearAllBeatMarkers() },
+                        )
                     }
 
                     EditorPanelKind.ADJUST -> ColorAdjustPanel(
@@ -3757,23 +3843,6 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     }
                 }
             },
-        )
-    }
-
-    // 卡点 sheet (issue #20): BPM, confidence and cut count for the analysed
-    // clip, plus the ruler toggle and 按节拍切分.
-    val beatTarget = beatSheetClipId?.let { id ->
-        project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
-    }
-    if (beatTarget != null) {
-        BeatSheet(
-            clip = beatTarget,
-            analysis = beatAnalyses[beatTarget.id],
-            analysing = analysingBeats,
-            showBeats = project?.showBeats == true,
-            onToggleBeats = { updateProject { p -> p.copy(showBeats = !p.showBeats) } },
-            onSlice = { analysis -> sliceAtBeats(beatTarget, analysis) },
-            onDismiss = { beatSheetClipId = null },
         )
     }
 
@@ -4635,118 +4704,6 @@ private fun ToolbarChip(
                     else -> Palette.Ink
                 },
             )
-        }
-    }
-}
-
-/**
- * 卡点 result sheet (EDITOR-SPEC §11, issue #20): one summary line
- * `BPM 128 · 置信度 0.78 · 切分点 24 个`, a ruler toggle and 按节拍切分.
- * The slice button stays enabled so a low-confidence track can still explain
- * why nothing happened via `节拍不明显，建议手动调整`.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun BeatSheet(
-    clip: Clip,
-    analysis: BeatAnalysis?,
-    analysing: Boolean,
-    showBeats: Boolean,
-    onToggleBeats: () -> Unit,
-    onSlice: (BeatAnalysis) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = Palette.SurfaceHi,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp)
-                .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                "卡点分析",
-                style = MaterialTheme.typography.titleLarge,
-                color = Palette.Ink,
-            )
-            Text(
-                clip.sourcePath.substringAfterLast('/'),
-                style = MaterialTheme.typography.bodySmall,
-                color = Palette.Muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (analysing || analysis == null) {
-                Text(
-                    if (analysing) "正在分析节拍…" else "没有可用的分析结果",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.Muted,
-                )
-            } else {
-                val cutCount = analysis.timelineBeatsMs.count { atMs ->
-                    atMs - clip.timelineStartMs >= MIN_CLIP_MS &&
-                        clip.endMs() - atMs >= MIN_CLIP_MS
-                }
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "BPM %d · 置信度 %.2f · 切分点 %d 个",
-                        analysis.bpm.roundToInt(),
-                        analysis.confidence,
-                        cutCount,
-                    ),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontFeatureSettings = "tnum",
-                    ),
-                    color = Palette.Accent2,
-                )
-                if (analysis.confidence < BeatDetector.MIN_CONFIDENCE) {
-                    Text(
-                        "节拍不明显，建议手动调整",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Palette.Audio,
-                    )
-                }
-                if (analysis.truncated) {
-                    Text(
-                        "片段较长，仅分析前 3 分钟",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Palette.Muted,
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    PillButton(
-                        label = if (showBeats) "隐藏节拍刻度" else "显示节拍刻度",
-                        onClick = onToggleBeats,
-                    )
-                    Button(
-                        onClick = { onSlice(analysis) },
-                        enabled = cutCount > 0,
-                        shape = Radii.controlShape,
-                        contentPadding = PaddingValues(horizontal = Spacing.lg),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Palette.Accent,
-                            contentColor = Palette.OnAccent,
-                        ),
-                        modifier = Modifier.height(ControlHeight.md),
-                    ) {
-                        Text("按节拍切分")
-                    }
-                }
-                Text(
-                    "切分点落在所选片段的节拍上，可用工具条撤销",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Palette.Muted,
-                )
-            }
         }
     }
 }
@@ -8388,6 +8345,216 @@ private fun AudioPanel(
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.Audio,
             )
+        }
+    }
+}
+
+/**
+ * 踩点 page of the 音频 panel (issue #105): offline beat analysis, persisted
+ * ruler markers, one-click beat slicing of the selected clip, optional beat
+ * transitions and the RenderPlan zoom pulse.
+ */
+@Composable
+private fun BeatPanel(
+    clip: Clip?,
+    clipKind: TrackKind?,
+    project: Project?,
+    analysis: BeatAnalysis?,
+    analysing: Boolean,
+    transitionKind: String?,
+    onTransitionKind: (String?) -> Unit,
+    onAnalyse: () -> Unit,
+    onSlice: () -> Unit,
+    onToggleBeats: () -> Unit,
+    onTogglePulse: () -> Unit,
+    onClearMarkers: () -> Unit,
+) {
+    val eligible = clip != null &&
+        (clipKind == TrackKind.VIDEO || clipKind == TrackKind.AUDIO) &&
+        clip.sourcePath.isNotBlank()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PanelHint(
+            "离线节拍检测：短时能量 / 起音峰值 + 自相关估计 BPM，不使用神经网络模型或" +
+                "网络素材；仅分析所选片段的前 3 分钟。节拍点作为标记持久化到工程。",
+        )
+        if (!eligible || clip == null || project == null) {
+            PanelHint("选择一个视频或音频片段以检测节拍")
+            return@Column
+        }
+        val (rangeStart, rangeEnd) = project.effectiveClipWindow(clip.id)
+            ?: (clip.timelineStartMs to clip.endMs())
+        val persistedBeats = project.beatTimesForClip(clip.id)
+        val offset = rangeStart - clip.timelineStartMs
+        val analysisBeats = analysis?.timelineBeatsMs
+            ?.filter { it > clip.timelineStartMs && it < clip.endMs() }
+            ?.map { it + offset }
+            .orEmpty()
+        val beats = persistedBeats.ifEmpty { analysisBeats }
+        val cuts = beats.filter { atMs ->
+            atMs - rangeStart >= MIN_CLIP_MS && rangeEnd - atMs >= MIN_CLIP_MS
+        }
+        val bpm = analysis?.bpm ?: beatBpmOf(beats)
+        val allBeatMarkers = project.markers.count { it.beat }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onAnalyse,
+                enabled = !analysing,
+                shape = Radii.controlShape,
+                contentPadding = PaddingValues(horizontal = Spacing.lg),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Palette.Audio,
+                    contentColor = Color(0xFF201306),
+                ),
+                modifier = Modifier.height(ControlHeight.md),
+            ) {
+                Text(
+                    when {
+                        analysing -> "正在分析…"
+                        analysis != null || persistedBeats.isNotEmpty() -> "重新分析节拍"
+                        else -> "分析节拍"
+                    },
+                )
+            }
+            TimeChip(
+                label = if (project.showBeats) "隐藏标尺节拍" else "显示标尺节拍",
+                active = project.showBeats,
+                onClick = onToggleBeats,
+            )
+        }
+        if (bpm != null) {
+            val summary = if (analysis != null) {
+                String.format(
+                    Locale.US,
+                    "BPM %d · 置信度 %.2f · 节拍点 %d 个",
+                    bpm.roundToInt(),
+                    analysis.confidence,
+                    beats.size,
+                )
+            } else {
+                String.format(Locale.US, "BPM ≈ %d · 已保存节拍点 %d 个", bpm.roundToInt(), beats.size)
+            }
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Palette.Accent2,
+            )
+        } else {
+            Text(
+                text = if (allBeatMarkers > 0) "已保存节拍点 $allBeatMarkers 个" else "尚未分析节拍",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Muted,
+            )
+        }
+        if (analysis != null && analysis.confidence < BeatDetector.MIN_CONFIDENCE) {
+            Text(
+                "节拍不明显，建议手动调整",
+                style = MaterialTheme.typography.bodySmall,
+                color = Palette.Audio,
+            )
+        }
+        if (analysis?.truncated == true) {
+            Text(
+                "片段较长，仅分析前 3 分钟",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+        if (allBeatMarkers > 0) {
+            Text(
+                "节拍标记已持久化进工程（$allBeatMarkers 个），重新打开仍显示在标尺上。",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+
+        Text(
+            "可选：节拍转场与缩放脉冲",
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.Ink,
+        )
+        if (clipKind == TrackKind.VIDEO) {
+            Text(
+                "节拍转场（仅所选视频片段切点，0.2 s；相邻片段过短时自动跳过）",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TimeChip(
+                    label = "无转场",
+                    active = transitionKind == null,
+                    onClick = { onTransitionKind(null) },
+                )
+                TransitionKind.ALL.forEach { kind ->
+                    TimeChip(
+                        label = TransitionKind.label(kind),
+                        active = transitionKind == kind,
+                        onClick = { onTransitionKind(kind) },
+                    )
+                }
+            }
+        } else {
+            Text(
+                "音频轨不支持转场，仅切片与缩放脉冲。",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TimeChip(
+                label = if (project.beatPulse) "缩放脉冲 开" else "缩放脉冲 关",
+                active = project.beatPulse,
+                onClick = onTogglePulse,
+            )
+            Text(
+                "+6% · 180 ms 衰减",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        }
+        Text(
+            "脉冲在 RenderPlan 中统一计算（预览与 GL 导出同源）；兼容（ffmpeg）导出不做近似。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        Button(
+            onClick = onSlice,
+            enabled = cuts.isNotEmpty() && !analysing,
+            shape = Radii.controlShape,
+            contentPadding = PaddingValues(horizontal = Spacing.lg),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Palette.Accent,
+                contentColor = Palette.OnAccent,
+            ),
+            modifier = Modifier.height(ControlHeight.md),
+        ) {
+            Text("一键按节拍切片（所选片段范围）")
+        }
+        Text(
+            if (cuts.isNotEmpty()) {
+                "切片范围 ${formatTimelineTime(rangeStart)}–${formatTimelineTime(rangeEnd)} · " +
+                    "将切为 ${cuts.size + 1} 段，可撤销"
+            } else {
+                "该片段范围内没有可切分节拍（每段至少保留 0.1 秒）"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        if (allBeatMarkers > 0) {
+            TimeChip(label = "清除节拍标记", active = false, onClick = onClearMarkers)
         }
     }
 }

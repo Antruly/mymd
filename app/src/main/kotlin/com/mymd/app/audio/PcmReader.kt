@@ -91,7 +91,10 @@ object PcmReader {
                         val buffer = codec.getInputBuffer(inputIndex)
                         val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
                         val sampleTimeUs = extractor.sampleTime
-                        if (size < 0 || sampleTimeUs < 0L || sampleTimeUs > endUs) {
+                        // AAC/MP4 priming frames legitimately carry a small
+                        // negative PTS (encoder delay); only a missing sample
+                        // (size < 0) or a sample past the window ends input.
+                        if (size < 0 || sampleTimeUs > endUs) {
                             codec.queueInputBuffer(
                                 inputIndex,
                                 0,

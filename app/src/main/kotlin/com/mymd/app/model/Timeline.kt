@@ -291,6 +291,10 @@ data class Project(
     val originalAudio: Boolean = true,
     /** Beat ruler above the timeline (EDITOR-SPEC §11, issue #20). */
     val showBeats: Boolean = false,
+    /** Persisted timeline markers (issue #105); beat markers drive the ruler. */
+    val markers: List<Marker> = emptyList(),
+    /** Beat zoom pulse toggle (issue #105), evaluated in RenderPlanBuilder. */
+    val beatPulse: Boolean = false,
     /**
      * `代理预览` (issue #22): auto (true) uses a generated 540p proxy when one
      * exists; false always previews the original source. Export ignores it.
@@ -1595,6 +1599,17 @@ object TimelineJson {
         root.put("pauseOnScrub", project.pauseOnScrub)
         root.put("originalAudio", project.originalAudio)
         root.put("showBeats", project.showBeats)
+        root.put("beatPulse", project.beatPulse)
+        root.put("markers", JSONArray().apply {
+            project.markers.sortedBy { it.atMs }.forEach { marker ->
+                put(JSONObject().apply {
+                    put("atMs", marker.atMs)
+                    put("beat", marker.beat)
+                    if (marker.label.isNotEmpty()) put("label", marker.label)
+                    marker.sourceClipId?.let { put("sourceClipId", it) }
+                })
+            }
+        })
         root.put("proxyPreview", project.proxyPreview)
         project.exportedAt?.let { root.put("exportedAt", it) }
         root.put("exportSettings", JSONObject().apply {
@@ -1693,6 +1708,24 @@ object TimelineJson {
             pauseOnScrub = root.optBoolean("pauseOnScrub", true),
             originalAudio = root.optBoolean("originalAudio", true),
             showBeats = root.optBoolean("showBeats", false),
+            markers = root.optJSONArray("markers")?.let { array ->
+                (0 until array.length()).mapNotNull { index ->
+                    val item = array.optJSONObject(index) ?: return@mapNotNull null
+                    val atMs = item.optLong("atMs", -1L)
+                    if (atMs < 0L) {
+                        null
+                    } else {
+                        Marker(
+                            atMs = atMs,
+                            beat = item.optBoolean("beat", true),
+                            label = item.optString("label", ""),
+                            sourceClipId = item.optString("sourceClipId", "")
+                                .takeIf { it.isNotBlank() },
+                        )
+                    }
+                }.sortedBy { it.atMs }
+            }.orEmpty(),
+            beatPulse = root.optBoolean("beatPulse", false),
             proxyPreview = root.optBoolean("proxyPreview", true),
             exportedAt = root.optLong("exportedAt", 0L).takeIf { it > 0L },
             exportSettings = decodeExportSettings(root.optJSONObject("exportSettings")),

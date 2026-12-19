@@ -8,6 +8,7 @@ import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.MaskShape
+import com.mymd.app.model.Marker
 import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.Project
 import com.mymd.app.model.TextAnim
@@ -531,4 +532,31 @@ class RenderPlanTest {
         assertNull(byId.getValue("t1").beauty)
     }
 
+
+    @Test
+    fun beatZoomPulseIsComputedInRenderPlanAndDecays() {
+        val base = Project(
+            id = "p",
+            name = "p",
+            createdAt = 0L,
+            updatedAt = 0L,
+            width = 1080,
+            height = 1920,
+            tracks = listOf(videoTrack("v", clip("a", startMs = 0L, outMs = 2_000L))),
+            markers = listOf(Marker(1_000L, beat = true, sourceClipId = "a")),
+            beatPulse = true,
+        )
+        val atBeat = RenderPlanBuilder.from(base, atMs = 1_000L).composeAt(1_000L).single()
+        assertEquals(1080f * 1.06f, atBeat.destRect.width, 0.01f)
+        assertEquals(1920f * 1.06f, atBeat.destRect.height, 0.01f)
+        val mid = RenderPlanBuilder.from(base, atMs = 1_090L).composeAt(1_090L).single()
+        assertEquals(1080f * 1.015f, mid.destRect.width, 0.01f)
+        val settled = RenderPlanBuilder.from(base, atMs = 1_180L).composeAt(1_180L).single()
+        assertEquals(1080f, settled.destRect.width, 0.01f)
+        // Turning the flag off leaves geometry untouched even with markers.
+        val off = RenderPlanBuilder.from(base.copy(beatPulse = false), atMs = 1_000L)
+            .composeAt(1_000L)
+            .single()
+        assertEquals(1080f, off.destRect.width, 0.01f)
+    }
 }

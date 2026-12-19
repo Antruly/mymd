@@ -852,7 +852,7 @@ class GlExporter(
                     track.clips.any { clip ->
                         clip.transitionIn != null ||
                             clip.blend != BlendMode.NORMAL || clip.mask != null ||
-                            clip.chromaKey != null ||
+                            clip.chromaKey?.normalized()?.isActive == true ||
                             TextPresets.normalize(clip.text?.presetId ?: "") != TextPresets.NONE
                     }
             }

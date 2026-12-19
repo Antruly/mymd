@@ -1427,7 +1427,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             return
         }
         if (actual.encoder != ExportEncoder.GL &&
-            current.tracks.any { track -> track.clips.any { it.chromaKey != null } }
+            current.tracks.any { track ->
+                track.clips.any { it.chromaKey?.normalized()?.isActive == true }
+            }
         ) {
             scope.launch {
                 snackbarHostState.showSnackbar("抠图仅支持 GL 导出，兼容（ffmpeg）不做近似")

@@ -237,6 +237,7 @@ import com.mymd.app.model.ProjectAspect
 import com.mymd.app.model.StickerImportRules
 import com.mymd.app.model.TextAnim
 import com.mymd.app.model.TextOverlay
+import com.mymd.app.model.requiresGlBitmapText
 import com.mymd.app.model.currentAspect
 import com.mymd.app.model.withAspect
 import com.mymd.app.model.Track
@@ -1381,7 +1382,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         // The service owns GL exports (issue #12b) and every retry, because a
         // `从断点重试` must resume from the persisted state instead of the
         // in-process coroutine (issue #72).
-        val useService = actual.encoder == ExportEncoder.GL || resume
+        val useService = actual.encoder == ExportEncoder.GL || resume ||
+            current.requiresGlBitmapText()
         if (useService) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(

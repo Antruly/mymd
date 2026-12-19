@@ -381,7 +381,68 @@ data class TextOverlay(
     val loopAnim: String = TextAnim.NONE,
     /** Enter/exit animation length, clamped to [MIN_TEXT_ANIM_MS]..[MAX_TEXT_ANIM_MS]. */
     val animMs: Int = DEFAULT_TEXT_ANIM_MS,
+    /** Extra spacing between characters in em, 0..[MAX_TEXT_LETTER_SPACING] (#96). */
+    val letterSpacing: Float = 0f,
+    /** One of [TextBubble.ALL] or [TextBubble.NONE] (#96). */
+    val bubbleStyle: String = TextBubble.NONE,
+    /**
+     * Shadow offset in design pixels relative to a 1080-wide frame. Both 0
+     * keeps the legacy look (offset equal to [shadowPx]) (#96).
+     */
+    val shadowOffsetX: Int = 0,
+    val shadowOffsetY: Int = 0,
 )
+
+const val MAX_TEXT_LETTER_SPACING = 0.5f
+
+/** Prefix of [TextOverlay.fontFamily] values naming an imported font in app files. */
+const val TEXT_FONT_CUSTOM_PREFIX = "custom:"
+
+/**
+ * Bubble shapes offered on the 文字 panel (issue #96). Values are persisted as
+ * strings so the on-disk JSON stays readable; all four differ only in the
+ * shape drawn behind the shared [TextFrame] geometry.
+ */
+object TextBubble {
+    const val NONE = "none"
+    const val ROUND = "round"
+    const val CAPSULE = "capsule"
+    const val SPEECH = "speech"
+    const val FRAME = "frame"
+
+    /** The four bubble presets, in panel order. */
+    val ALL = listOf(ROUND, CAPSULE, SPEECH, FRAME)
+
+    fun of(value: String): String = value.takeIf { it in ALL } ?: NONE
+
+    fun label(value: String): String = when (value) {
+        ROUND -> "圆角"
+        CAPSULE -> "胶囊"
+        SPEECH -> "对话"
+        FRAME -> "线框"
+        else -> "无"
+    }
+}
+
+/**
+ * True when [TextOverlay] uses a style ffmpeg `drawtext` cannot express
+ * (issue #96): per-character spacing, bubble shapes, asymmetrical shadow
+ * offsets and imported TTFs. Such text is exported through the GL bitmap
+ * pipeline, whose Canvas draw is the preview's own [drawTextOverlay].
+ */
+fun TextOverlay.requiresGlBitmapText(): Boolean =
+    letterSpacing > 0.0001f ||
+        TextBubble.of(bubbleStyle) != TextBubble.NONE ||
+        shadowOffsetX != 0 ||
+        shadowOffsetY != 0 ||
+        fontFamily.startsWith(TEXT_FONT_CUSTOM_PREFIX)
+
+/** True when any visible text clip needs the GL bitmap text export. */
+fun Project.requiresGlBitmapText(): Boolean =
+    tracks.any { track ->
+        track.kind == TrackKind.TEXT &&
+            track.clips.any { clip -> clip.text?.requiresGlBitmapText() == true }
+    }
 
 /** Bounds of the text animation length (EDITOR-SPEC §6.3: 0.2–1.5 s). */
 const val MIN_TEXT_ANIM_MS = 200
@@ -539,20 +600,31 @@ fun textFontPx(sizePx: Int, frameWidthPx: Float): Float =
  * same estimate in the preview and the exporter so line wrapping cannot drift;
  * CJK and full-width characters count as one em, Latin as a fraction of one.
  */
-fun estimatedTextWidth(line: String, fontPx: Float): Float {
+fun estimatedTextWidth(
+    line: String,
+    fontPx: Float,
+    letterSpacingPx: Float = 0f,
+): Float {
     var width = 0f
-    for (ch in line) {
-        val code = ch.code
+    var count = 0
+    var i = 0
+    while (i < line.length) {
+        val codePoint = line.codePointAt(i)
+        i += Character.charCount(codePoint)
+        count++
         width += fontPx * when {
-            code in 0x2E80..0x9FFF || code in 0xAC00..0xD7A3 ||
-                code in 0xF900..0xFAFF || code in 0xFF00..0xFFEF -> 1.0f
-            ch == ' ' -> 0.28f
-            code in 0x30..0x39 -> 0.56f
-            ch in "il.,:;!'|" -> 0.30f
-            ch in "mwMW@" -> 0.86f
-            code in 0x41..0x5A -> 0.66f
+            codePoint in 0x2E80..0x9FFF || codePoint in 0xAC00..0xD7A3 ||
+                codePoint in 0xF900..0xFAFF || codePoint in 0xFF00..0xFFEF -> 1.0f
+            codePoint == ' '.code -> 0.28f
+            codePoint in 0x30..0x39 -> 0.56f
+            codePoint.toChar() in "il.,:;!'|" -> 0.30f
+            codePoint.toChar() in "mwMW@" -> 0.86f
+            codePoint in 0x41..0x5A -> 0.66f
             else -> 0.56f
         }
+    }
+    if (count > 1 && letterSpacingPx != 0f) {
+        width += letterSpacingPx * (count - 1)
     }
     return width
 }
@@ -1447,6 +1519,10 @@ object TimelineJson {
                 put("boxPaddingPx", text.boxPaddingPx)
                 put("align", text.align)
                 put("lineSpacing", text.lineSpacing.toDouble())
+                put("letterSpacing", text.letterSpacing.coerceIn(0f, MAX_TEXT_LETTER_SPACING).toDouble())
+                put("bubbleStyle", TextBubble.of(text.bubbleStyle))
+                put("shadowOffsetX", text.shadowOffsetX.coerceIn(-32, 32))
+                put("shadowOffsetY", text.shadowOffsetY.coerceIn(-32, 32))
                 put("maxWidthFrac", text.maxWidthFrac.toDouble())
                 put("enterAnim", TextAnim.enter(text.enterAnim))
                 put("exitAnim", TextAnim.exit(text.exitAnim))
@@ -1550,6 +1626,11 @@ object TimelineJson {
                     align = it.optString("align", "center"),
                     lineSpacing = it.optDouble("lineSpacing", 1.0).toFloat()
                         .let { v -> if (v.isFinite()) v.coerceIn(0.8f, 1.6f) else 1f },
+                    letterSpacing = it.optDouble("letterSpacing", 0.0).toFloat()
+                        .let { v -> if (v.isFinite()) v.coerceIn(0f, MAX_TEXT_LETTER_SPACING) else 0f },
+                    bubbleStyle = TextBubble.of(it.optString("bubbleStyle", TextBubble.NONE)),
+                    shadowOffsetX = it.optInt("shadowOffsetX", 0).coerceIn(-32, 32),
+                    shadowOffsetY = it.optInt("shadowOffsetY", 0).coerceIn(-32, 32),
                     maxWidthFrac = it.optDouble("maxWidthFrac", 0.9).toFloat()
                         .let { v -> if (v.isFinite()) v.coerceIn(0.1f, 1f) else 0.9f },
                     enterAnim = TextAnim.enter(it.optString("enterAnim", TextAnim.NONE)),

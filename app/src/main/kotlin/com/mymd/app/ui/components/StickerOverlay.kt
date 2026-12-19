@@ -2,6 +2,8 @@ package com.mymd.app.ui.components
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,15 +48,20 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.mymd.app.data.FontStore
 import com.mymd.app.model.MAX_STICKER_SCALE
 import com.mymd.app.model.MAX_TEXT_ANIM_MS
+import com.mymd.app.model.MAX_TEXT_LETTER_SPACING
 import com.mymd.app.model.MIN_STICKER_SCALE
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
+import com.mymd.app.model.TEXT_FONT_CUSTOM_PREFIX
 import com.mymd.app.model.TextAnim
+import com.mymd.app.model.TextBubble
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.ui.components.MIN_TOUCH_DP
 import com.mymd.app.ui.components.a11yButton
@@ -721,8 +728,25 @@ fun TextStyleBar(
     onEditStart: () -> Unit,
     onEditEnd: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var customFonts by remember { mutableStateOf(FontStore.list()) }
+    var fontNotice by remember { mutableStateOf<String?>(null) }
+    val fontPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val imported = runCatching { FontStore.importFont(context, uri) }.getOrNull()
+        if (imported != null) {
+            customFonts = FontStore.list()
+            fontNotice = null
+            onChange(overlay.copy(fontFamily = TEXT_FONT_CUSTOM_PREFIX + imported))
+        } else {
+            fontNotice = "字体导入失败：请选择 TTF/OTF 字体文件"
+        }
+    }
     val hScroll = rememberScrollState()
     Column {
+        TextStyleSectionLabel("字体")
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -737,6 +761,48 @@ fun TextStyleBar(
                     onClick = { onChange(overlay.copy(fontFamily = value)) },
                 )
             }
+            customFonts.forEach { font ->
+                val value = TEXT_FONT_CUSTOM_PREFIX + font.fileName
+                PillButton(
+                    label = font.label,
+                    active = overlay.fontFamily == value,
+                    onClick = { onChange(overlay.copy(fontFamily = value)) },
+                )
+            }
+            PillButton(
+                label = "导入 TTF",
+                active = false,
+                onClick = {
+                    fontNotice = null
+                    fontPicker.launch(
+                        arrayOf(
+                            "font/ttf",
+                            "font/otf",
+                            "font/ttc",
+                            "application/x-font-ttf",
+                            "application/octet-stream",
+                            "*/*",
+                        ),
+                    )
+                },
+            )
+        }
+        fontNotice?.let { notice ->
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Accent2,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+
+        TextStyleSectionLabel("字形与对齐")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             PillButton(
                 label = "B",
                 active = overlay.bold,
@@ -763,11 +829,6 @@ fun TextStyleBar(
                     )
                 },
             )
-            PillButton(
-                label = "阴影",
-                active = overlay.shadowPx > 0,
-                onClick = { onChange(overlay.copy(shadowPx = if (overlay.shadowPx > 0) 0 else 4)) },
-            )
         }
         Spacer(Modifier.height(8.dp))
 
@@ -780,63 +841,72 @@ fun TextStyleBar(
             onEnd = onEditEnd,
             onChange = { onChange(overlay.copy(sizePx = it.roundToInt().coerceIn(12, 120))) },
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("描边 ${overlay.strokePx}px", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
-            STYLE_SWATCHES.take(5).forEach { hex ->
-                val active = overlay.strokeColor.equals(hex, ignoreCase = true)
-                SwatchDot(
-                    hex = hex,
-                    active = active,
-                    size = 22,
-                    onClick = { onChange(overlay.copy(strokeColor = hex)) },
-                )
-            }
-        }
         TextSlider(
-            label = "粗细",
-            value = overlay.strokePx.toFloat(),
-            range = 0f..8f,
-            steps = 7,
+            label = String.format(java.util.Locale.US, "字间距 %.2f em", overlay.letterSpacing),
+            value = overlay.letterSpacing,
+            range = 0f..MAX_TEXT_LETTER_SPACING,
+            steps = 24,
             onStart = onEditStart,
             onEnd = onEditEnd,
-            onChange = { onChange(overlay.copy(strokePx = it.roundToInt().coerceIn(0, 8))) },
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("阴影 ${overlay.shadowPx}px", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
-            STYLE_SWATCHES.take(5).forEach { hex ->
-                val active = overlay.shadowColor.equals(hex, ignoreCase = true)
-                SwatchDot(
-                    hex = hex,
-                    active = active,
-                    size = 22,
-                    onClick = { onChange(overlay.copy(shadowColor = hex)) },
+            onChange = {
+                onChange(
+                    overlay.copy(letterSpacing = it.coerceIn(0f, MAX_TEXT_LETTER_SPACING)),
                 )
-            }
-        }
+            },
+        )
         TextSlider(
-            label = "偏移",
-            value = overlay.shadowPx.toFloat(),
-            range = 0f..16f,
+            label = String.format(java.util.Locale.US, "行距 %.2f", overlay.lineSpacing),
+            value = overlay.lineSpacing,
+            range = 0.8f..1.6f,
             steps = 15,
             onStart = onEditStart,
             onEnd = onEditEnd,
-            onChange = { onChange(overlay.copy(shadowPx = it.roundToInt().coerceIn(0, 16))) },
+            onChange = { onChange(overlay.copy(lineSpacing = it.coerceIn(0.8f, 1.6f))) },
         )
+
+        TextStyleSectionLabel("气泡")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PillButton(
+                label = TextBubble.label(TextBubble.NONE),
+                active = TextBubble.of(overlay.bubbleStyle) == TextBubble.NONE,
+                onClick = { onChange(overlay.copy(bubbleStyle = TextBubble.NONE)) },
+            )
+            TextBubble.ALL.forEach { style ->
+                PillButton(
+                    label = TextBubble.label(style),
+                    active = TextBubble.of(overlay.bubbleStyle) == style,
+                    onClick = {
+                        onChange(
+                            overlay.copy(
+                                bubbleStyle = style,
+                                // Give a fresh bubble a visible fill; the swatches
+                                // below recolour both the bubble and the box.
+                                boxColor = overlay.boxColor ?: "#CC101010",
+                            ),
+                        )
+                    },
+                )
+            }
+        }
         if (overlay.boxColor != null) {
+            Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("背景", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+                val bubbleActive = TextBubble.of(overlay.bubbleStyle) != TextBubble.NONE
+                Text(
+                    if (bubbleActive) "气泡色" else "背景色",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
                 STYLE_SWATCHES.take(5).forEach { hex ->
                     SwatchDot(
                         hex = hex,
@@ -857,16 +927,91 @@ fun TextStyleBar(
                     onChange(overlay.copy(boxPaddingPx = it.roundToInt().coerceIn(0, 48)))
                 },
             )
+        } else {
+            Spacer(Modifier.height(4.dp))
+        }
+        Spacer(Modifier.height(4.dp))
+
+        TextStyleSectionLabel("描边")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("描边 ${overlay.strokePx}px", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+            STYLE_SWATCHES.take(5).forEach { hex ->
+                val active = overlay.strokeColor.equals(hex, ignoreCase = true)
+                SwatchDot(
+                    hex = hex,
+                    active = active,
+                    size = 22,
+                    onClick = { onChange(overlay.copy(strokeColor = hex)) },
+                )
+            }
         }
         TextSlider(
-            label = String.format(java.util.Locale.US, "行距 %.2f", overlay.lineSpacing),
-            value = overlay.lineSpacing,
-            range = 0.8f..1.6f,
+            label = "描边粗细",
+            value = overlay.strokePx.toFloat(),
+            range = 0f..8f,
+            steps = 7,
+            onStart = onEditStart,
+            onEnd = onEditEnd,
+            onChange = { onChange(overlay.copy(strokePx = it.roundToInt().coerceIn(0, 8))) },
+        )
+        Spacer(Modifier.height(4.dp))
+
+        TextStyleSectionLabel("阴影")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("阴影 ${overlay.shadowPx}px", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+            STYLE_SWATCHES.take(5).forEach { hex ->
+                val active = overlay.shadowColor.equals(hex, ignoreCase = true)
+                SwatchDot(
+                    hex = hex,
+                    active = active,
+                    size = 22,
+                    onClick = { onChange(overlay.copy(shadowColor = hex)) },
+                )
+            }
+        }
+        TextSlider(
+            label = "阴影模糊",
+            value = overlay.shadowPx.toFloat(),
+            range = 0f..16f,
             steps = 15,
             onStart = onEditStart,
             onEnd = onEditEnd,
-            onChange = { onChange(overlay.copy(lineSpacing = it.coerceIn(0.8f, 1.6f))) },
+            onChange = { onChange(overlay.copy(shadowPx = it.roundToInt().coerceIn(0, 16))) },
         )
+        if (overlay.shadowPx > 0) {
+            TextSlider(
+                label = "阴影偏移 X ${overlay.shadowOffsetX}px",
+                value = overlay.shadowOffsetX.toFloat(),
+                range = -16f..16f,
+                steps = 31,
+                onStart = onEditStart,
+                onEnd = onEditEnd,
+                onChange = {
+                    onChange(overlay.copy(shadowOffsetX = it.roundToInt().coerceIn(-16, 16)))
+                },
+            )
+            TextSlider(
+                label = "阴影偏移 Y ${overlay.shadowOffsetY}px",
+                value = overlay.shadowOffsetY.toFloat(),
+                range = -16f..16f,
+                steps = 31,
+                onStart = onEditStart,
+                onEnd = onEditEnd,
+                onChange = {
+                    onChange(overlay.copy(shadowOffsetY = it.roundToInt().coerceIn(-16, 16)))
+                },
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+
         AnimPillRow("入场", TextAnim.ENTER, overlay.enterAnim) { value ->
             onChange(overlay.copy(enterAnim = value))
         }
@@ -897,6 +1042,17 @@ fun TextStyleBar(
             onValue = { onChange(overlay.copy(colorHex = it)) },
         )
     }
+}
+
+/** Small section heading inside the style bar. */
+@Composable
+private fun TextStyleSectionLabel(label: String) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = Palette.Muted,
+        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+    )
 }
 
 /**

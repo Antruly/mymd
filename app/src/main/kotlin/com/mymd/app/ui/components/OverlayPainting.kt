@@ -24,7 +24,8 @@ import com.mymd.app.model.resolveLook
 import com.mymd.app.model.estimatedTextWidth
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.model.textFontPx
-import com.mymd.app.model.textAnimAt
+import com.mymd.app.model.TextAnimFrame
+import com.mymd.app.render.TextAnimationEval
 import com.mymd.app.model.wrapTextLines
 import kotlin.math.roundToInt
 
@@ -103,34 +104,51 @@ fun drawTextOverlay(
     geometryScale: Float = 0f,
     localMs: Long = 0L,
     clipDurationMs: Long = 0L,
+    anim: TextAnimFrame? = null,
 ): TextFrame {
     val frame = textFrameOf(text, centerX, centerY, frameWidthPx, frameHeightPx, placeholder)
     if (frame.isEmpty) return frame
     val scale = if (geometryScale > 0f) geometryScale
     else frameWidthPx / TEXT_REFERENCE_WIDTH_PX
-    val anim = textAnimAt(text, localMs, clipDurationMs)
-    val opacity = (alpha * anim.alpha).coerceIn(0f, 1f)
+    // RenderPlan resolves animation at plan time and passes the result as
+    // [anim]; the local-time fallback keeps older call sites on the same
+    // single implementation (issue #98).
+    val frameAnim = anim ?: if (clipDurationMs > 0L) {
+        TextAnimationEval.frameAt(text, localMs, clipDurationMs)
+    } else {
+        TextAnimFrame()
+    }
+    val opacity = (alpha * frameAnim.alpha).coerceIn(0f, 1f)
     val look = text.resolveLook()
-    val lines = if (anim.charFraction >= 1f) {
+    val lines = if (frameAnim.charFraction >= 1f) {
         frame.lines
     } else {
-        revealCharacters(frame.lines, anim.charFraction)
+        revealCharacters(frame.lines, frameAnim.charFraction)
     }
     if (lines.all { it.isEmpty() }) return frame
 
     canvas.save()
+    // Wipe/expand clip in the text box's resting coordinates.
+    if (frameAnim.clipped) {
+        canvas.clipRect(
+            frame.left + frame.width * frameAnim.clipLeft,
+            frame.top + frame.height * frameAnim.clipTop,
+            frame.left + frame.width * frameAnim.clipRight,
+            frame.top + frame.height * frameAnim.clipBottom,
+        )
+    }
     // Animated rise/shake and scale pivot on the text centre. The selection
     // frame is drawn by the caller from the un-animated [frame], so handles
     // never scale with the animation.
-    if (anim.scale != 1f) {
-        canvas.scale(anim.scale, anim.scale, frame.centerX, frame.centerY)
+    if (frameAnim.scale != 1f) {
+        canvas.scale(frameAnim.scale, frameAnim.scale, frame.centerX, frame.centerY)
     }
-    val jitterY = anim.riseDp * scale
-    val jitterX = anim.shakeDp * scale
+    val jitterY = frameAnim.riseDp * scale
+    val jitterX = frameAnim.shakeDp * scale
     if (jitterX != 0f || jitterY != 0f) {
         canvas.translate(jitterX, jitterY)
     }
-    canvas.rotate(rotation, frame.centerX, frame.centerY)
+    canvas.rotate(rotation + frameAnim.rotationDeg, frame.centerX, frame.centerY)
 
     // Background / preset box first, behind shadow, stroke and fill.
     drawTextBox(canvas, frame, look, scale, opacity)
@@ -514,6 +532,7 @@ fun DrawScope.drawTextOverlay(
     placeholder: String? = null,
     localMs: Long = 0L,
     clipDurationMs: Long = 0L,
+    anim: TextAnimFrame? = null,
 ): TextFrame = drawTextOverlay(
     canvas = drawContext.canvas.nativeCanvas,
     text = text,
@@ -526,6 +545,7 @@ fun DrawScope.drawTextOverlay(
     placeholder = placeholder,
     localMs = localMs,
     clipDurationMs = clipDurationMs,
+    anim = anim,
 )
 
 /**

@@ -7,8 +7,17 @@ import com.mymd.app.model.Keyframe
 import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.SpeedCurve
+import com.mymd.app.model.TEXT_ANIM_DROP_DP
+import com.mymd.app.model.TEXT_ANIM_RISE_DP
+import com.mymd.app.model.TEXT_ANIM_SLIDE_DP
+import com.mymd.app.model.TextAnim
 import com.mymd.app.model.TextAnimFrame
+import com.mymd.app.model.TextEasing
 import com.mymd.app.model.TextOverlay
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * The single description of what one frame of a project looks like
@@ -220,8 +229,14 @@ data class Layer(
     val source: LayerSource,
     val clipId: String? = null,
     val sourceKey: String? = null,
-    /** Evaluated enter/exit/loop animation for a TEXT layer at plan time. */
+    /**
+     * Evaluated enter/exit/loop animation for a TEXT layer at plan time
+     * (issue #98). Progress, easing, transform, opacity and clip are resolved
+     * here by [TextAnimationEval]; preview and export only apply it.
+     */
     val textAnim: TextAnimFrame? = null,
+    /** Visible clip rectangle for a TEXT layer, in frame pixels (issue #98). */
+    val clip: LayerRect? = null,
     /** Clip-local time the animation was evaluated at. */
     val localMs: Long = 0L,
     /** Timeline length of the text clip, for exit timing. */
@@ -267,6 +282,7 @@ data class Layer(
         sourceKey = sourceKey,
         clipId = clipId,
         textAnim = textAnim,
+        clip = clip,
         localMs = localMs,
         clipDurationMs = clipDurationMs,
     )
@@ -295,6 +311,8 @@ data class DrawOp(
     val sourceKey: String?,
     val clipId: String?,
     val textAnim: TextAnimFrame? = null,
+    /** Visible clip rectangle in frame pixels, or null for the full layer. */
+    val clip: LayerRect? = null,
     val localMs: Long = 0L,
     val clipDurationMs: Long = 0L,
 ) {
@@ -360,3 +378,148 @@ data class DrawTexture(
     val external: Boolean = false,
     val texMatrix: FloatArray? = null,
 )
+
+
+/**
+ * Single implementation of text animation evaluation (issue #98).
+ *
+ * RenderPlanBuilder calls [frameAt] while building a plan and stores the
+ * result on the layer ([Layer.textAnim] and [Layer.clip]). The preview and
+ * both exporters consume those plan fields and never recompute progress,
+ * easing, transforms, opacity or clipping.
+ */
+object TextAnimationEval {
+
+    /** Resolves [text]'s animation into concrete transform/alpha/clip values. */
+    fun frameAt(text: TextOverlay, localMs: Long, clipDurationMs: Long): TextAnimFrame {
+        if (clipDurationMs <= 0L) return TextAnimFrame()
+        val t = localMs.coerceIn(0L, clipDurationMs)
+        var alpha = 1f
+        var scale = 1f
+        var rise = 0f
+        var shake = 0f
+        var chars = 1f
+        var rotation = 0f
+        var clipLeft = 0f
+        var clipTop = 0f
+        var clipRight = 1f
+        var clipBottom = 1f
+
+        val enter = text.enterAnimation.normalized
+        if (enter.kind != TextAnim.NONE) {
+            val raw = (t.toFloat() / enter.duration).coerceIn(0f, 1f)
+            val progress = TextEasing.apply(enter.easing, raw)
+            when (enter.kind) {
+                TextAnim.FADE_IN -> alpha *= progress
+                TextAnim.FADE_TYPEWRITER -> {
+                    alpha *= progress
+                    chars *= progress
+                }
+                TextAnim.RISE -> {
+                    alpha *= progress
+                    rise += TEXT_ANIM_RISE_DP * (1f - progress)
+                }
+                TextAnim.DROP -> {
+                    alpha *= progress
+                    rise -= TEXT_ANIM_DROP_DP * (1f - progress)
+                }
+                TextAnim.POP -> {
+                    val p = easeOutBack(progress)
+                    scale *= 0.85f + 0.15f * p
+                    alpha *= (progress * 3f).coerceAtMost(1f)
+                }
+                TextAnim.ZOOM -> {
+                    scale *= 1.2f - 0.2f * progress
+                    alpha *= progress
+                }
+                TextAnim.SLIDE_LEFT -> {
+                    alpha *= progress
+                    shake -= TEXT_ANIM_SLIDE_DP * (1f - progress)
+                }
+                TextAnim.SLIDE_RIGHT -> {
+                    alpha *= progress
+                    shake += TEXT_ANIM_SLIDE_DP * (1f - progress)
+                }
+                TextAnim.WIPE -> {
+                    clipRight = minOf(clipRight, progress)
+                }
+                TextAnim.SPIN_IN -> {
+                    alpha *= progress
+                    rotation -= 180f * (1f - progress)
+                    scale *= 0.6f + 0.4f * progress
+                }
+                TextAnim.BOUNCE -> {
+                    alpha *= (progress * 4f).coerceAtMost(1f)
+                    rise -= TEXT_ANIM_DROP_DP * abs(cos(PI.toFloat() * progress)) * (1f - progress)
+                    scale *= 0.8f + 0.2f * progress
+                }
+            }
+        }
+
+        val exit = text.exitAnimation.normalized
+        if (exit.kind != TextAnim.NONE) {
+            val raw = 1f - (clipDurationMs - t).toFloat() / exit.duration
+            val progress = TextEasing.apply(exit.easing, raw.coerceIn(0f, 1f))
+            when (exit.kind) {
+                TextAnim.FADE -> alpha *= 1f - progress
+                TextAnim.SHRINK -> scale *= 1f - 0.1f * progress
+                TextAnim.RISE -> {
+                    rise -= TEXT_ANIM_RISE_DP * progress
+                    alpha *= 1f - progress
+                }
+                TextAnim.DROP_OUT -> {
+                    rise += TEXT_ANIM_DROP_DP * progress
+                    alpha *= 1f - progress
+                }
+                TextAnim.SLIDE_LEFT_OUT -> {
+                    shake -= TEXT_ANIM_SLIDE_DP * progress
+                    alpha *= 1f - progress
+                }
+                TextAnim.SLIDE_RIGHT_OUT -> {
+                    shake += TEXT_ANIM_SLIDE_DP * progress
+                    alpha *= 1f - progress
+                }
+                TextAnim.SPIN_OUT -> {
+                    rotation += 180f * progress
+                    scale *= 1f - 0.4f * progress
+                    alpha *= 1f - progress
+                }
+            }
+        }
+
+        val loop = text.loopAnimation.normalized
+        if (loop.kind != TextAnim.NONE) {
+            val period = loop.duration.toFloat()
+            val phase = (t % loop.duration).toFloat() / period
+            val eased = TextEasing.apply(loop.easing, phase)
+            val angle = (2.0 * PI * eased).toFloat()
+            when (loop.kind) {
+                TextAnim.BREATH -> scale *= 1f + 0.02f * sin(angle)
+                TextAnim.SHAKE -> shake += 2f * sin(angle * 3f)
+                TextAnim.SWING -> rotation += 6f * sin(angle)
+                TextAnim.BLINK -> alpha *= 0.55f + 0.45f * (0.5f + 0.5f * cos(angle))
+                TextAnim.FLOAT -> rise += 4f * sin(angle)
+            }
+        }
+
+        return TextAnimFrame(
+            alpha = alpha.coerceIn(0f, 1f),
+            scale = scale.coerceAtLeast(0f),
+            riseDp = rise,
+            shakeDp = shake,
+            charFraction = chars.coerceIn(0f, 1f),
+            rotationDeg = rotation,
+            clipLeft = clipLeft.coerceIn(0f, 1f),
+            clipTop = clipTop.coerceIn(0f, 1f),
+            clipRight = clipRight.coerceIn(0f, 1f),
+            clipBottom = clipBottom.coerceIn(0f, 1f),
+        )
+    }
+
+    /** Standard ease-out-back; overshoots 1 by ~10 % before it settles. */
+    private fun easeOutBack(t: Float): Float {
+        val c1 = 1.70158f
+        val p = t - 1f
+        return 1f + (c1 + 1f) * p * p * p + c1 * p * p
+    }
+}

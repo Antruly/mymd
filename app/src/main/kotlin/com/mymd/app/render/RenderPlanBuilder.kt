@@ -21,7 +21,7 @@ import com.mymd.app.model.isEffectTrack
 import com.mymd.app.model.endMs
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.stickerSidePx
-import com.mymd.app.model.textAnimAt
+import com.mymd.app.model.TEXT_REFERENCE_WIDTH_PX
 import com.mymd.app.model.textFrameOf
 import com.mymd.app.model.videoTrack
 import java.util.Locale
@@ -400,13 +400,20 @@ object RenderPlanBuilder {
         val centerY = (0.5f + shown.y).coerceIn(0f, 1f) * fh
         val duration = clip.durationMs()
         val local = (atMs - clip.timelineStartMs).coerceAtLeast(0L)
-        val anim: TextAnimFrame? = text?.let { textAnimAt(it, local, duration) }
+        val anim: TextAnimFrame? = text?.let {
+            TextAnimationEval.frameAt(it, local, duration)
+        }
         val rect = if (text != null) {
             textRect(text, centerX, centerY, fw, fh) ?: return null
         } else {
             val side = stickerSidePx(fw, shown.scale)
             if (side <= 0f) return null
             LayerRect.centred(centerX, centerY, side, side)
+        }
+        val animClip = if (text != null && anim != null) {
+            textClipRect(rect, anim, fw)
+        } else {
+            null
         }
         return Layer(
             kind = if (text != null) LayerKind.TEXT else LayerKind.STICKER,
@@ -430,8 +437,36 @@ object RenderPlanBuilder {
             clipId = clip.id,
             sourceKey = null,
             textAnim = anim,
+            clip = animClip,
             localMs = local,
             clipDurationMs = duration,
+        )
+    }
+
+    /**
+     * The visible region of an animated text box, in frame pixels, or null
+     * when the animation keeps the whole box (issue #98). The same transform
+     * the overlay renderer applies (scale + dp offsets) positions it.
+     */
+    private fun textClipRect(
+        rect: LayerRect,
+        anim: TextAnimFrame,
+        frameWidth: Float,
+    ): LayerRect? {
+        if (!anim.clipped) return null
+        val scale = anim.scale.coerceAtLeast(0f)
+        val unit = frameWidth / TEXT_REFERENCE_WIDTH_PX
+        val cx = rect.centerX + anim.shakeDp * unit
+        val cy = rect.centerY + anim.riseDp * unit
+        val w = rect.width * scale
+        val h = rect.height * scale
+        val left = cx - w / 2f
+        val top = cy - h / 2f
+        return LayerRect(
+            left + w * anim.clipLeft,
+            top + h * anim.clipTop,
+            left + w * anim.clipRight,
+            top + h * anim.clipBottom,
         )
     }
 

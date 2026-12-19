@@ -84,6 +84,8 @@ import com.mymd.app.render.GlGeometry
 import com.mymd.app.render.PREVIEW_MAX_ZOOM
 import com.mymd.app.render.GlPreviewView
 import com.mymd.app.render.GlViewport
+import com.mymd.app.render.LayerSource
+import com.mymd.app.render.RenderPlanBuilder
 import com.mymd.app.render.RenderTimeline
 import com.mymd.app.render.TransitionBlend
 import com.mymd.app.ui.components.TextFrame
@@ -741,22 +743,29 @@ fun TimelinePreview(
                     val cx = (0.5f + shown.transform.x).coerceIn(0f, 1f)
                     val cy = (0.5f + shown.transform.y).coerceIn(0f, 1f)
                     val text = shown.text
-                    // Enter/exit/loop animations are evaluated at the playhead
-                    // (issue #17); the selection frame below stays still.
+                    // Enter/exit/loop animations come from the shared RenderPlan
+                    // (issue #98): geometry, opacity and clipping are resolved
+                    // once for preview and export.
+                    val op = if (text != null) {
+                        RenderPlanBuilder.overlayDrawOp(project, clip, playhead)
+                    } else {
+                        null
+                    }
                     val localMs = (playhead - shown.timelineStartMs).coerceAtLeast(0L)
                     val clipDurationMs = shown.durationMs()
                     if (text != null && clip.id != editingClipId) {
-                        if (text.text.isNotBlank()) {
+                        if (text.text.isNotBlank() && op != null &&
+                            op.source is LayerSource.Text
+                        ) {
                             drawTextOverlay(
                                 text = text,
-                                centerX = cx,
-                                centerY = cy,
-                                alpha = shown.transform.alpha,
-                                rotation = shown.transform.rotation,
-                                localMs = localMs,
-                                clipDurationMs = clipDurationMs,
+                                centerX = op.destRect.centerX / project.width,
+                                centerY = op.destRect.centerY / project.height,
+                                alpha = op.alpha,
+                                rotation = op.rotation,
+                                anim = op.textAnim,
                             )
-                        } else if (clip.id == selectedTextClipId) {
+                        } else if (text.text.isBlank() && clip.id == selectedTextClipId) {
                             // Empty text keeps its placeholder in the preview
                             // but is dropped from the export (issue #5).
                             drawTextOverlay(

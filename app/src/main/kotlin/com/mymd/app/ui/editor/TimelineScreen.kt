@@ -236,6 +236,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.ProjectAspect
 import com.mymd.app.model.StickerImportRules
 import com.mymd.app.model.TextAnim
+import com.mymd.app.model.TextEasing
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.currentAspect
 import com.mymd.app.model.withAspect
@@ -7516,7 +7517,11 @@ private fun TextAnimationPanel(
     onPreview: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        PanelHint("入场与出场动画在预览中播放。")
+        PanelHint(
+            "入场 ${TextAnim.ENTER.size} / 出场 ${TextAnim.EXIT.size} / " +
+                "循环 ${TextAnim.LOOP.size} 项（首项「无」）。全部为本机 2D " +
+                "变换/透明度/裁切近似，无 3D 透视、模糊或网络素材。",
+        )
         AnimPresetRow(
             label = "入场",
             presets = TextAnim.ENTER,
@@ -7535,9 +7540,25 @@ private fun TextAnimationPanel(
             selected = text.loopAnim,
             onPick = { onCommit(text.copy(loopAnim = it)) },
         )
+        AnimPresetRow(
+            label = "缓动",
+            presets = TextEasing.ALL,
+            selected = TextEasing.normalize(text.enterEasing),
+            labelOf = { TextEasing.label(it) },
+            onPick = {
+                val eased = TextEasing.normalize(it)
+                onCommit(
+                    text.copy(
+                        enterEasing = eased,
+                        exitEasing = eased,
+                        loopEasing = eased,
+                    ),
+                )
+            },
+        )
         PanelSlider(
-            label = "动画时长",
-            valueText = "${text.animMs} ms",
+            label = "动画时长（0.2–2.0 s）",
+            valueText = String.format(java.util.Locale.US, "%.2f s", text.animMs / 1000f),
             value = text.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS).toFloat(),
             range = MIN_TEXT_ANIM_MS.toFloat()..MAX_TEXT_ANIM_MS.toFloat(),
             onValueChange = {
@@ -7560,6 +7581,7 @@ private fun AnimPresetRow(
     presets: List<String>,
     selected: String,
     onPick: (String) -> Unit,
+    labelOf: (String) -> String = { TextAnim.label(it) },
 ) {
     Text(label, style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
     Row(
@@ -7571,7 +7593,7 @@ private fun AnimPresetRow(
     ) {
         presets.forEach { preset ->
             TimeChip(
-                label = TextAnim.label(preset),
+                label = labelOf(preset),
                 active = preset == selected,
                 onClick = { onPick(preset) },
             )

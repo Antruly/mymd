@@ -381,6 +381,10 @@ data class TextOverlay(
     val loopAnim: String = TextAnim.NONE,
     /** Enter/exit animation length, clamped to [MIN_TEXT_ANIM_MS]..[MAX_TEXT_ANIM_MS]. */
     val animMs: Int = DEFAULT_TEXT_ANIM_MS,
+    /** Easing of each animation section (issue #98), one of [TextEasing.ALL]. */
+    val enterEasing: String = TextEasing.LINEAR,
+    val exitEasing: String = TextEasing.LINEAR,
+    val loopEasing: String = TextEasing.LINEAR,
     /**
      * Local 花字 preset id (issue #97), empty for the classic style. The
      * preset's style values are stored in the fields above, so any later edit
@@ -389,37 +393,166 @@ data class TextOverlay(
     val presetId: String = "",
     /** Second colour: gradient end, dual-colour bottom, neon glow, tag accent. */
     val colorHex2: String? = null,
-)
+) {
+    /** Model view of the enter animation (issue #98). */
+    val enterAnimation: TextAnimation
+        get() = TextAnimation(enterAnim, animMs, enterEasing)
 
-/** Bounds of the text animation length (EDITOR-SPEC §6.3: 0.2–1.5 s). */
+    /** Model view of the exit animation (issue #98). */
+    val exitAnimation: TextAnimation
+        get() = TextAnimation(exitAnim, animMs, exitEasing)
+
+    /** Model view of the loop animation (issue #98). */
+    val loopAnimation: TextAnimation
+        get() = TextAnimation(loopAnim, animMs, loopEasing)
+}
+
+/** Bounds of the text animation length (0.2–2 s, issue #98). */
 const val MIN_TEXT_ANIM_MS = 200
-const val MAX_TEXT_ANIM_MS = 1500
+const val MAX_TEXT_ANIM_MS = 2000
 const val DEFAULT_TEXT_ANIM_MS = 400
 
 /** Vertical travel of the RISE presets, in dp at preview scale. */
 const val TEXT_ANIM_RISE_DP = 16f
 
+/** Vertical travel of the DROP/BOUNCE presets, in dp at preview scale. */
+const val TEXT_ANIM_DROP_DP = 24f
+
+/** Horizontal travel of the SLIDE presets, in dp at preview scale. */
+const val TEXT_ANIM_SLIDE_DP = 56f
+
 /**
- * Animation presets for text overlays (EDITOR-SPEC §6.3). Values are stored as
+ * Easing curves available to text animations (issue #98). Values are stable
+ * strings so the project JSON stays readable and forward compatible.
+ */
+object TextEasing {
+    const val LINEAR = "LINEAR"
+    const val EASE_IN = "EASE_IN"
+    const val EASE_OUT = "EASE_OUT"
+    const val EASE_IN_OUT = "EASE_IN_OUT"
+
+    val ALL = listOf(LINEAR, EASE_IN, EASE_OUT, EASE_IN_OUT)
+
+    /** Coerces [value] to a known easing, falling back to [LINEAR]. */
+    fun normalize(value: String): String = value.takeIf { it in ALL } ?: LINEAR
+
+    /** Short Chinese label used by the animation panel. */
+    fun label(value: String): String = when (normalize(value)) {
+        EASE_IN -> "缓入"
+        EASE_OUT -> "缓出"
+        EASE_IN_OUT -> "缓入缓出"
+        else -> "线性"
+    }
+
+    /** Maps normalised progress `0..1` through the curve. */
+    fun apply(value: String, t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        return when (normalize(value)) {
+            EASE_IN -> x * x * x
+            EASE_OUT -> {
+                val u = 1f - x
+                1f - u * u * u
+            }
+            EASE_IN_OUT -> if (x < 0.5f) {
+                4f * x * x * x
+            } else {
+                val u = -2f * x + 2f
+                1f - u * u * u / 2f
+            }
+            else -> x
+        }
+    }
+}
+
+/**
+ * One animation applied to a text overlay (issue #98). [kind] is one of the
+ * lists in [TextAnim], [duration] is milliseconds in
+ * [MIN_TEXT_ANIM_MS]..[MAX_TEXT_ANIM_MS], and [easing] is one of
+ * [TextEasing.ALL]. `NONE` combined with any duration/easing is the identity.
+ */
+data class TextAnimation(
+    val kind: String = TextAnim.NONE,
+    val duration: Int = DEFAULT_TEXT_ANIM_MS,
+    val easing: String = TextEasing.LINEAR,
+) {
+    val normalized: TextAnimation
+        get() = TextAnimation(
+            kind = kind,
+            duration = duration.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS),
+            easing = TextEasing.normalize(easing),
+        )
+}
+
+/**
+ * Animation presets for text overlays (EDITOR-SPEC §6.3, issue #98): 12 enter
+ * / 8 exit / 6 loop entries, each starting with [NONE]. Values are stored as
  * strings so the on-disk JSON stays readable and forward compatible.
  */
 object TextAnim {
     const val NONE = "NONE"
 
+    const val FADE_IN = "FADE_IN"
     const val FADE_TYPEWRITER = "FADE_TYPEWRITER"
     const val RISE = "RISE"
+    const val DROP = "DROP"
     const val POP = "POP"
     const val ZOOM = "ZOOM"
+    const val SLIDE_LEFT = "SLIDE_LEFT"
+    const val SLIDE_RIGHT = "SLIDE_RIGHT"
+    const val WIPE = "WIPE"
+    const val SPIN_IN = "SPIN_IN"
+    const val BOUNCE = "BOUNCE"
 
     const val FADE = "FADE"
     const val SHRINK = "SHRINK"
+    const val DROP_OUT = "DROP_OUT"
+    const val SLIDE_LEFT_OUT = "SLIDE_LEFT_OUT"
+    const val SLIDE_RIGHT_OUT = "SLIDE_RIGHT_OUT"
+    const val SPIN_OUT = "SPIN_OUT"
 
     const val BREATH = "BREATH"
     const val SHAKE = "SHAKE"
+    const val SWING = "SWING"
+    const val BLINK = "BLINK"
+    const val FLOAT = "FLOAT"
 
-    val ENTER = listOf(NONE, FADE_TYPEWRITER, RISE, POP, ZOOM)
-    val EXIT = listOf(NONE, FADE, SHRINK, RISE)
-    val LOOP = listOf(NONE, BREATH, SHAKE)
+    /** 12 enter presets; the first is [NONE] ("无"). */
+    val ENTER = listOf(
+        NONE,
+        FADE_IN,
+        FADE_TYPEWRITER,
+        RISE,
+        DROP,
+        POP,
+        ZOOM,
+        SLIDE_LEFT,
+        SLIDE_RIGHT,
+        WIPE,
+        SPIN_IN,
+        BOUNCE,
+    )
+
+    /** 8 exit presets; the first is [NONE] ("无"). */
+    val EXIT = listOf(
+        NONE,
+        FADE,
+        SHRINK,
+        RISE,
+        DROP_OUT,
+        SLIDE_LEFT_OUT,
+        SLIDE_RIGHT_OUT,
+        SPIN_OUT,
+    )
+
+    /** 6 loop presets; the first is [NONE] ("无"). */
+    val LOOP = listOf(
+        NONE,
+        BREATH,
+        SHAKE,
+        SWING,
+        BLINK,
+        FLOAT,
+    )
 
     /** Coerces [value] to a known enter preset, falling back to [NONE]. */
     fun enter(value: String): String = value.takeIf { it in ENTER } ?: NONE
@@ -432,23 +565,39 @@ object TextAnim {
 
     /** Short Chinese label used by the style panel and the timeline. */
     fun label(value: String): String = when (value) {
+        FADE_IN -> "淡入"
         FADE_TYPEWRITER -> "打字机"
         RISE -> "上浮"
+        DROP -> "下落"
         POP -> "弹入"
-        ZOOM -> "缩放进入"
+        ZOOM -> "缩放"
+        SLIDE_LEFT -> "左滑入"
+        SLIDE_RIGHT -> "右滑入"
+        WIPE -> "擦除"
+        SPIN_IN -> "旋转进入"
+        BOUNCE -> "弹跳"
         FADE -> "淡出"
         SHRINK -> "缩小"
+        DROP_OUT -> "下移"
+        SLIDE_LEFT_OUT -> "左滑出"
+        SLIDE_RIGHT_OUT -> "右滑出"
+        SPIN_OUT -> "旋转消失"
         BREATH -> "呼吸"
         SHAKE -> "抖动"
+        SWING -> "摆动"
+        BLINK -> "闪烁"
+        FLOAT -> "漂浮"
         else -> "无"
     }
 }
 
 /**
- * One evaluated animation frame. [riseDp] is positive while the text sits
- * below its resting position (enter) and negative above it (exit RISE);
- * [shakeDp] is a horizontal wobble. [charFraction] < 1 reveals only that
- * fraction of the text's characters (typewriter).
+ * One resolved animation frame computed by RenderPlan for a text layer.
+ * [riseDp] is positive while the text sits below its resting position (enter)
+ * and negative above it (exit RISE); [shakeDp] is horizontal travel in dp.
+ * [charFraction] < 1 reveals only that fraction of the characters (typewriter).
+ * [clipLeft]..[clipBottom] are fractions of the text box kept visible (0..1),
+ * and [rotationDeg] is added to the clip's rotation.
  */
 data class TextAnimFrame(
     val alpha: Float = 1f,
@@ -456,84 +605,24 @@ data class TextAnimFrame(
     val riseDp: Float = 0f,
     val shakeDp: Float = 0f,
     val charFraction: Float = 1f,
-)
+    val rotationDeg: Float = 0f,
+    val clipLeft: Float = 0f,
+    val clipTop: Float = 0f,
+    val clipRight: Float = 1f,
+    val clipBottom: Float = 1f,
+) {
+    /** True when the frame crops part of the text box away. */
+    val clipped: Boolean
+        get() = clipLeft > 0f || clipTop > 0f || clipRight < 1f || clipBottom < 1f
+}
 
 /**
  * Evaluates [text]'s enter/exit/loop animation [localMs] into the clip, whose
- * timeline length is [clipDurationMs]. Shared by the preview and the exporter
- * so both show the same timing; a clip without animation returns the identity.
+ * timeline length is [clipDurationMs]. Delegates to [TextAnimationEval] in the
+ * render package, the one implementation shared by preview and export.
  */
-fun textAnimAt(text: TextOverlay, localMs: Long, clipDurationMs: Long): TextAnimFrame {
-    if (clipDurationMs <= 0L) return TextAnimFrame()
-    val animMs = text.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS)
-    val t = localMs.coerceIn(0L, clipDurationMs)
-    var alpha = 1f
-    var scale = 1f
-    var rise = 0f
-    var shake = 0f
-    var chars = 1f
-
-    // Enter: progress 0 at the clip start, 1 once animMs has elapsed.
-    val enter = (t.toFloat() / animMs).coerceIn(0f, 1f)
-    when (text.enterAnim) {
-        TextAnim.FADE_TYPEWRITER -> {
-            alpha *= enter
-            chars = enter
-        }
-        TextAnim.RISE -> {
-            alpha *= enter
-            rise += TEXT_ANIM_RISE_DP * (1f - enter)
-        }
-        TextAnim.POP -> {
-            // 0.85 -> 1 with an overshoot past 1 before settling.
-            scale *= 0.85f + 0.15f * easeOutBack(enter)
-            alpha *= (enter * 3f).coerceAtMost(1f)
-        }
-        TextAnim.ZOOM -> {
-            scale *= 1.2f - 0.2f * easeOutCubic(enter)
-            alpha *= enter
-        }
-    }
-
-    // Exit: progress 0 until the last animMs, 1 at the clip end.
-    val exit = (1f - (clipDurationMs - t).toFloat() / animMs).coerceIn(0f, 1f)
-    when (text.exitAnim) {
-        TextAnim.FADE -> alpha *= 1f - exit
-        TextAnim.SHRINK -> scale *= 1f - 0.1f * exit
-        TextAnim.RISE -> {
-            rise -= TEXT_ANIM_RISE_DP * exit
-            alpha *= 1f - exit
-        }
-    }
-
-    val seconds = t / 1000f
-    when (text.loopAnim) {
-        // ±2 % with a 2 s period.
-        TextAnim.BREATH -> scale *= 1f + 0.02f * kotlin.math.sin(2.0 * Math.PI * seconds / 2.0).toFloat()
-        // ±2 dp, roughly an 8 Hz wobble.
-        TextAnim.SHAKE -> shake += 2f * kotlin.math.sin(2.0 * Math.PI * seconds * 8.0).toFloat()
-    }
-
-    return TextAnimFrame(
-        alpha = alpha.coerceIn(0f, 1f),
-        scale = scale.coerceAtLeast(0f),
-        riseDp = rise,
-        shakeDp = shake,
-        charFraction = chars.coerceIn(0f, 1f),
-    )
-}
-
-/** Standard ease-out-back; overshoots 1 by ~10 % before it settles. */
-private fun easeOutBack(t: Float): Float {
-    val c1 = 1.70158f
-    val p = t - 1f
-    return 1f + (c1 + 1f) * p * p * p + c1 * p * p
-}
-
-private fun easeOutCubic(t: Float): Float {
-    val p = 1f - t
-    return 1f - p * p * p
-}
+fun textAnimAt(text: TextOverlay, localMs: Long, clipDurationMs: Long): TextAnimFrame =
+    com.mymd.app.render.TextAnimationEval.frameAt(text, localMs, clipDurationMs)
 
 /** Width of the reference frame the text size is expressed against. */
 const val TEXT_REFERENCE_WIDTH_PX = 1080f
@@ -1460,6 +1549,9 @@ object TimelineJson {
                 put("exitAnim", TextAnim.exit(text.exitAnim))
                 put("loopAnim", TextAnim.loop(text.loopAnim))
                 put("animMs", text.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS))
+                put("enterEasing", TextEasing.normalize(text.enterEasing))
+                put("exitEasing", TextEasing.normalize(text.exitEasing))
+                put("loopEasing", TextEasing.normalize(text.loopEasing))
                 TextPresets.normalize(text.presetId).takeIf { it.isNotEmpty() }
                     ?.let { put("presetId", it) }
                 text.colorHex2?.takeIf { it.isNotBlank() }?.let { put("colorHex2", it) }
@@ -1568,6 +1660,9 @@ object TimelineJson {
                     loopAnim = TextAnim.loop(it.optString("loopAnim", TextAnim.NONE)),
                     animMs = it.optInt("animMs", DEFAULT_TEXT_ANIM_MS)
                         .coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS),
+                    enterEasing = TextEasing.normalize(it.optString("enterEasing", TextEasing.LINEAR)),
+                    exitEasing = TextEasing.normalize(it.optString("exitEasing", TextEasing.LINEAR)),
+                    loopEasing = TextEasing.normalize(it.optString("loopEasing", TextEasing.LINEAR)),
                     presetId = TextPresets.normalize(it.optString("presetId", "")),
                     colorHex2 = it.optString("colorHex2").takeIf { c -> c.isNotBlank() },
                 )

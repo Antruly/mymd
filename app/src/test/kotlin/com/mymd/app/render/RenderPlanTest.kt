@@ -6,6 +6,9 @@ import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.MaskShape
 import com.mymd.app.model.MaskSpec
 import com.mymd.app.model.Project
+import com.mymd.app.model.TextAnim
+import com.mymd.app.model.TextAnimation
+import com.mymd.app.model.TextEasing
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
@@ -200,4 +203,139 @@ class RenderPlanTest {
         assertEquals(null, op.mask)
         assertEquals(BlendMode.NORMAL, op.blend)
     }
+    @Test
+    fun textAnimationCatalogHasTwelveEightSixWithNoneFirst() {
+        assertEquals(12, TextAnim.ENTER.size)
+        assertEquals(8, TextAnim.EXIT.size)
+        assertEquals(6, TextAnim.LOOP.size)
+        assertEquals(TextAnim.NONE, TextAnim.ENTER.first())
+        assertEquals(TextAnim.NONE, TextAnim.EXIT.first())
+        assertEquals(TextAnim.NONE, TextAnim.LOOP.first())
+        assertEquals("无", TextAnim.label(TextAnim.NONE))
+        assertEquals(12, TextAnim.ENTER.distinct().size)
+        assertEquals(8, TextAnim.EXIT.distinct().size)
+        assertEquals(6, TextAnim.LOOP.distinct().size)
+    }
+
+    @Test
+    fun textAnimationModelClampsDurationAndEasing() {
+        val anim = TextAnimation(
+            kind = TextAnim.POP,
+            duration = 9_999,
+            easing = "bogus",
+        ).normalized
+        assertEquals(TextAnim.POP, anim.kind)
+        assertEquals(2_000, anim.duration)
+        assertEquals(TextEasing.LINEAR, anim.easing)
+        val overlay = TextOverlay(
+            "标题",
+            enterAnim = TextAnim.FADE_IN,
+            animMs = 500,
+            enterEasing = TextEasing.EASE_OUT,
+        )
+        assertEquals(TextAnimation(TextAnim.FADE_IN, 500, TextEasing.EASE_OUT), overlay.enterAnimation)
+    }
+
+    @Test
+    fun renderPlanResolvesEnterAnimationAlphaScaleAndEasing() {
+        val fade = TextOverlay("标题", enterAnim = TextAnim.FADE_IN, animMs = 400)
+        val project = project(textTrack("t", clip("t1", text = fade)))
+        val start = RenderPlanBuilder.from(project, atMs = 0L).composeAt(0L).single()
+        assertEquals(0f, start.textAnim!!.alpha, 1e-4f)
+        val half = RenderPlanBuilder.from(project, atMs = 200L).composeAt(200L).single()
+        assertEquals(0.5f, half.textAnim!!.alpha, 1e-4f)
+        val done = RenderPlanBuilder.from(project, atMs = 500L).composeAt(500L).single()
+        assertEquals(1f, done.textAnim!!.alpha, 1e-4f)
+
+        val eased = TextOverlay(
+            "标题",
+            enterAnim = TextAnim.FADE_IN,
+            animMs = 400,
+            enterEasing = TextEasing.EASE_IN,
+        )
+        val easedOp = RenderPlanBuilder.from(
+            project(textTrack("t", clip("t2", text = eased))),
+            atMs = 200L,
+        ).composeAt(200L).single()
+        // ease-in cubic at 0.5 is 0.5^3 = 0.125.
+        assertEquals(0.125f, easedOp.textAnim!!.alpha, 1e-4f)
+    }
+
+    @Test
+    fun renderPlanComputesClipForWipeAndTransformForSlide() {
+        val wipe = TextOverlay("标题", enterAnim = TextAnim.WIPE, animMs = 1_000)
+        val wipeProject = project(textTrack("t", clip("w", text = wipe)))
+        val mid = RenderPlanBuilder.from(wipeProject, atMs = 500L).composeAt(500L).single()
+        assertEquals(0.5f, mid.textAnim!!.clipRight, 1e-4f)
+        assertTrue(mid.textAnim!!.clipped)
+        val clip = mid.clip!!
+        val rect = mid.destRect
+        assertEquals(rect.left, clip.left, 1e-3f)
+        assertEquals(rect.centerX, clip.right, 1e-3f)
+        assertEquals(rect.top, clip.top, 1e-3f)
+        assertEquals(rect.bottom, clip.bottom, 1e-3f)
+
+        val slide = TextOverlay("标题", enterAnim = TextAnim.SLIDE_LEFT, animMs = 1_000)
+        val slideOp = RenderPlanBuilder.from(
+            project(textTrack("t", clip("s", text = slide))),
+            atMs = 0L,
+        ).composeAt(0L).single()
+        // Starts one slide offset left of rest, fully transparent.
+        assertTrue(slideOp.textAnim!!.shakeDp < 0f)
+        assertEquals(0f, slideOp.textAnim!!.alpha, 1e-4f)
+    }
+
+    @Test
+    fun renderPlanComputesExitRotationAndLoopFrames() {
+        val exitSpin = TextOverlay(
+            "标题",
+            exitAnim = TextAnim.SPIN_OUT,
+            animMs = 400,
+            exitEasing = TextEasing.LINEAR,
+        )
+        val exitProject = project(textTrack("t", clip("e", outMs = 2_000, text = exitSpin)))
+        val beforeExit = RenderPlanBuilder.from(exitProject, atMs = 1_000L)
+            .composeAt(1_000L).single()
+        assertEquals(0f, beforeExit.textAnim!!.rotationDeg, 1e-3f)
+        assertEquals(1f, beforeExit.textAnim!!.alpha, 1e-4f)
+        val midExit = RenderPlanBuilder.from(exitProject, atMs = 1_800L)
+            .composeAt(1_800L).single()
+        // Exit progress 0.5 over the last 400 ms: 90 deg, half alpha.
+        assertEquals(90f, midExit.textAnim!!.rotationDeg, 1e-2f)
+        assertEquals(0.5f, midExit.textAnim!!.alpha, 1e-4f)
+
+        val loop = TextOverlay(
+            "标题",
+            loopAnim = TextAnim.SWING,
+            animMs = 1_000,
+            loopEasing = TextEasing.LINEAR,
+        )
+        val loopProject = project(textTrack("t", clip("l", outMs = 4_000, text = loop)))
+        val quarter = RenderPlanBuilder.from(loopProject, atMs = 250L)
+            .composeAt(250L).single()
+        assertEquals(6f, quarter.textAnim!!.rotationDeg, 1e-2f)
+    }
+
+    @Test
+    fun everyAnimationKindProducesFiniteClampedFrames() {
+        (TextAnim.ENTER + TextAnim.EXIT + TextAnim.LOOP).distinct().forEach { kind ->
+            val overlay = TextOverlay(
+                "标题",
+                enterAnim = if (kind in TextAnim.ENTER) kind else TextAnim.NONE,
+                exitAnim = if (kind in TextAnim.EXIT) kind else TextAnim.NONE,
+                loopAnim = if (kind in TextAnim.LOOP) kind else TextAnim.NONE,
+                animMs = 500,
+            )
+            listOf(0L, 100L, 250L, 500L, 1_500L, 1_900L, 2_000L).forEach { t ->
+                val frame = TextAnimationEval.frameAt(overlay, t, 2_000L)
+                assertTrue(frame.alpha.isFinite() && frame.alpha in 0f..1f)
+                assertTrue(frame.scale.isFinite() && frame.scale >= 0f)
+                assertTrue(frame.riseDp.isFinite() && frame.shakeDp.isFinite())
+                assertTrue(frame.rotationDeg.isFinite() && frame.charFraction in 0f..1f)
+                assertTrue(frame.clipLeft in 0f..1f && frame.clipTop in 0f..1f)
+                assertTrue(frame.clipRight in 0f..1f && frame.clipBottom in 0f..1f)
+            }
+        }
+    }
+
 }

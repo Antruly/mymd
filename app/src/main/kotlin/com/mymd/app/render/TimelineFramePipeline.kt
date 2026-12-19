@@ -9,13 +9,9 @@ import android.graphics.PorterDuff
 import android.graphics.RectF
 import android.util.Log
 import com.mymd.app.model.Clip
-import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.Project
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
-import com.mymd.app.model.durationMs
-import com.mymd.app.model.overlayClipsInDrawOrderAt
-import com.mymd.app.model.stickerSidePx
 import com.mymd.app.ui.components.drawBuiltinSticker
 import com.mymd.app.ui.components.drawTextOverlay
 import com.mymd.app.ui.editor.TimelineMap
@@ -167,7 +163,7 @@ class TimelineFramePipeline(
             project = project,
             atMs = ms,
             sourceSizes = sizes,
-            includeOverlays = false,
+            includeOverlays = true,
         )
         val bindings = HashMap<String, DrawTexture>(sizes.size + 2)
         textures.forEach { (key, textureId) ->
@@ -186,10 +182,14 @@ class TimelineFramePipeline(
         }
         // Overlays are rasterised onto one top layer; its op is the plan's
         // full-frame op, bound to the overlay canvas texture (issue #73).
-        val ops = plan.composeAt(ms)
+        val frameOps = plan.composeAt(ms)
+        val ops = frameOps
             .filter { it.needsTexture }
             .toMutableList()
-        overlayLayer(ms)?.let { layer ->
+        val overlayOps = frameOps.filter {
+            it.kind == LayerKind.TEXT || it.kind == LayerKind.STICKER
+        }
+        overlayLayer(overlayOps)?.let { layer ->
             bindings[OVERLAY_SOURCE] = DrawTexture(layer.textureId)
             ops += DrawOp.fullFrame(
                 sourceKey = OVERLAY_SOURCE,
@@ -389,9 +389,8 @@ class TimelineFramePipeline(
      * when there is none. The caller binds it at [OVERLAY_SOURCE]; the plan
      * supplies the full-frame op that draws it on top (issue #73).
      */
-    private fun overlayLayer(timelineMs: Long): GlLayer? {
-        val clips = project.overlayClipsInDrawOrderAt(timelineMs)
-        if (clips.isEmpty()) return null
+    private fun overlayLayer(ops: List<DrawOp>): GlLayer? {
+        if (ops.isEmpty()) return null
         val width = project.width.coerceAtLeast(1)
         val height = project.height.coerceAtLeast(1)
         val bitmap = overlayBitmap ?: Bitmap.createBitmap(
@@ -404,37 +403,25 @@ class TimelineFramePipeline(
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
 
-        clips.forEach { original ->
-            val shown = if (original.keyframes.isEmpty()) {
-                original
-            } else {
-                original.copy(
-                    transform = KeyframeEval.evaluatedTransformAt(original, timelineMs),
-                )
-            }
-            val cx = (0.5f + shown.transform.x).coerceIn(0f, 1f)
-            val cy = (0.5f + shown.transform.y).coerceIn(0f, 1f)
-            val rotation = shown.transform.rotation
-            val alpha = shown.transform.alpha.coerceIn(0f, 1f)
-            val text = shown.text
-            if (text != null) {
-                if (text.text.isNotBlank()) {
-                    val localMs = (timelineMs - shown.timelineStartMs).coerceAtLeast(0L)
+        ops.forEach { op ->
+            when (val source = op.source) {
+                is LayerSource.Text -> {
+                    val text = source.overlay
+                    if (text.text.isBlank()) return@forEach
                     drawTextOverlay(
                         canvas = canvas,
                         text = text,
                         frameWidthPx = width.toFloat(),
                         frameHeightPx = height.toFloat(),
-                        centerX = cx,
-                        centerY = cy,
-                        rotation = rotation,
-                        alpha = alpha,
-                        localMs = localMs,
-                        clipDurationMs = shown.durationMs(),
+                        centerX = op.destRect.centerX / width,
+                        centerY = op.destRect.centerY / height,
+                        rotation = op.rotation,
+                        alpha = op.alpha,
+                        anim = op.textAnim,
                     )
                 }
-            } else {
-                drawSticker(canvas, shown, cx, cy, rotation, alpha)
+                is LayerSource.Sticker -> drawSticker(canvas, op, source)
+                else -> Unit
             }
         }
         if (!compositor.updateTexture(overlayTextureId, bitmap)) return null
@@ -448,18 +435,17 @@ class TimelineFramePipeline(
 
     private fun drawSticker(
         canvas: Canvas,
-        clip: Clip,
-        cx: Float,
-        cy: Float,
-        rotation: Float,
-        alpha: Float,
+        op: DrawOp,
+        source: LayerSource.Sticker,
     ) {
+        val alpha = op.alpha.coerceIn(0f, 1f)
         if (alpha <= 0f) return
-        val side = stickerSidePx(project.width.toFloat(), clip.transform.scale)
+        val side = op.destRect.width
         if (side <= 0f) return
-        val centerX = cx * project.width
-        val centerY = cy * project.height
-        val asset = clip.stickerAsset
+        val centerX = op.destRect.centerX
+        val centerY = op.destRect.centerY
+        val rotation = op.rotation
+        val asset = source.asset
         if (asset != null) {
             drawBuiltinSticker(
                 canvas = canvas,
@@ -472,7 +458,7 @@ class TimelineFramePipeline(
             )
             return
         }
-        val path = clip.stickerPath ?: return
+        val path = source.path ?: return
         val bitmap = stickerBitmaps.getOrPut(path) {
             runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
         } ?: return

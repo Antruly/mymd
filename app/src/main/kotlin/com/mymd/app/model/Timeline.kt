@@ -381,6 +381,14 @@ data class TextOverlay(
     val loopAnim: String = TextAnim.NONE,
     /** Enter/exit animation length, clamped to [MIN_TEXT_ANIM_MS]..[MAX_TEXT_ANIM_MS]. */
     val animMs: Int = DEFAULT_TEXT_ANIM_MS,
+    /**
+     * Local 花字 preset id (issue #97), empty for the classic style. The
+     * preset's style values are stored in the fields above, so any later edit
+     * is an override that survives reload.
+     */
+    val presetId: String = "",
+    /** Second colour: gradient end, dual-colour bottom, neon glow, tag accent. */
+    val colorHex2: String? = null,
 )
 
 /** Bounds of the text animation length (EDITOR-SPEC §6.3: 0.2–1.5 s). */
@@ -1452,6 +1460,9 @@ object TimelineJson {
                 put("exitAnim", TextAnim.exit(text.exitAnim))
                 put("loopAnim", TextAnim.loop(text.loopAnim))
                 put("animMs", text.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS))
+                TextPresets.normalize(text.presetId).takeIf { it.isNotEmpty() }
+                    ?.let { put("presetId", it) }
+                text.colorHex2?.takeIf { it.isNotBlank() }?.let { put("colorHex2", it) }
             })
         }
         clip.stickerPath?.let { put("stickerPath", it) }
@@ -1557,6 +1568,8 @@ object TimelineJson {
                     loopAnim = TextAnim.loop(it.optString("loopAnim", TextAnim.NONE)),
                     animMs = it.optInt("animMs", DEFAULT_TEXT_ANIM_MS)
                         .coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS),
+                    presetId = TextPresets.normalize(it.optString("presetId", "")),
+                    colorHex2 = it.optString("colorHex2").takeIf { c -> c.isNotBlank() },
                 )
             },
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },

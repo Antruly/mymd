@@ -55,6 +55,7 @@ import com.mymd.app.model.MAX_TEXT_ANIM_MS
 import com.mymd.app.model.MIN_STICKER_SCALE
 import com.mymd.app.model.MIN_TEXT_ANIM_MS
 import com.mymd.app.model.TextAnim
+import com.mymd.app.model.TextPresets
 import com.mymd.app.model.stickerSidePx
 import com.mymd.app.ui.components.MIN_TOUCH_DP
 import com.mymd.app.ui.components.a11yButton
@@ -896,6 +897,41 @@ fun TextStyleBar(
             value = overlay.colorHex,
             onValue = { onChange(overlay.copy(colorHex = it)) },
         )
+        if (overlay.presetId.isNotEmpty()) {
+            val preset = TextPresets.find(overlay.presetId)
+            val changed = TextPresets.overrideLabels(overlay)
+            if (preset != null) {
+                Text(
+                    text = "花字：${preset.label}" +
+                        if (changed.isEmpty()) "" else " · 已改 " + changed.joinToString("、"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Accent2,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        overlay.colorHex2?.let { second ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("副色", style = MaterialTheme.typography.labelSmall, color = Palette.Muted)
+                STYLE_SWATCHES.take(5).forEach { hex ->
+                    SwatchDot(
+                        hex = hex,
+                        active = second.equals(hex, ignoreCase = true),
+                        size = 22,
+                        onClick = { onChange(overlay.copy(colorHex2 = hex)) },
+                    )
+                }
+            }
+            HexColorField(
+                label = "副色（渐变终点/双色/发光）",
+                value = second,
+                onValue = { onChange(overlay.copy(colorHex2 = it)) },
+            )
+        }
     }
 }
 

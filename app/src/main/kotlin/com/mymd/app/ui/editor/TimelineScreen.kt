@@ -299,6 +299,7 @@ import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
 import com.mymd.app.ui.components.GlassSlider
 import com.mymd.app.ui.components.TextControls
+import com.mymd.app.ui.components.TextPresetPanel
 import com.mymd.app.ui.components.a11yButton
 import com.mymd.app.ui.components.a11yNode
 import com.mymd.app.ui.components.minTouchTarget
@@ -342,9 +343,10 @@ internal enum class EditorPanelKind(val title: String) {
     FILTER("滤镜"),
 }
 
-/** The three pages of the 文字 / 贴纸 panel (issue #68). */
+/** The pages of the 文字 / 贴纸 panel (issue #68; 花字 in issue #97). */
 internal enum class TextPanelTab(val label: String) {
     STYLE("样式"),
+    PRESET("花字"),
     ANIMATION("动画"),
     POSITION("位置"),
 }
@@ -2640,11 +2642,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         ) {
             val kind = panelKind ?: lastPanelKind
             val clip = selectedClip
-            val tabs = if (kind == EditorPanelKind.TEXT || kind == EditorPanelKind.STICKER) {
-                TextPanelTab.entries.map { it.label }
-            } else {
-                emptyList()
+            val textTabs = when (kind) {
+                EditorPanelKind.TEXT -> TextPanelTab.entries
+                EditorPanelKind.STICKER -> TextPanelTab.entries.filter {
+                    it != TextPanelTab.PRESET
+                }
+                else -> emptyList()
             }
+            val activeTab = textPanelTab.takeIf { it in textTabs } ?: TextPanelTab.STYLE
+            val tabs = textTabs.map { it.label }
             SecondaryPanel(
                 title = kind.title,
                 subtitle = when (kind) {
@@ -2664,11 +2670,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 onFractionChange = { panelFraction = it },
                 onDismiss = { panelKind = null },
                 tabs = tabs,
-                selectedTab = tabs.indexOf(textPanelTab.label),
+                selectedTab = tabs.indexOf(activeTab.label),
                 onSelectTab = { index ->
-                    if (index in TextPanelTab.entries.indices) {
-                        textPanelTab = TextPanelTab.entries[index]
-                    }
+                    textTabs.getOrNull(index)?.let { textPanelTab = it }
                 },
             ) {
                 when (kind) {
@@ -2677,7 +2681,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         if (textClip == null) {
                             PanelHint("选择一个文字片段")
                         } else {
-                            when (textPanelTab) {
+                            when (activeTab) {
                                 TextPanelTab.STYLE -> TextInspector(
                                     clip = textClip,
                                     onEditStart = { beginEdit() },
@@ -2691,6 +2695,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                             playback.pause()
                                             playback.seek(proj, target.timelineStartMs)
                                             playback.play(proj)
+                                        }
+                                    },
+                                )
+                                TextPanelTab.PRESET -> TextPresetPanel(
+                                    overlay = textClip.text ?: TextOverlay(""),
+                                    onApply = { next ->
+                                        commitEdit { p ->
+                                            p.updateClip(textClip.id) { it.copy(text = next) }
                                         }
                                     },
                                 )
@@ -2732,8 +2744,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         if (stickerClip == null) {
                             PanelHint("选择一个贴纸片段")
                         } else {
-                            when (textPanelTab) {
-                                TextPanelTab.STYLE -> StickerInspector(
+                            when (activeTab) {
+                                TextPanelTab.STYLE, TextPanelTab.PRESET -> StickerInspector(
                                     clip = stickerClip,
                                     onPickSticker = { stickerSheetFor = stickerClip.id },
                                     onEditTime = { handle ->

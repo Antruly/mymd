@@ -26,6 +26,7 @@ import com.mymd.app.edit.effectiveFps
 import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.expectedBitrateKbps
 import com.mymd.app.edit.missedBitrate
+import com.mymd.app.model.TextPresets
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.videoBitrateBps
 import com.mymd.app.edit.withoutMissingSources
@@ -604,7 +605,7 @@ class GlExporter(
                 // (调节/混合/蒙版) cannot be reproduced by ffmpeg, so name the
                 // real reason instead of a generic failure (issue #71).
                 val message = if (project.usesGlOnlyEffects()) {
-                    "该设备的 GL 导出失败；调节、混合与蒙版只支持 GL 导出"
+                    "该设备的 GL 导出失败；调节、混合、蒙版与花字只支持 GL 导出"
                 } else {
                     fallback.error ?: failureMessage(t)
                 }
@@ -847,7 +848,10 @@ class GlExporter(
         !colorAdjust.isNeutral ||
             tracks.any { track ->
                 track.kind.isEffectTrack ||
-                    track.clips.any { clip -> clip.blend != BlendMode.NORMAL || clip.mask != null }
+                    track.clips.any { clip ->
+                        clip.blend != BlendMode.NORMAL || clip.mask != null ||
+                            TextPresets.normalize(clip.text?.presetId ?: "") != TextPresets.NONE
+                    }
             }
 
     private fun uniqueOutput(

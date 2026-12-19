@@ -420,7 +420,7 @@ class TimelineFramePipeline(
             if (text != null) {
                 if (text.text.isNotBlank()) {
                     val localMs = (timelineMs - shown.timelineStartMs).coerceAtLeast(0L)
-                    drawTextOverlay(
+                    val tf = drawTextOverlay(
                         canvas = canvas,
                         text = text,
                         frameWidthPx = width.toFloat(),
@@ -432,12 +432,25 @@ class TimelineFramePipeline(
                         localMs = localMs,
                         clipDurationMs = shown.durationMs(),
                     )
+                    if (timelineMs == 0L) {
+                        Log.d("TFP", "text='${text.text}' frame=${tf.left},${tf.top},${tf.width}x${tf.height} lines=${tf.lines} preset=${text.presetId}")
+                    }
                 }
             } else {
                 drawSticker(canvas, shown, cx, cy, rotation, alpha)
             }
         }
-        if (!compositor.updateTexture(overlayTextureId, bitmap)) return null
+        val uploaded = compositor.updateTexture(overlayTextureId, bitmap)
+        if (timelineMs == 0L) {
+            var nonZero = 0
+            for (y in height / 2 - 120 until height / 2 + 120 step 4) {
+                for (x in width / 2 - 240 until width / 2 + 240 step 4) {
+                    if (bitmap.getPixel(x, y) != 0) nonZero++
+                }
+            }
+            Log.d("TFP", "uploaded=$uploaded tex=$overlayTextureId nonZero=$nonZero")
+        }
+        if (!uploaded) return null
         return GlLayer(
             textureId = overlayTextureId,
             matrix = GlMatrix.identity(),

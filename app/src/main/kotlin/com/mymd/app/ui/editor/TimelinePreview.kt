@@ -174,11 +174,35 @@ fun TimelinePreview(
      * the debug harness.
      */
     lutLoader: ((String) -> com.mymd.app.model.LutCube?)? = null,
+    /** 色度抠图 eyedropper active (issue #101): taps sample the preview. */
+    pickingColor: Boolean = false,
+    /** Result of a preview tap while [pickingColor] is true (packed 0xRRGGBB). */
+    onPickColor: (Int) -> Unit = {},
 ) {
     val player = playback.player
     val bitmaps = remember { mutableStateMapOf<String, androidx.compose.ui.graphics.ImageBitmap>() }
     val playhead by rememberUpdatedState(playback.playheadMs)
-    val projectState by rememberUpdatedState(project)
+    // While the eyedropper is active the GL preview shows the picture before
+    // 色度抠图, so the user can tap the real background colour (issue #101).
+    val previewProject = remember(project, pickingColor) {
+        if (pickingColor) {
+            project.copy(
+                tracks = project.tracks.map { track ->
+                    track.copy(
+                        clips = track.clips.map { clip ->
+                            if (clip.chromaKey != null) clip.copy(chromaKey = null) else clip
+                        },
+                    )
+                },
+            )
+        } else {
+            project
+        }
+    }
+    val projectState by rememberUpdatedState(previewProject)
+    val latestPickingColor by rememberUpdatedState(pickingColor)
+    val latestOnPickColor by rememberUpdatedState(onPickColor)
+    var glPreviewView by remember { mutableStateOf<GlPreviewView?>(null) }
     val density = LocalDensity.current
     val keyboard = LocalSoftwareKeyboardController.current
     // A codec failure degrades this project to ExoPlayer until the backend is
@@ -528,6 +552,50 @@ fun TimelinePreview(
             pictureBox.height.roundToInt(),
         )
 
+        /**
+         * 吸管取色 (issue #101): copies the pixel under ([nx], [ny]) from the
+         * preview's SurfaceView. The preview is showing the un-keyed picture
+         * while picking (see [previewProject]), so the sampled colour is the
+         * real background colour the user tapped.
+         */
+        fun pickPreviewColor(nx: Float, ny: Float) {
+            if (!useGl) return
+            val view = glPreviewView ?: return
+            if (view.width <= 0 || view.height <= 0) return
+            val cx = nx.coerceIn(0f, 1f)
+            val cy = ny.coerceIn(0f, 1f)
+            val scaleX = view.width / containerSizePx.width.coerceAtLeast(1f)
+            val scaleY = view.height / containerSizePx.height.coerceAtLeast(1f)
+            val px = ((pictureBox.left + cx * pictureBox.width) * scaleX)
+                .toInt().coerceIn(0, view.width - 1)
+            val py = ((pictureBox.top + cy * pictureBox.height) * scaleY)
+                .toInt().coerceIn(0, view.height - 1)
+            val bitmap = android.graphics.Bitmap.createBitmap(
+                1,
+                1,
+                android.graphics.Bitmap.Config.ARGB_8888,
+            )
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            val ok = runCatching {
+                android.view.PixelCopy.request(
+                    view,
+                    android.graphics.Rect(px, py, px + 1, py + 1),
+                    bitmap,
+                    { result ->
+                        if (result == android.view.PixelCopy.SUCCESS) {
+                            val argb = bitmap.getPixel(0, 0)
+                            bitmap.recycle()
+                            latestOnPickColor(0xFF000000.toInt() or (argb and 0x00FFFFFF))
+                        } else {
+                            bitmap.recycle()
+                        }
+                    },
+                    handler,
+                )
+            }.isSuccess
+            if (!ok) bitmap.recycle()
+        }
+
         // The rendering surface fills the whole preview; the compositor (GL)
         // or the player's RESIZE_MODE_FIT (ExoPlayer) puts black bars around
         // the picture itself. The ExoPlayer fallback cannot zoom its decoded
@@ -547,6 +615,7 @@ fun TimelinePreview(
                 AndroidView(
                     factory = { ctx ->
                         GlPreviewView(ctx).apply {
+                            glPreviewView = this
                             // `this.` because the composable's onFps parameter
                             // would otherwise shadow the view's property.
                             this.onFps = { value -> latestOnFps(value) }
@@ -592,6 +661,7 @@ fun TimelinePreview(
                         view.previewPanY = panYNow
                     },
                     onRelease = { view ->
+                        if (glPreviewView === view) glPreviewView = null
                         view.onGeometry = null
                         view.project = null
                         view.playing = false
@@ -898,6 +968,7 @@ fun TimelinePreview(
                     .pointerInput(Unit) {
                         detectTapGestures(
                             onTap = { position ->
+                                if (latestPickingColor) return@detectTapGestures
                                 if (editingClipId != null) {
                                     val box = textClip(editingClipId)?.let { boxOf(it) }
                                     val inside = box != null &&
@@ -908,6 +979,7 @@ fun TimelinePreview(
                                 latestOnSelect(hitOverlay(position)?.id)
                             },
                             onDoubleTap = { position ->
+                                if (latestPickingColor) return@detectTapGestures
                                 val hit = hitOverlay(position)
                                 if (hit != null && hit.text != null) {
                                     startEditing(hit)
@@ -925,6 +997,7 @@ fun TimelinePreview(
                     .pointerInput(Unit) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            if (latestPickingColor) return@awaitEachGesture
                             if (editingClipId != null) return@awaitEachGesture
                             val picture = picture()
                             if (picture.width <= 0f || picture.height <= 0f) {
@@ -1438,6 +1511,21 @@ fun TimelinePreview(
                         )
                     }
                 }
+            }
+            // 吸管取色 overlay (issue #101): fills the picture box itself, so
+            // pointer coordinates map directly to normalised picture space.
+            if (pickingColor) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { position ->
+                                val width = canvasSize.width.coerceAtLeast(1).toFloat()
+                                val height = canvasSize.height.coerceAtLeast(1).toFloat()
+                                pickPreviewColor(position.x / width, position.y / height)
+                            }
+                        },
+                )
             }
         }
     }

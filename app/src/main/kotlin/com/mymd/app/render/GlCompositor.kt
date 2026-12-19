@@ -18,6 +18,7 @@ import android.util.Log
 import android.view.Surface
 import com.mymd.app.BuildConfig
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectKind
 import com.mymd.app.model.EffectSpec
@@ -72,6 +73,8 @@ data class GlLayer(
     val transitionRole: Int = 0,
     val transitionMode: Int = -1,
     val transitionProgress: Float = 0f,
+    /** 色度抠图 parameters for this layer (issue #101); null keeps it opaque. */
+    val chromaKey: ChromaKey? = null,
 ) {
     companion object {
         /**
@@ -99,6 +102,7 @@ data class GlLayer(
             transitionRole = op.transition?.role ?: 0,
             transitionMode = op.transition?.shaderId ?: -1,
             transitionProgress = op.transition?.progress ?: 0f,
+            chromaKey = op.chromaKey,
         )
     }
 }
@@ -226,6 +230,11 @@ class GlCompositor(
     private var maskFeatherLocation = -1
     private var maskAspectLocation = -1
     private var maskInvertLocation = -1
+    private var chromaEnabledLocation = -1
+    private var chromaColorLocation = -1
+    private var chromaStrengthLocation = -1
+    private var chromaShadowLocation = -1
+    private var chromaSpillLocation = -1
 
     private var externalProgram = 0
     private var externalMvpLocation = -1
@@ -239,6 +248,11 @@ class GlCompositor(
     private var externalMaskFeatherLocation = -1
     private var externalMaskAspectLocation = -1
     private var externalMaskInvertLocation = -1
+    private var externalChromaEnabledLocation = -1
+    private var externalChromaColorLocation = -1
+    private var externalChromaStrengthLocation = -1
+    private var externalChromaShadowLocation = -1
+    private var externalChromaSpillLocation = -1
 
     /** Post-processing pass for effect / 滤镜 tracks (issue #84). */
     private var postProgram = 0
@@ -737,6 +751,7 @@ class GlCompositor(
                     transitionRole = it.transitionRole,
                     transitionMode = it.transitionMode,
                     transitionProgress = it.transitionProgress,
+                    chromaKey = it.chromaKey,
                 )
             }
 
@@ -1529,6 +1544,7 @@ class GlCompositor(
         GLES30.glUniform1f(maskFeatherLocation, 0f)
         GLES30.glUniform1f(maskAspectLocation, 1f)
         GLES30.glUniform1i(maskInvertLocation, 0)
+        GLES30.glUniform1i(chromaEnabledLocation, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
@@ -1599,6 +1615,14 @@ class GlCompositor(
                 maskAspectLocation = externalMaskAspectLocation,
                 maskInvertLocation = externalMaskInvertLocation,
             )
+            setChromaUniforms(
+                chroma = layer.chromaKey,
+                enabledLocation = externalChromaEnabledLocation,
+                colorLocation = externalChromaColorLocation,
+                strengthLocation = externalChromaStrengthLocation,
+                shadowLocation = externalChromaShadowLocation,
+                spillLocation = externalChromaSpillLocation,
+            )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         } else {
             // Non-texture ids (0, or the renderer's -1 black placeholder
@@ -1626,6 +1650,14 @@ class GlCompositor(
                 maskFeatherLocation = maskFeatherLocation,
                 maskAspectLocation = maskAspectLocation,
                 maskInvertLocation = maskInvertLocation,
+            )
+            setChromaUniforms(
+                chroma = layer.chromaKey,
+                enabledLocation = chromaEnabledLocation,
+                colorLocation = chromaColorLocation,
+                strengthLocation = chromaStrengthLocation,
+                shadowLocation = chromaShadowLocation,
+                spillLocation = chromaSpillLocation,
             )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
@@ -1673,6 +1705,35 @@ class GlCompositor(
         GLES30.glUniform1f(maskFeatherLocation, feather)
         GLES30.glUniform1f(maskAspectLocation, maskAspect)
         GLES30.glUniform1i(maskInvertLocation, if (invert) 1 else 0)
+    }
+
+    /**
+     * Uploads 色度抠图 uniforms (issue #101) to the program currently in use.
+     * Values are clamped inline rather than via [ChromaKey.normalized] so the
+     * draw loop stays allocation-free.
+     */
+    private fun setChromaUniforms(
+        chroma: ChromaKey?,
+        enabledLocation: Int,
+        colorLocation: Int,
+        strengthLocation: Int,
+        shadowLocation: Int,
+        spillLocation: Int,
+    ) {
+        val active = chroma != null && chroma.isActive
+        GLES30.glUniform1i(enabledLocation, if (active) 1 else 0)
+        if (!active) return
+        val key = chroma!!
+        val color = key.keyColor and 0x00FFFFFF
+        GLES30.glUniform3f(
+            colorLocation,
+            ((color shr 16) and 0xFF) / 255f,
+            ((color shr 8) and 0xFF) / 255f,
+            (color and 0xFF) / 255f,
+        )
+        GLES30.glUniform1f(strengthLocation, key.strength.coerceIn(0, 100) / 100f)
+        GLES30.glUniform1f(shadowLocation, key.shadow.coerceIn(0, 100) / 100f)
+        GLES30.glUniform1f(spillLocation, key.spill.coerceIn(0, 100) / 100f)
     }
 
     // ---- colour buffers ------------------------------------------------------
@@ -1940,6 +2001,11 @@ class GlCompositor(
         maskFeatherLocation = -1
         maskAspectLocation = -1
         maskInvertLocation = -1
+        chromaEnabledLocation = -1
+        chromaColorLocation = -1
+        chromaStrengthLocation = -1
+        chromaShadowLocation = -1
+        chromaSpillLocation = -1
         externalMvpLocation = -1
         externalAlphaLocation = -1
         externalTextureLocation = -1
@@ -1951,6 +2017,11 @@ class GlCompositor(
         externalMaskFeatherLocation = -1
         externalMaskAspectLocation = -1
         externalMaskInvertLocation = -1
+        externalChromaEnabledLocation = -1
+        externalChromaColorLocation = -1
+        externalChromaStrengthLocation = -1
+        externalChromaShadowLocation = -1
+        externalChromaSpillLocation = -1
         compositeBaseLocation = -1
         compositeLayerLocation = -1
         compositeModeLocation = -1
@@ -2034,6 +2105,11 @@ class GlCompositor(
         maskFeatherLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskFeather")
         maskAspectLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskAspect")
         maskInvertLocation = GLES30.glGetUniformLocation(bitmapProgram, "uMaskInvert")
+        chromaEnabledLocation = GLES30.glGetUniformLocation(bitmapProgram, "uChroma")
+        chromaColorLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeyColor")
+        chromaStrengthLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeyStrength")
+        chromaShadowLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeyShadow")
+        chromaSpillLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeySpill")
 
         val videoProgram = linkProgram(EXTERNAL_FRAGMENT_SHADER)
         if (videoProgram == 0) {
@@ -2054,6 +2130,12 @@ class GlCompositor(
             GLES30.glGetUniformLocation(videoProgram, "uMaskFeather")
         externalMaskAspectLocation = GLES30.glGetUniformLocation(videoProgram, "uMaskAspect")
         externalMaskInvertLocation = GLES30.glGetUniformLocation(videoProgram, "uMaskInvert")
+        externalChromaEnabledLocation = GLES30.glGetUniformLocation(videoProgram, "uChroma")
+        externalChromaColorLocation = GLES30.glGetUniformLocation(videoProgram, "uKeyColor")
+        externalChromaStrengthLocation =
+            GLES30.glGetUniformLocation(videoProgram, "uKeyStrength")
+        externalChromaShadowLocation = GLES30.glGetUniformLocation(videoProgram, "uKeyShadow")
+        externalChromaSpillLocation = GLES30.glGetUniformLocation(videoProgram, "uKeySpill")
 
         val blendProgram = linkProgram(COMPOSITE_FRAGMENT_SHADER)
         if (blendProgram == 0) {
@@ -2389,6 +2471,61 @@ class GlCompositor(
                 return clamp(c, 0.0, 1.0);
             }
 
+            // 色度抠图 (issue #101): YUV-distance keying with a smooth
+            // threshold and key-chroma spill suppression. The plan carries the
+            // picked colour and three 0..1 values; preview and GL export run
+            // this one shader.
+            uniform int uChroma;
+            uniform vec3 uKeyColor;
+            uniform float uKeyStrength;
+            uniform float uKeyShadow;
+            uniform float uKeySpill;
+
+            vec3 lumaYuv(vec3 c) {
+                return vec3(
+                    dot(c, LUMA),
+                    dot(c, vec3(-0.14713, -0.28886, 0.436)),
+                    dot(c, vec3(0.615, -0.51499, -0.10001))
+                );
+            }
+
+            vec3 yuvRgb(vec3 yuv) {
+                return vec3(
+                    yuv.x + 1.13983 * yuv.z,
+                    yuv.x - 0.39465 * yuv.y - 0.58060 * yuv.z,
+                    yuv.x + 2.03211 * yuv.y
+                );
+            }
+
+            float chromaAlpha(vec3 c) {
+                if (uChroma == 0 || uKeyStrength <= 0.0001) return 1.0;
+                float strength = clamp(uKeyStrength, 0.0, 1.0);
+                float shadow = clamp(uKeyShadow, 0.0, 1.0);
+                vec3 yuv = lumaYuv(c);
+                vec3 key = lumaYuv(clamp(uKeyColor, 0.0, 1.0));
+                vec3 d = yuv - key;
+                // 阴影 relaxes luma sensitivity so darker shades of the key
+                // colour key out too, and widens the smooth threshold band.
+                float lumaWeight = mix(1.0, 0.15, shadow);
+                float dist = length(vec3(d.x * lumaWeight, d.y, d.z));
+                float radius = strength * 0.42;
+                float soft = 0.015 + shadow * 0.075;
+                float inner = max(radius - soft, 0.0);
+                float outer = radius + soft;
+                return smoothstep(inner, outer, dist);
+            }
+
+            vec3 removeChromaSpill(vec3 c) {
+                if (uChroma == 0 || uKeySpill <= 0.0001) return c;
+                vec3 yuv = lumaYuv(c);
+                vec2 keyChroma = lumaYuv(clamp(uKeyColor, 0.0, 1.0)).yz;
+                float len2 = dot(keyChroma, keyChroma);
+                if (len2 <= 0.0001) return c;
+                float along = clamp(dot(yuv.yz, keyChroma) / len2, 0.0, 1.0);
+                yuv.yz -= keyChroma * along * clamp(uKeySpill, 0.0, 1.0);
+                return clamp(yuvRgb(yuv), 0.0, 1.0);
+            }
+
             float heartField(vec2 h) {
                 float a = h.x * h.x + h.y * h.y - 1.0;
                 return a * a * a - h.x * h.x * h.y * h.y * h.y;
@@ -2466,6 +2603,10 @@ class GlCompositor(
                     : unpremul(c);
                 rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
                 float a = c.a * uAlpha * maskAlpha(vTexCoord);
+                if (uChroma == 1) {
+                    a *= chromaAlpha(rgb);
+                    rgb = removeChromaSpill(rgb);
+                }
                 // Premultiplied output; see the class comment.
                 fragColor = vec4(rgb * a, a);
             }
@@ -2496,6 +2637,10 @@ class GlCompositor(
                     : unpremul(c);
                 rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
                 float a = c.a * uAlpha * maskAlpha(vTexCoord);
+                if (uChroma == 1) {
+                    a *= chromaAlpha(rgb);
+                    rgb = removeChromaSpill(rgb);
+                }
                 fragColor = vec4(rgb * a, a);
             }
         """.trimIndent()

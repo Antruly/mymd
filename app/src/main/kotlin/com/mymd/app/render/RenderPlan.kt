@@ -1,6 +1,7 @@
 package com.mymd.app.render
 
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectSpec
 import com.mymd.app.model.Keyframe
@@ -267,6 +268,8 @@ data class Layer(
     val speedCurve: SpeedCurve? = null,
     /** Transition shader side (issue #100), null outside an overlap. */
     val transition: TransitionOp? = null,
+    /** 色度抠图 of a video / PIP layer (issue #101); null draws unchanged. */
+    val chromaKey: ChromaKey? = null,
 ) {
     /**
      * Playback rate at [timeMs] (issue #70). Preview and export both call
@@ -308,6 +311,7 @@ data class Layer(
         localMs = localMs,
         clipDurationMs = clipDurationMs,
         transition = transition,
+        chromaKey = chromaKey,
     )
 }
 
@@ -340,6 +344,8 @@ data class DrawOp(
     val clipDurationMs: Long = 0L,
     /** Transition shader side (issue #100), null outside an overlap. */
     val transition: TransitionOp? = null,
+    /** 色度抠图 of a video / PIP layer (issue #101); null draws unchanged. */
+    val chromaKey: ChromaKey? = null,
 ) {
 
     /** True for ops whose texture must be supplied as a real image. */

@@ -1,5 +1,6 @@
 package com.mymd.app.render
 
+import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
 import com.mymd.app.model.EffectSpec
@@ -233,8 +234,16 @@ object RenderPlanBuilder {
         val size = sourceSizes[sourceKey] ?: SizePx(project.width, project.height)
         val localMs = localMs(clip, atMs, placed.startMs)
         val alpha = KeyframeEval.valueAt(clip, KeyframeEval.ALPHA, localMs)
+        val kind = kindOf(project, track, clip)
+        // 抠图 is a video / PIP layer feature (issue #101): images and other
+        // kinds never receive a key even if a stale clip field carried one.
+        val chroma = if (kind == LayerKind.VIDEO || kind == LayerKind.PIP) {
+            clip.chromaKey?.normalized()?.takeIf { it.isActive }
+        } else {
+            null
+        }
         return Layer(
-            kind = kindOf(project, track, clip),
+            kind = kind,
             trackIndex = trackIndex,
             z = z,
             startMs = placed.startMs,
@@ -256,6 +265,7 @@ object RenderPlanBuilder {
             sourceSpanMs = (clip.outMs - clip.inMs).coerceAtLeast(0L),
             speed = clip.speed,
             speedCurve = clip.speedCurve,
+            chromaKey = chroma,
         )
     }
 

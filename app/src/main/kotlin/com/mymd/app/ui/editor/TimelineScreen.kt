@@ -66,6 +66,7 @@ import androidx.compose.material.icons.outlined.Animation
 import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FilterVintage
+import androidx.compose.material.icons.outlined.Colorize
 import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
@@ -199,6 +200,7 @@ import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.upscaleWarning
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectPreset
@@ -327,6 +329,10 @@ import java.util.UUID
 /** 20 minutes: longer projects get the once-per-session proxy warning (#22). */
 private const val LONG_PROJECT_WARN_MS = 20L * 60L * 1000L
 
+/** Image extensions: 色度抠图 only applies to video / PIP layers (#101). */
+private val CHROMA_IMAGE_EXTENSIONS =
+    setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")
+
 /**
  * Secondary panels of the contextual tool row (issue #68). One enum drives
  * both the tool row and the panel host, so no screen hard-codes buttons.
@@ -343,6 +349,8 @@ internal enum class EditorPanelKind(val title: String) {
     /** 特效 / 滤镜 pickers (issue #84). */
     EFFECT("特效"),
     FILTER("滤镜"),
+    /** 色度抠图 of a video / PIP clip (issue #101). */
+    CHROMA("抠图"),
 }
 
 /** The pages of the 文字 / 贴纸 panel (issue #68; 花字 in issue #97). */
@@ -492,6 +500,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     // during its 220 ms slide-out.
     var panelKind by remember { mutableStateOf<EditorPanelKind?>(null) }
     var lastPanelKind by remember { mutableStateOf(EditorPanelKind.ADJUST) }
+    // 吸管取色 active in the 抠图 panel (issue #101).
+    var chromaPicking by remember { mutableStateOf(false) }
     var panelFraction by remember { mutableFloatStateOf(0.5f) }
     var textPanelTab by remember { mutableStateOf(TextPanelTab.STYLE) }
     // Imported LUTs shown in the 滤镜 picker; refreshed after an import (issue #84).
@@ -927,7 +937,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     BackHandler(enabled = multiSelect) { clearMultiSelect() }
     // Back closes the secondary panel before leaving the screen (issue #68).
     // Declared after the multi-select handler so it wins while both apply.
-    BackHandler(enabled = panelKind != null) { panelKind = null }
+    BackHandler(enabled = panelKind != null) {
+        panelKind = null
+        chromaPicking = false
+    }
 
     /** Splits [clip] at the playhead, or toasts when the position is invalid. */
     fun splitClip(clip: Clip) {
@@ -1413,6 +1426,14 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             }
             return
         }
+        if (actual.encoder != ExportEncoder.GL &&
+            current.tracks.any { track -> track.clips.any { it.chromaKey != null } }
+        ) {
+            scope.launch {
+                snackbarHostState.showSnackbar("抠图仅支持 GL 导出，兼容（ffmpeg）不做近似")
+            }
+            return
+        }
         if (!hasSpaceForExport(actual)) return
         exportSheet = false
         saveExportPrefs(context, actual)
@@ -1610,12 +1631,19 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     val selectedClip = current?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == selectedClipId }
     val selectedClipKind = selectedClip?.let { current?.trackOf(it.id)?.kind }
 
+    /** 色度抠图 is only offered for video / PIP layers (issue #101). */
+    fun chromaEligible(clip: Clip?, kind: TrackKind?): Boolean =
+        clip != null && kind == TrackKind.VIDEO && clip.sourcePath.isNotBlank() &&
+            clip.sourcePath.substringAfterLast('.', "").lowercase(Locale.US) !in
+            CHROMA_IMAGE_EXTENSIONS
+
     /** Opens one secondary panel; never stacks two panels. */
     fun openPanel(kind: EditorPanelKind, tab: TextPanelTab? = null) {
         playback.pause()
         lastPanelKind = kind
         panelKind = kind
         panelFraction = 0.5f
+        chromaPicking = false
         if (tab != null) textPanelTab = tab
     }
 
@@ -1651,6 +1679,24 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         val value = mask?.normalized()?.takeIf { it.isActive }
         project = base.updateClip(clip.id) { it.copy(mask = value) }
         refreshPlayback()
+    }
+
+    /** Live 抠图 edit while sliders are dragged (issue #101). */
+    fun setClipChromaLive(clip: Clip, key: ChromaKey?) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        val value = key?.normalized()
+        project = base.updateClip(clip.id) { it.copy(chromaKey = value) }
+        refreshPlayback()
+    }
+
+    /** Applies a colour sampled from the preview and leaves pick mode (#101). */
+    fun setClipChromaColor(clip: Clip, color: Int) {
+        val existing = clip.chromaKey ?: ChromaKey()
+        val next = existing.copy(keyColor = color and 0x00FFFFFF).normalized()
+        chromaPicking = false
+        commitEdit { p -> p.updateClip(clip.id) { it.copy(chromaKey = next) } }
+        showToast(String.format(Locale.US, "已取色 #%06X", next.keyColor))
     }
 
     /** A live inspector edit that [beginEdit]/[finishEdit] wrap into one step. */
@@ -1916,7 +1962,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     // A panel open on a text/sticker clip follows the selection: picking the
     // other kind swaps its content, clearing the selection closes it (#68).
     LaunchedEffect(panelKind, selectedClipId, selectedClipKind) {
+        if (panelKind != EditorPanelKind.CHROMA) chromaPicking = false
         when (panelKind) {
+            EditorPanelKind.CHROMA -> if (!chromaEligible(selectedClip, selectedClipKind)) {
+                chromaPicking = false
+                panelKind = null
+            }
             EditorPanelKind.TEXT -> if (selectedClipKind != TrackKind.TEXT) {
                 panelKind = if (selectedClipKind == TrackKind.STICKER) {
                     EditorPanelKind.STICKER
@@ -2156,6 +2207,13 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 lutLoader = lutStore::loadCube,
                 onUsingProxy = { proxyActive = it },
                 onSlowFrameRate = { slowPreviewWarned = true },
+                pickingColor = chromaPicking && panelKind == EditorPanelKind.CHROMA &&
+                    chromaEligible(selectedClip, selectedClipKind),
+                onPickColor = { color ->
+                    selectedClip?.takeIf { chromaEligible(it, selectedClipKind) }?.let { target ->
+                        setClipChromaColor(target, color)
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
             if (playback.debugDiagnostics) {
@@ -2490,8 +2548,19 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 val canRedo = remember(historyVersion) { history.canRedo }
                 val clip = selectedClip
                 val kind = selectedClipKind
+                val chromaExtra = if (chromaEligible(clip, kind)) {
+                    ExtraToolSlot(
+                        label = "抠图",
+                        icon = Icons.Outlined.Colorize,
+                        active = panelKind == EditorPanelKind.CHROMA,
+                        onClick = { openPanel(EditorPanelKind.CHROMA) },
+                    )
+                } else {
+                    null
+                }
                 ContextualToolRow(
                     tools = EditorToolRows.toolsFor(kind),
+                    extra = chromaExtra,
                     enabled = { tool ->
                         when (tool) {
                             EditorTool.UNDO -> canUndo
@@ -2709,10 +2778,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     EditorPanelKind.RATIO -> "工程画面比例"
                     EditorPanelKind.EFFECT -> "叠加在画面上的动态特效"
                     EditorPanelKind.FILTER -> "调色滤镜与导入 LUT"
+                    EditorPanelKind.CHROMA -> "色度抠图 · 仅视频 / 画中画层"
                 },
                 fraction = panelFraction,
                 onFractionChange = { panelFraction = it },
-                onDismiss = { panelKind = null },
+                onDismiss = {
+                    panelKind = null
+                    chromaPicking = false
+                },
+                scrimClickable = !(kind == EditorPanelKind.CHROMA && chromaPicking),
                 tabs = tabs,
                 selectedTab = tabs.indexOf(activeTab.label),
                 onSelectTab = { index ->
@@ -2967,6 +3041,28 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                 onLiveChange = { next -> setClipMaskLive(target, next) },
                                 onEditStart = { beginEdit() },
                                 onEditEnd = { finishEdit() },
+                            )
+                        }
+                    }
+
+                    EditorPanelKind.CHROMA -> {
+                        val target = clip?.takeIf { chromaEligible(it, selectedClipKind) }
+                        if (target == null) {
+                            PanelHint("抠图仅支持视频或画中画层")
+                        } else {
+                            ChromaKeyPanel(
+                                chroma = target.chromaKey,
+                                picking = chromaPicking,
+                                onTogglePicking = { chromaPicking = !chromaPicking },
+                                onLiveChange = { next -> setClipChromaLive(target, next) },
+                                onEditStart = { beginEdit() },
+                                onEditEnd = { finishEdit() },
+                                onDisable = {
+                                    chromaPicking = false
+                                    commitEdit { p ->
+                                        p.updateClip(target.id) { it.copy(chromaKey = null) }
+                                    }
+                                },
                             )
                         }
                     }
@@ -3738,6 +3834,17 @@ private fun TrackAddRow(onAdd: (TrackKind) -> Unit) {
 }
 
 /**
+ * One extra slot appended to a contextual row (issue #101): 抠图 is shown only
+ * for video / PIP clips, so it is not part of the kind-derived tool list.
+ */
+private data class ExtraToolSlot(
+    val label: String,
+    val icon: ImageVector,
+    val active: Boolean,
+    val onClick: () -> Unit,
+)
+
+/**
  * Contextual tool row (issue #68). [tools] comes from [EditorToolRows], so the
  * row is replaced — not appended — when the selection changes.
  *
@@ -3751,6 +3858,7 @@ private fun ContextualToolRow(
     enabled: (EditorTool) -> Boolean,
     active: (EditorTool) -> Boolean,
     onTool: (EditorTool) -> Unit,
+    extra: ExtraToolSlot? = null,
 ) {
     // Fills the 56 dp bottom bar. Portrait gives every slot an equal share;
     // the landscape rail is narrower than its column, so the row turns into a
@@ -3773,6 +3881,15 @@ private fun ContextualToolRow(
                         compact = true,
                     )
                 }
+                if (extra != null) {
+                    ToolRailAction(
+                        icon = extra.icon,
+                        label = extra.label,
+                        enabled = true,
+                        active = extra.active,
+                        onClick = extra.onClick,
+                    )
+                }
             }
         } else {
             Row(
@@ -3791,8 +3908,59 @@ private fun ContextualToolRow(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                if (extra != null) {
+                    ExtraToolRowSlot(
+                        label = extra.label,
+                        icon = extra.icon,
+                        active = extra.active,
+                        onClick = extra.onClick,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
+    }
+}
+
+/** Equal-width slot matching [ToolRowSlot] for the 抠图 extra action (#101). */
+@Composable
+private fun ExtraToolRowSlot(
+    label: String,
+    icon: ImageVector,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tint = if (active) Palette.Accent else Palette.Ink
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .clickable(onClickLabel = label, onClick = onClick)
+            .a11yButton(label, selected = active, onTap = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Spacer(Modifier.height(2.dp))
+        Box(
+            Modifier
+                .width(24.dp)
+                .height(2.dp)
+                .background(if (active) Palette.Accent else Color.Transparent),
+        )
     }
 }
 
@@ -6810,6 +6978,8 @@ private fun SecondaryPanel(
     tabs: List<String>,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
+    /** False while the 抠图 eyedropper is active so preview taps pass through. */
+    scrimClickable: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -6838,7 +7008,13 @@ private fun SecondaryPanel(
                 .fillMaxHeight()
                 .padding(bottom = barDp)
                 .background(Palette.Canvas.copy(alpha = 0.55f))
-                .clickable(onClickLabel = "关闭面板", onClick = onDismiss),
+                .then(
+                    if (scrimClickable) {
+                        Modifier.clickable(onClickLabel = "关闭面板", onClick = onDismiss)
+                    } else {
+                        Modifier
+                    },
+                ),
         )
         Surface(
             modifier = Modifier
@@ -7419,6 +7595,115 @@ private fun MaskPanel(
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.Muted,
                 modifier = Modifier.padding(start = 8.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 抠图 panel (issue #101): 色度抠图 with eyedropper colour picking and the
+ * three 0–100 sliders. The YUV-distance keying runs in the layer shader shared
+ * by preview and GL export.
+ */
+@Composable
+private fun ChromaKeyPanel(
+    chroma: ChromaKey?,
+    picking: Boolean,
+    onTogglePicking: () -> Unit,
+    onLiveChange: (ChromaKey) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onDisable: () -> Unit,
+) {
+    val current = (chroma ?: ChromaKey()).normalized()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "YUV 距离抠像 + 平滑阈值 + 去溢色；预览与导出使用同一段 GL 着色器。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .clip(Radii.controlShape)
+                    .background(Color(0xFF000000.toInt() or (current.keyColor and 0xFFFFFF)))
+                    .border(1.dp, Palette.Line, Radii.controlShape),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "抠像颜色 #%06X",
+                        current.keyColor and 0xFFFFFF,
+                    ),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Palette.Ink,
+                )
+                Text(
+                    text = if (chroma == null) "未开启 · 取色或拖动滑块开启" else "已开启",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+            TimeChip(
+                label = if (picking) "取色中…" else "吸管取色",
+                active = picking,
+                onClick = onTogglePicking,
+            )
+        }
+        if (picking) {
+            Text(
+                text = "点击上方预览画面取色；取色期间预览临时显示抠图前的原始颜色。",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Accent,
+            )
+        }
+        PanelSlider(
+            label = "强度",
+            valueText = current.strength.toString(),
+            value = current.strength.toFloat(),
+            range = ChromaKey.RANGE,
+            onValueChange = { onLiveChange(current.copy(strength = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "阴影",
+            valueText = current.shadow.toString(),
+            value = current.shadow.toFloat(),
+            range = ChromaKey.RANGE,
+            onValueChange = { onLiveChange(current.copy(shadow = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "去溢色",
+            valueText = current.spill.toString(),
+            value = current.spill.toFloat(),
+            range = ChromaKey.RANGE,
+            onValueChange = { onLiveChange(current.copy(spill = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (chroma != null) {
+                TimeChip(label = "关闭抠图", active = false, onClick = onDisable)
+            }
+            Text(
+                text = if (chroma?.isActive == true) "已应用抠图" else "当前无抠图",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
             )
         }
     }

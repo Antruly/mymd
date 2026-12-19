@@ -65,6 +65,43 @@ data class ColorAdjust(
 }
 
 /**
+ * 色度抠图 settings of one video / PIP clip (issue #101).
+ *
+ * [keyColor] is a packed `0xRRGGBB` colour; [strength], [shadow] and [spill]
+ * are the panel's 0–100 slider values. The YUV-distance keying and spill
+ * suppression live in the shared GL layer shader, so preview and export run
+ * the exact same implementation. A clip with a non-null [ChromaKey] has
+ * 抠图 enabled; the panel turns it off by clearing the field.
+ */
+data class ChromaKey(
+    val keyColor: Int = DEFAULT_KEY_COLOR,
+    val strength: Int = DEFAULT_STRENGTH,
+    val shadow: Int = DEFAULT_SHADOW,
+    val spill: Int = DEFAULT_SPILL,
+) {
+    /** Strength 0 keys nothing; every other value enables the shader pass. */
+    val isActive: Boolean get() = strength > 0
+
+    /** Clamps the colour to RGB and every slider to the 0–100 panel range. */
+    fun normalized(): ChromaKey = ChromaKey(
+        keyColor = keyColor and 0x00FFFFFF,
+        strength = strength.coerceIn(MIN_VALUE, MAX_VALUE),
+        shadow = shadow.coerceIn(MIN_VALUE, MAX_VALUE),
+        spill = spill.coerceIn(MIN_VALUE, MAX_VALUE),
+    )
+
+    companion object {
+        const val MIN_VALUE = 0
+        const val MAX_VALUE = 100
+        const val DEFAULT_KEY_COLOR = 0x00FF00
+        const val DEFAULT_STRENGTH = 50
+        const val DEFAULT_SHADOW = 30
+        const val DEFAULT_SPILL = 50
+        val RANGE = MIN_VALUE.toFloat()..MAX_VALUE.toFloat()
+    }
+}
+
+/**
  * The 比例 presets offered by the project tool row (issue #68). [ORIGINAL]
  * restores the dimensions the project was created with; the others set a
  * fixed frame that preview and export both read from `Project.width/height`.
@@ -340,6 +377,8 @@ data class Clip(
     val lut: LutRef? = null,
     /** Strength of an effect/filter item, 0..1 (issue #84). */
     val strength: Float = 1f,
+    /** 色度抠图 of a video / PIP clip (issue #101); null keeps the picture. */
+    val chromaKey: ChromaKey? = null,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -1604,6 +1643,14 @@ object TimelineJson {
             })
         }
         if (clip.strength != 1f) put("strength", clip.strength.coerceIn(0f, 1f).toDouble())
+        clip.chromaKey?.normalized()?.let { chroma ->
+            put("chromaKey", JSONObject().apply {
+                put("color", chroma.keyColor)
+                put("strength", chroma.strength)
+                put("shadow", chroma.shadow)
+                put("spill", chroma.spill)
+            })
+        }
         if (clip.blend != BlendMode.NORMAL) put("blend", clip.blend.name)
         clip.mask?.takeIf { it.isActive }?.normalized()?.let { mask ->
             put("mask", JSONObject().apply {
@@ -1736,6 +1783,14 @@ object TimelineJson {
             },
             strength = json.optDouble("strength", 1.0).toFloat()
                 .let { if (it.isFinite()) it.coerceIn(0f, 1f) else 1f },
+            chromaKey = json.optJSONObject("chromaKey")?.let { chroma ->
+                ChromaKey(
+                    keyColor = chroma.optInt("color", ChromaKey.DEFAULT_KEY_COLOR),
+                    strength = chroma.optInt("strength", ChromaKey.DEFAULT_STRENGTH),
+                    shadow = chroma.optInt("shadow", ChromaKey.DEFAULT_SHADOW),
+                    spill = chroma.optInt("spill", ChromaKey.DEFAULT_SPILL),
+                ).normalized()
+            },
             blend = BlendMode.from(json.optString("blend")),
             mask = json.optJSONObject("mask")?.let { mask ->
                 MaskSpec(

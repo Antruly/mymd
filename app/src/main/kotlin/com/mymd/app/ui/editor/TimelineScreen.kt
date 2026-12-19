@@ -223,6 +223,7 @@ import com.mymd.app.model.KeyframeEval
 import com.mymd.app.model.MIN_CLIP_MS
 import com.mymd.app.model.MAX_CLIP_SPEED
 import com.mymd.app.model.MAX_FADE_MS
+import com.mymd.app.model.MAX_TRACK_VOLUME
 import com.mymd.app.model.MAX_TEXT_ANIM_MS
 import com.mymd.app.model.MAX_ZOOM_PX_PER_SEC
 import com.mymd.app.model.MIN_CLIP_SPEED
@@ -377,12 +378,13 @@ internal enum class TextPanelTab(val label: String) {
     POSITION("位置"),
 }
 
-/** The pages of the 音频 panel (issues #104/#105): 音量 / 变声 / 降噪 / 踩点. */
+/** The pages of the 音频 panel (issues #104/#105/#106): 音量 / 变声 / 降噪 / 踩点 / 混音. */
 internal enum class AudioPanelTab(val label: String) {
     VOLUME("音量"),
     VOICE("变声"),
     DENOISE("降噪"),
     BEAT("踩点"),
+    MIXER("混音"),
 }
 
 /**
@@ -483,6 +485,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var keyframeSheetAt by remember { mutableStateOf<Long?>(null) }
     // RMS envelopes for AUDIO clips, cached in `projects/<id>/waveform/`.
     var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
+    // Per-clip source RMS for the 混音 panel / export loudness preflight (#106).
+    var mixerRms by remember { mutableStateOf<Map<String, Float>>(emptyMap()) }
+    var mixerRmsLoading by remember { mutableStateOf(false) }
     // 录音/配音 (issue #86). The take runs in a microphone foreground service;
     // its progress and result arrive through this in-process flow.
     val recorderState by VoiceRecorder.state.collectAsState()
@@ -651,6 +656,35 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 runCatching { cache.get(clip) }.getOrNull()?.let { clip.id to it }
             }.toMap()
         }
+    }
+
+    // Loudness estimate (#106) is loaded lazily only while the 混音 panel or
+    // export sheet is visible. Same WaveformCache envelopes as the strip.
+    val mixerOpen = panelKind == EditorPanelKind.AUDIO && audioPanelTab == AudioPanelTab.MIXER
+    val mixerSourceKey = project?.let { p ->
+        AudioMix.mixerClips(p).joinToString("|") {
+            "${it.id}:${it.sourcePath}:${it.inMs}:${it.outMs}"
+        }
+    }.orEmpty()
+    LaunchedEffect(project?.id, mixerSourceKey, mixerOpen, exportSheet) {
+        if (!mixerOpen && !exportSheet) return@LaunchedEffect
+        val loaded = project ?: return@LaunchedEffect
+        val clips = AudioMix.mixerClips(loaded)
+        if (clips.isEmpty()) {
+            mixerRms = emptyMap()
+            mixerRmsLoading = false
+            return@LaunchedEffect
+        }
+        mixerRmsLoading = true
+        val cache = WaveformCache(store.projectDir(loaded.id))
+        mixerRms = withContext(Dispatchers.IO) {
+            clips.mapNotNull { clip ->
+                runCatching { cache.get(clip) }.getOrNull()?.let { points ->
+                    clip.id to AudioMix.rmsOfEnvelope(points)
+                }
+            }.toMap()
+        }
+        mixerRmsLoading = false
     }
 
     // Persist the playhead without putting it in the project state: that would
@@ -1451,10 +1485,11 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     fun hasSpaceForExport(settings: ExportSettings): Boolean {
         val current = project ?: return false
         val durationMs = current.effectiveDurationMs()
-        val hasAudio = (current.originalAudio && current.videoClips().isNotEmpty()) ||
-            current.tracks.any { track ->
-                track.kind == TrackKind.AUDIO && !track.muted && track.clips.isNotEmpty()
-            }
+        val hasAudio = AudioMix.mixerTracks(current).any { track ->
+            AudioMix.trackGain(track) > 0f &&
+                (track.kind != TrackKind.VIDEO || current.originalAudio) &&
+                track.clips.any { it.sourcePath.isNotBlank() && !it.muted }
+        }
         val estimate = settings.estimateBytes(current, durationMs, hasAudio)
         if (!EditorChecks.isSpaceBlocked(freeExportBytes(), estimate)) return true
         exportSheet = false
@@ -1834,6 +1869,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         val base = project ?: return
         if (editBaseline == null) editBaseline = base
         project = base.updateClip(updated.id) { updated }
+        refreshPlayback()
+    }
+
+    /** A live mixer fader drag (#106), wrapped in one undo step by begin/finish. */
+    fun applyTrackVolumeLive(track: Track, value: Float) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        val volume = if (value.isFinite()) value.coerceIn(0f, MAX_TRACK_VOLUME) else 1f
+        project = base.updateTrack(track.id) { it.copy(volume = volume) }
         refreshPlayback()
     }
 
@@ -2928,7 +2972,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                         clip?.text?.text?.takeIf { it.isNotBlank() }
                             ?: clip?.stickerPath?.substringAfterLast('/')
                     EditorPanelKind.ANIMATION -> "关键帧与动画"
-                    EditorPanelKind.AUDIO -> "音量 · 变声 · 降噪 · 踩点（离线节拍）"
+                    EditorPanelKind.AUDIO -> "音量 · 变声 · 降噪 · 踩点 · 多轨混音"
                     EditorPanelKind.ADJUST -> "亮度 · 对比 · 饱和 · 色温 · 锐化"
                     EditorPanelKind.BLEND -> "当前片段的混合模式"
                     EditorPanelKind.MASK -> "线性 · 矩形 · 圆形 · 爱心"
@@ -3219,6 +3263,43 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             },
                             onClearMarkers = { clearAllBeatMarkers() },
                         )
+
+                        AudioPanelTab.MIXER -> {
+                            val proj = current
+                            if (proj == null) {
+                                PanelHint("工程尚未加载")
+                            } else {
+                                val mix = remember(proj, mixerRms) {
+                                    AudioMix.loudness(proj, mixerRms)
+                                }
+                                MixerPanel(
+                                    project = proj,
+                                    loudness = mix,
+                                    loading = mixerRmsLoading,
+                                    onTrackVolumeLive = { track, value ->
+                                        applyTrackVolumeLive(track, value)
+                                    },
+                                    onToggleMute = { track ->
+                                        commitEdit { p ->
+                                            p.updateTrack(track.id) {
+                                                it.copy(muted = !it.muted)
+                                            }
+                                        }
+                                    },
+                                    onToggleSolo = { track ->
+                                        // Monitoring-only UI state: persisted with
+                                        // the project but never read by export (#106).
+                                        updateProject { p ->
+                                            p.updateTrack(track.id) {
+                                                it.copy(solo = !it.solo)
+                                            }
+                                        }
+                                    },
+                                    onEditStart = { beginEdit() },
+                                    onEditEnd = { finishEdit() },
+                                )
+                            }
+                        }
                     }
 
                     EditorPanelKind.ADJUST -> ColorAdjustPanel(
@@ -3935,6 +4016,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             initial = initial,
             hevcSupported = hevcSupported,
             playheadMs = playback.playheadMs,
+            mixerRms = mixerRms,
             onDismiss = { exportSheet = false },
             onStart = { settings, cover -> startExport(settings, cover = cover) },
             onProxyPreviewChange = { enabled ->
@@ -8350,6 +8432,173 @@ private fun AudioPanel(
 }
 
 /**
+ * 多轨混音 panel (issue #106): every audio-producing track (AUDIO tracks plus
+ * the base video 原声) with per-track fader, mute, monitoring-only solo and a
+ * loudness estimate, followed by the master estimate / clipping check.
+ */
+@Composable
+private fun MixerPanel(
+    project: Project,
+    loudness: AudioMix.MixLoudness,
+    loading: Boolean,
+    onTrackVolumeLive: (Track, Float) -> Unit,
+    onToggleMute: (Track) -> Unit,
+    onToggleSolo: (Track) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    val tracks = AudioMix.mixerTracks(project)
+    val levels = loudness.tracks.associateBy { it.trackId }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        PanelHint(
+            "每轨音量/静音会写入导出；Solo 仅监听态，不影响导出。" +
+                "响度估计来自本地波形 RMS（缺波形时按 -18 dBFS 估算），" +
+                "未做 LUFS 加权或门限，属离线近似，仅供导出前参考。",
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Palette.Surface.copy(alpha = 0.55f))
+                .border(1.dp, Palette.Line, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "总响度估计",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.Ink,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    formatLoudnessDb(loudness.masterDb),
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Palette.Accent2,
+                )
+            }
+            Text(
+                "峰值估计 ${formatLoudnessDb(AudioMix.dbOf(loudness.masterPeak))} · " +
+                    if (loudness.clipping) "超过 -1 dBFS，导出将整体限幅" else "未超过 -1 dBFS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = if (loudness.clipping) Palette.Audio else Palette.Muted,
+            )
+            if (loading) {
+                Text(
+                    "正在统计响度…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+        }
+        if (tracks.isEmpty()) {
+            PanelHint("当前工程没有可混音的音轨（音频轨或视频原声）")
+            return@Column
+        }
+        tracks.forEach { track ->
+            val index = project.tracks.indexOfFirst { it.id == track.id }
+            val perKind = project.tracks.drop(index.coerceAtLeast(0))
+                .count { it.kind == track.kind } - 1
+            val label = track.name ?: defaultTrackName(track.kind, perKind.coerceAtLeast(0))
+            val role = if (track.kind == TrackKind.VIDEO) "原声" else "音频"
+            val level = levels[track.id]
+            val shownGain = if (track.volume.isFinite()) {
+                track.volume.coerceIn(0f, MAX_TRACK_VOLUME)
+            } else {
+                1f
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Palette.Surface.copy(alpha = 0.45f))
+                    .border(1.dp, Palette.Line, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "$label · $role",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.Ink,
+                        )
+                        Text(
+                            when {
+                                track.muted -> "已静音 · 导出无声"
+                                track.solo -> "Solo 监听（不影响导出）"
+                                else -> "参与导出"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (track.solo && !track.muted) {
+                                Palette.Audio
+                            } else {
+                                Palette.Muted
+                            },
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            formatLoudnessDb(level?.db ?: Float.NEGATIVE_INFINITY),
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = if (level?.silent != false) Palette.Muted else Palette.Accent2,
+                        )
+                        Text(
+                            "响度估计",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.Muted,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TimeChip(
+                        label = if (track.muted) "取消静音" else "静音",
+                        active = track.muted,
+                        onClick = { onToggleMute(track) },
+                    )
+                    TimeChip(
+                        label = "Solo",
+                        active = track.solo,
+                        onClick = { onToggleSolo(track) },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "${(shownGain * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = Palette.Ink,
+                    )
+                }
+                PanelSlider(
+                    label = "轨道音量",
+                    valueText = "${(shownGain * 100f).roundToInt()}%",
+                    value = shownGain,
+                    range = 0f..MAX_TRACK_VOLUME,
+                    onValueChange = { onTrackVolumeLive(track, it) },
+                    onEditStart = onEditStart,
+                    onEditEnd = onEditEnd,
+                )
+            }
+        }
+    }
+}
+
+/** Loudness dBFS for the 混音 panel / export sheet; silence shows -∞. */
+private fun formatLoudnessDb(db: Float): String =
+    if (db.isFinite()) String.format(Locale.US, "%.1f dBFS", db) else "-∞ dBFS"
+
+/**
  * 踩点 page of the 音频 panel (issue #105): offline beat analysis, persisted
  * ruler markers, one-click beat slicing of the selected clip, optional beat
  * transitions and the RenderPlan zoom pulse.
@@ -8872,6 +9121,7 @@ private fun ExportSheet(
     initial: ExportSettings,
     hevcSupported: Boolean,
     playheadMs: Long,
+    mixerRms: Map<String, Float> = emptyMap(),
     onDismiss: () -> Unit,
     onStart: (ExportSettings, CoverSelection) -> Unit,
     onProxyPreviewChange: (Boolean) -> Unit = {},
@@ -8904,17 +9154,24 @@ private fun ExportSheet(
         mutableStateOf(project.proxyPreview)
     }
     val durationMs = project.effectiveDurationMs()
-    val hasAudio = (project.originalAudio && project.videoClips().isNotEmpty()) ||
-        project.tracks.any { track ->
-            track.kind == TrackKind.AUDIO && !track.muted && track.clips.isNotEmpty()
-        }
+    val mixerTracks = AudioMix.mixerTracks(project)
+    val hasAudio = mixerTracks.any { track ->
+        AudioMix.trackGain(track) > 0f &&
+            (track.kind != TrackKind.VIDEO || project.originalAudio) &&
+            track.clips.any { it.sourcePath.isNotBlank() && !it.muted }
+    }
     val mixGains = buildList {
-        if (project.originalAudio) project.videoClips().forEach { add(it.volume) }
-        project.tracks.filter { it.kind == TrackKind.AUDIO && !it.muted }
-            .flatMap { it.clips }
-            .forEach { add(it.volume) }
+        mixerTracks.forEach { track ->
+            val gain = AudioMix.trackGain(track)
+            if (gain <= 0f) return@forEach
+            if (track.kind == TrackKind.VIDEO && !project.originalAudio) return@forEach
+            track.clips.filter { !it.muted }.forEach { add(it.volume * gain) }
+        }
     }
     val peakWarning = AudioMix.peakWarning(mixGains)
+    val sheetLoudness = remember(project, mixerRms) {
+        AudioMix.loudness(project, mixerRms)
+    }
     // Both auto and explicit presets resolve through the exporter's own
     // helper, so the sheet never estimates with a different bitrate than the
     // encoder is asked for (issue #21b).
@@ -9072,7 +9329,16 @@ private fun ExportSheet(
                 style = MaterialTheme.typography.bodyMedium,
                 color = Palette.Accent2,
             )
-            if (peakWarning) {
+            Text(
+                "响度估计 ${formatLoudnessDb(sheetLoudness.masterDb)} · " +
+                    "峰值 ${formatLoudnessDb(AudioMix.dbOf(sheetLoudness.masterPeak))}" +
+                    if (sheetLoudness.clipping) " · 超过 -1 dBFS" else " · 未超 -1 dBFS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = if (sheetLoudness.clipping) Palette.Audio else Palette.Muted,
+            )
+            if (peakWarning || sheetLoudness.clipping) {
                 Text(
                     "音量叠加可能削波，导出时会自动限幅到 -1 dB",
                     style = MaterialTheme.typography.labelSmall,

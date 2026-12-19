@@ -70,7 +70,7 @@ data class RenderPlan(
     fun audioLayerOf(clipId: String): AudioLayer? =
         audio.firstOrNull { it.clipId == clipId }
 
-    /** Gain (0..2) of [clipId] at [timeMs], 0 outside its window or when muted. */
+    /** Gain (0..4) of [clipId] at [timeMs], 0 outside its window or when muted. */
     fun volumeAt(clipId: String, timeMs: Long): Float =
         audioLayerOf(clipId)?.volumeAt(timeMs) ?: 0f
 
@@ -116,6 +116,8 @@ data class AudioLayer(
     val volumeKeyframes: List<Keyframe> = emptyList(),
     val isVideo: Boolean = false,
     val muted: Boolean = false,
+    /** Per-track mixer fader 0..2 from Track.volume (issue #106). */
+    val trackVolume: Float = 1f,
 ) {
     /** Source-local time of a timeline position, honouring the speed curve. */
     fun localMsAt(timeMs: Long): Long {
@@ -139,7 +141,8 @@ data class AudioLayer(
             fallback = staticVolume,
             localMs = localMsAt(timeMs),
         )
-        return value.coerceIn(0f, 2f)
+        val trackGain = trackVolume.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 1f
+        return (value.coerceIn(0f, 2f) * trackGain).coerceIn(0f, 4f)
     }
 }
 

@@ -32,6 +32,9 @@ const val REGULAR_MAX_SPEED = 4f
 /** Longest audio fade the inspector accepts (spec §10: 0–5 s). */
 const val MAX_FADE_MS = 5_000
 
+/** Mixer fader range per track: 0–200 % (issue #106). */
+const val MAX_TRACK_VOLUME = 2f
+
 /**
  * 调节 panel values (issue #68). Rendered by the GL compositor in one
  * fragment-shader pass for both preview and export (issue #71). Each field is
@@ -364,6 +367,13 @@ data class Track(
     val visible: Boolean = true,
     val locked: Boolean = false,
     val name: String? = null,
+    /** Mixer fader 0..2, applied on top of clip volume in export (#106). */
+    val volume: Float = 1f,
+    /**
+     * Mixer solo is a monitoring-only flag (issue #106): it is persisted and
+     * shown in the 混音 panel but deliberately ignored by every export path.
+     */
+    val solo: Boolean = false,
 )
 
 /**
@@ -1630,6 +1640,8 @@ object TimelineJson {
                     put("muted", track.muted)
                     put("visible", track.visible)
                     put("locked", track.locked)
+                    put("volume", track.volume.toDouble())
+                    put("solo", track.solo)
                     track.name?.let { put("name", it) }
                     put("clips", JSONArray().apply {
                         track.clips.forEach { clip -> put(encodeClip(clip)) }
@@ -1655,6 +1667,11 @@ object TimelineJson {
                 visible = trackJson.optBoolean("visible", true),
                 locked = trackJson.optBoolean("locked", false),
                 name = trackJson.optString("name").takeIf { it.isNotBlank() },
+                volume = trackJson.optDouble("volume", 1.0).toFloat()
+                    .let {
+                        if (it.isFinite()) it.coerceIn(0f, MAX_TRACK_VOLUME) else 1f
+                    },
+                solo = trackJson.optBoolean("solo", false),
                 clips = (0 until clipsJson.length()).map { c -> decodeClip(clipsJson.getJSONObject(c)) },
             )
         }

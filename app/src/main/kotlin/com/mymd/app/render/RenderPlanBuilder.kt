@@ -251,6 +251,7 @@ object RenderPlanBuilder {
                     },
                     isVideo = track.kind == TrackKind.VIDEO,
                     muted = muted,
+                    trackVolume = track.volume,
                 )
             }
         }

@@ -6,6 +6,7 @@ import com.mymd.app.data.AppDirs
 import com.mymd.app.model.Clip
 import com.mymd.app.model.MAX_CLIP_SPEED
 import com.mymd.app.model.MAX_FADE_MS
+import com.mymd.app.model.MAX_TRACK_VOLUME
 import com.mymd.app.model.MIN_CLIP_SPEED
 import com.mymd.app.model.Project
 import com.mymd.app.model.STICKER_SIZE_FRACTION
@@ -181,12 +182,15 @@ object TimelineExportPlan {
         // the demuxer with -ss/-t so the filtergraph only has to delay it to
         // its timeline position (spec §10, issue #19).
         val audioClips = project.tracks
-            .filter { it.kind == TrackKind.AUDIO && !it.muted }
-            .flatMap { it.clips }
-            .filter { it.sourcePath.isNotBlank() && !it.muted }
-            .sortedBy { it.timelineStartMs }
+            .filter { it.kind == TrackKind.AUDIO && AudioMix.trackGain(it) > 0f }
+            .flatMap { track ->
+                val trackVolume = AudioMix.trackGain(track)
+                track.clips.map { clip -> clip to trackVolume }
+            }
+            .filter { (clip, _) -> clip.sourcePath.isNotBlank() && !clip.muted }
+            .sortedBy { it.first.timelineStartMs }
         val audioInputBase = video.size + pipClips.size + stickerClips.size
-        audioClips.forEach { clip ->
+        audioClips.forEach { (clip, _) ->
             val span = (clip.outMs - clip.inMs).coerceAtLeast(1L)
             inputs += listOf("-ss", seconds(clip.inMs), "-t", seconds(span))
             inputs += listOf("-i", clip.sourcePath)
@@ -219,17 +223,25 @@ object TimelineExportPlan {
         // in [acat], and every AUDIO clip is delayed to its timeline position.
         // The existing video graph above is left untouched; only the mapped
         // audio stream changes.
+        val baseVideoTrack = project.videoTrack()
+        val baseVideoVolume = baseVideoTrack?.volume
+            ?.takeIf { it.isFinite() }?.coerceIn(0f, MAX_TRACK_VOLUME) ?: 1f
         val videoOwnAudio = project.originalAudio &&
-            project.videoTrack()?.muted != true &&
+            baseVideoTrack?.muted != true &&
+            baseVideoVolume > 0f &&
             video.any {
                 !it.muted && it.volume > 0f &&
                     it.sourcePath !in silentSources && it.sourcePath !in imageSources
             }
         val mixInputs = mutableListOf<AudioMix.Input>()
         if (videoOwnAudio) {
-            mixInputs += AudioMix.Input(label = "acat", timed = true)
+            mixInputs += AudioMix.Input(
+                label = "acat",
+                timed = true,
+                trackVolume = baseVideoVolume,
+            )
         }
-        audioClips.forEachIndexed { index, clip ->
+        audioClips.forEachIndexed { index, (clip, trackVolume) ->
             mixInputs += AudioMix.Input(
                 label = "${audioInputBase + index}:a",
                 startMs = clip.timelineStartMs,
@@ -245,6 +257,7 @@ object TimelineExportPlan {
                 ),
                 voice = clip.voice,
                 denoise = clip.denoise,
+                trackVolume = trackVolume,
             )
         }
         val hasAudio = mixInputs.isNotEmpty()
@@ -1271,13 +1284,14 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         imageSources: Set<String>,
     ): Boolean {
         val track = project.videoTrack()
-        val videoOwn = project.originalAudio && track?.muted != true &&
+        val videoOwn = project.originalAudio && track != null &&
+            AudioMix.trackGain(track) > 0f &&
             project.videoClips().any {
                 !it.muted && it.volume > 0f &&
                     it.sourcePath !in silentSources && it.sourcePath !in imageSources
             }
         val clips = project.tracks
-            .filter { it.kind == TrackKind.AUDIO && !it.muted }
+            .filter { it.kind == TrackKind.AUDIO && AudioMix.trackGain(it) > 0f }
             .flatMap { it.clips }
             .any { it.sourcePath.isNotBlank() && !it.muted }
         return videoOwn || clips

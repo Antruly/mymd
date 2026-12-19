@@ -7,6 +7,7 @@ import com.mymd.app.model.VoicePreset
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.Project
+import com.mymd.app.render.RenderPlanBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -42,6 +43,21 @@ class AudioMixTest {
         createdAt = 1L,
         updatedAt = 2L,
         tracks = tracks.toList(),
+    )
+
+    private fun videoTrack(id: String = "v") = Track(
+        id = id,
+        kind = TrackKind.VIDEO,
+        clips = listOf(
+            Clip(
+                id = "$id-clip",
+                sourcePath = "/video/$id.mp4",
+                sourceDurationMs = 4_000L,
+                inMs = 0L,
+                outMs = 4_000L,
+                timelineStartMs = 0L,
+            ),
+        ),
     )
 
     @Test
@@ -280,5 +296,164 @@ class AudioMixTest {
         val gains = p.tracks.flatMap { it.clips }
             .map { AudioMix.clipGainAt(it, 1_000L, originalAudio = true) }
         assertTrue(AudioMix.peakWarning(gains))
+    }
+
+    @Test
+    fun trackVolumeMultipliesClipGainAndMixGraphStage() {
+        val c = clip(volume = 0.8f)
+        assertEquals(0.4f, AudioMix.clipGainAt(c, 2_000L, true, trackVolume = 0.5f), 0.0001f)
+        assertEquals(0f, AudioMix.clipGainAt(c, 2_000L, true, trackVolume = 0f), 0f)
+        assertEquals(0.8f, AudioMix.clipGainAt(c, 2_000L, true), 0.0001f)
+
+        val constant = AudioMix.mixGraph(
+            listOf(
+                AudioMix.Input(
+                    label = "0:a",
+                    startMs = 0L,
+                    durationMs = 1_000L,
+                    volume = 0.8f,
+                    trackVolume = 0.5f,
+                ),
+            ),
+        )
+        assertTrue(constant.contains("[0:a]asetpts=PTS-STARTPTS,volume=0.4"))
+
+        val envelope = AudioMix.mixGraph(
+            listOf(
+                AudioMix.Input(
+                    label = "1:a",
+                    startMs = 0L,
+                    durationMs = 1_000L,
+                    volumeExpr = "volume='0.8':eval=frame",
+                    trackVolume = 0.5f,
+                ),
+            ),
+        )
+        assertTrue(envelope.contains("volume='0.8':eval=frame,volume=0.5"))
+
+        val p = project(
+            videoTrack(),
+            Track(
+                "a1",
+                TrackKind.AUDIO,
+                listOf(clip("a", start = 0L, inMs = 0L, outMs = 4_000L)),
+                volume = 0.5f,
+            ),
+        )
+        val args = TimelineExportPlan.build(
+            project = p,
+            output = "/tmp/out.mp4",
+            textFiles = emptyMap(),
+            fontFile = "",
+        )
+        val filter = args[args.indexOf("-filter_complex") + 1]
+        assertTrue(filter.contains("volume=0.5"))
+    }
+
+    @Test
+    fun soloIsMonitoringOnlyAndIgnoredByExportAndLoudness() {
+        val base = project(
+            videoTrack(),
+            Track(
+                "a1",
+                TrackKind.AUDIO,
+                listOf(clip("a", start = 0L, inMs = 0L, outMs = 4_000L)),
+                volume = 0.8f,
+            ),
+        )
+        val soloed = base.copy(
+            tracks = base.tracks.map { it.copy(solo = true) },
+        )
+        val baseArgs = TimelineExportPlan.build(
+            project = base,
+            output = "/tmp/out.mp4",
+            textFiles = emptyMap(),
+            fontFile = "",
+        )
+        val soloArgs = TimelineExportPlan.build(
+            project = soloed,
+            output = "/tmp/out.mp4",
+            textFiles = emptyMap(),
+            fontFile = "",
+        )
+        assertEquals(baseArgs, soloArgs)
+
+        val baseLoud = AudioMix.loudness(base, mapOf("a" to 0.5f))
+        val soloLoud = AudioMix.loudness(soloed, mapOf("a" to 0.5f))
+        assertEquals(baseLoud.masterRms, soloLoud.masterRms, 0f)
+        assertEquals(baseLoud.masterPeak, soloLoud.masterPeak, 0f)
+
+        val plan = RenderPlanBuilder.from(soloed, atMs = 1_000L)
+        assertEquals(0.8f, plan.volumeAt("a", 2_000L), 0.0001f)
+    }
+
+    @Test
+    fun loudnessEstimatesEachTrackAndMasterIncludingMute() {
+        val c1 = clip("a", start = 0L, inMs = 0L, outMs = 4_000L)
+        val c2 = clip("b", start = 0L, inMs = 0L, outMs = 4_000L)
+        val p = project(
+            Track("a1", TrackKind.AUDIO, listOf(c1)),
+            Track("a2", TrackKind.AUDIO, listOf(c2), volume = 0.5f),
+        )
+        val mix = AudioMix.loudness(p, mapOf("a" to 0.5f, "b" to 0.5f))
+        assertEquals(2, mix.tracks.size)
+        val first = mix.tracks.first { it.trackId == "a1" }
+        val second = mix.tracks.first { it.trackId == "a2" }
+        assertEquals(0.5f, first.rms, 0.001f)
+        assertEquals(-6.02f, first.db, 0.02f)
+        assertEquals(0.25f, second.rms, 0.001f)
+        assertEquals(-12.04f, second.db, 0.02f)
+        assertEquals(0.559017f, mix.masterRms, 0.001f)
+        assertEquals(-5.05f, mix.masterDb, 0.02f)
+        assertTrue(mix.clipping)
+
+        val muted = p.copy(tracks = p.tracks.map { if (it.id == "a2") it.copy(muted = true) else it })
+        val mutedMix = AudioMix.loudness(muted, mapOf("a" to 0.5f, "b" to 0.5f))
+        val mutedSecond = mutedMix.tracks.first { it.trackId == "a2" }
+        assertTrue(mutedSecond.silent)
+        assertEquals(Float.NEGATIVE_INFINITY, mutedSecond.db, 0f)
+        assertEquals(0.5f, mutedMix.masterRms, 0.001f)
+        assertEquals(-6.02f, mutedMix.masterDb, 0.02f)
+        assertFalse(mutedMix.clipping)
+    }
+
+    @Test
+    fun trackVolumeAndSoloRoundTripLegacyDefaults() {
+        val p = project(
+            Track(
+                "a1",
+                TrackKind.AUDIO,
+                listOf(clip()),
+                volume = 0.6f,
+                solo = true,
+            ),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(p))!!
+        val track = decoded.tracks.single()
+        assertEquals(0.6f, track.volume, 0f)
+        assertTrue(track.solo)
+
+        val legacyRoot = org.json.JSONObject(TimelineJson.encode(p))
+        val legacyTrack = legacyRoot.getJSONArray("tracks").getJSONObject(0)
+        legacyTrack.remove("volume")
+        legacyTrack.remove("solo")
+        val old = TimelineJson.decode(legacyRoot.toString())!!.tracks.single()
+        assertEquals(1f, old.volume, 0f)
+        assertFalse(old.solo)
+    }
+
+    @Test
+    fun renderPlanAudioLayerScalesByTrackVolume() {
+        val p = project(
+            Track(
+                "a1",
+                TrackKind.AUDIO,
+                listOf(clip("a", start = 0L, inMs = 0L, outMs = 4_000L)),
+                volume = 0.5f,
+            ),
+        )
+        val plan = RenderPlanBuilder.from(p, atMs = 1_000L)
+        assertEquals(0.5f, plan.volumeAt("a", 2_000L), 0.0001f)
+        assertEquals(0f, plan.volumeAt("a", 5_000L), 0f)
     }
 }

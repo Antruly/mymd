@@ -113,7 +113,11 @@ internal object AudioExport {
     /** Smallest raw AAC-LC frame worth muxing; smaller buffers are priming. */
     private const val MIN_AAC_FRAME_BYTES = 7
 
-    private data class Source(val clip: Clip, val originalAudio: Boolean)
+    private data class Source(
+        val clip: Clip,
+        val originalAudio: Boolean,
+        val trackVolume: Float = 1f,
+    )
 
     private data class DecodedPcm(
         val file: File,
@@ -126,6 +130,7 @@ internal object AudioExport {
     private data class Segment(
         val clip: Clip,
         val originalAudio: Boolean,
+        val trackVolume: Float,
         val pcm: File,
         val frames: Int,
     )
@@ -175,7 +180,13 @@ internal object AudioExport {
                 } else {
                     timeline
                 }
-                segments += Segment(source.clip, source.originalAudio, audible, frames)
+                segments += Segment(
+                    source.clip,
+                    source.originalAudio,
+                    source.trackVolume,
+                    audible,
+                    frames,
+                )
             }
             onProgress(0.35f + 0.35f * (index + 1) / decoded.size)
         }
@@ -204,16 +215,21 @@ internal object AudioExport {
     private fun collectSources(project: Project): List<Source> {
         val sources = ArrayList<Source>()
         project.tracks.forEach { track ->
-            if (track.muted) return@forEach
+            val trackVolume = AudioMix.trackGain(track)
+            if (trackVolume <= 0f) return@forEach
             when (track.kind) {
                 TrackKind.VIDEO -> {
                     if (!project.originalAudio) return@forEach
                     track.clips.forEach { clip ->
-                        if (isAudible(clip)) sources += Source(clip, originalAudio = true)
+                        if (isAudible(clip, trackVolume)) {
+                            sources += Source(clip, originalAudio = true, trackVolume = trackVolume)
+                        }
                     }
                 }
                 TrackKind.AUDIO -> track.clips.forEach { clip ->
-                    if (isAudible(clip)) sources += Source(clip, originalAudio = true)
+                    if (isAudible(clip, trackVolume)) {
+                        sources += Source(clip, originalAudio = true, trackVolume = trackVolume)
+                    }
                 }
                 else -> Unit
             }
@@ -222,9 +238,9 @@ internal object AudioExport {
     }
 
     /** Blank, image, muted and silent clips contribute nothing. */
-    private fun isAudible(clip: Clip): Boolean =
-        clip.sourcePath.isNotBlank() && !clip.muted && clip.volume > 0f &&
-            sourceSpanMs(clip) > 0L
+    private fun isAudible(clip: Clip, trackVolume: Float = 1f): Boolean =
+        trackVolume > 0f && clip.sourcePath.isNotBlank() && !clip.muted &&
+            clip.volume > 0f && sourceSpanMs(clip) > 0L
 
     private fun sourceSpanMs(clip: Clip): Long = (clip.outMs - clip.inMs).coerceAtLeast(0L)
 
@@ -592,6 +608,7 @@ internal object AudioExport {
                                 segment.clip,
                                 timelineMs,
                                 segment.originalAudio,
+                                segment.trackVolume,
                             )
                             val left = inView.float * gain
                             val right = inView.float * gain

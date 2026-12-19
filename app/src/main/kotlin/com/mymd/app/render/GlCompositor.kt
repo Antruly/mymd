@@ -395,9 +395,11 @@ class GlCompositor(
     private val publishedGeometry = AtomicReference<GlGeometry?>(null)
     private val geometryListener = AtomicReference<((GlGeometry) -> Unit)?>(null)
 
-    /** Bitmaps backing uploaded textures, kept so a lost context can be rebuilt. */
+    /** Bitmaps backing uploaded textures, keyed by handle, kept for context rebuild. */
     private val uploaded = LinkedHashMap<Int, Bitmap>()
-    private var nextTextureId = 1
+    /** GL texture name for each [uploaded] handle (names come from glGenTextures). */
+    private val textureNames = HashMap<Int, Int>()
+    private var nextTextureHandle = 1
 
     /** Video textures by handle; their GL names are context-local. */
     private val externalTextures = LinkedHashMap<Int, ExternalEntry>()
@@ -861,11 +863,12 @@ class GlCompositor(
         return callGl { updateTextureOnGlThread(id, bitmap) } ?: false
     }
 
-    private fun updateTextureOnGlThread(id: Int, bitmap: Bitmap): Boolean {
-        if (stopped.get() || bitmap.isRecycled || !uploaded.containsKey(id)) return false
+    private fun updateTextureOnGlThread(handle: Int, bitmap: Bitmap): Boolean {
+        if (stopped.get() || bitmap.isRecycled || !uploaded.containsKey(handle)) return false
         if (!ensureEgl()) return false
-        uploaded[id] = bitmap
-        return uploadTexture(id, bitmap)
+        val name = textureNames[handle] ?: return false
+        uploaded[handle] = bitmap
+        return uploadTexture(name, bitmap)
     }
 
 
@@ -1722,9 +1725,10 @@ class GlCompositor(
             // if that upload failed) draw nothing rather than sampling an
             // unbound name (issue #16).
             if (layer.textureId <= 0 || layer.matrix.size != 16) return
+            val glName = textureNames[layer.textureId] ?: return
             GLES30.glUseProgram(program)
             GLES30.glUniform1i(textureLocation, 0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glName)
             GLES30.glUniform1f(alphaLocation, layer.alpha.coerceIn(0f, 1f))
             GLES30.glUniformMatrix4fv(mvpLocation, 1, false, mvpScratch, 0)
             GLES30.glUniformMatrix4fv(texMatrixLocation, 1, false, IDENTITY, 0)
@@ -1795,9 +1799,10 @@ class GlCompositor(
                 )
             } else {
                 if (layer.textureId <= 0) return
+                val glName = textureNames[layer.textureId] ?: return
                 GLES30.glUseProgram(bgBlur2dProgram)
                 GLES30.glUniform1i(bgBlur2dTexLocation, 0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glName)
                 GLES30.glUniformMatrix4fv(bgBlur2dMvpLocation, 1, false, mvpScratch, 0)
                 GLES30.glUniformMatrix4fv(
                     bgBlur2dTexMatrixLocation, 1, false, IDENTITY, 0,
@@ -2155,8 +2160,18 @@ class GlCompositor(
         }
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         publishPictureRect()
-        // The old context's texture objects died with it; re-upload everything.
-        uploaded.forEach { (id, bitmap) -> uploadTexture(id, bitmap) }
+        // The old context's texture objects died with it; allocate fresh GL
+        // names for every uploaded bitmap so they cannot collide with the
+        // external video textures or FBO colour buffers generated below.
+        textureNames.clear()
+        uploaded.forEach { (handle, bitmap) ->
+            val names = IntArray(1)
+            GLES30.glGenTextures(1, names, 0)
+            val name = names[0]
+            if (name != 0 && uploadTexture(name, bitmap)) {
+                textureNames[handle] = name
+            }
+        }
         externalTextures.values.forEach { attachExternal(it) }
         Log.i(TAG, "EGL ready ${viewportWidth}x$viewportHeight")
         return true
@@ -2310,6 +2325,7 @@ class GlCompositor(
         externalEntries.clear()
         teardownEgl()
         uploaded.clear()
+        textureNames.clear()
     }
 
     // ---- shaders / geometry --------------------------------------------------
@@ -2579,13 +2595,20 @@ class GlCompositor(
     private fun uploadOnGlThread(bitmap: Bitmap): Int {
         if (stopped.get() || bitmap.isRecycled) return -1
         if (!ensureEgl()) return -1
-        val id = nextTextureId++
-        uploaded[id] = bitmap
-        if (!uploadTexture(id, bitmap)) {
-            uploaded.remove(id)
+        val names = IntArray(1)
+        GLES30.glGenTextures(1, names, 0)
+        val name = names[0]
+        if (name == 0) return -1
+        val handle = nextTextureHandle++
+        uploaded[handle] = bitmap
+        textureNames[handle] = name
+        if (!uploadTexture(name, bitmap)) {
+            uploaded.remove(handle)
+            textureNames.remove(handle)
+            GLES30.glDeleteTextures(1, names, 0)
             return -1
         }
-        return id
+        return handle
     }
 
     private fun uploadTexture(id: Int, bitmap: Bitmap): Boolean {

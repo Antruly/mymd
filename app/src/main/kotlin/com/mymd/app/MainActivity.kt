@@ -40,6 +40,7 @@ import com.mymd.app.ui.PlayerScreen
 import com.mymd.app.ui.Screen
 import com.mymd.app.ui.SettingsScreen
 import com.mymd.app.ui.StorageScreen
+import com.mymd.app.ui.TemplateScreen
 import com.mymd.app.ui.TrimScreen
 import com.mymd.app.ui.VaultEditScreen
 import com.mymd.app.ui.VaultMediaScreen
@@ -138,6 +139,7 @@ class MainActivity : FragmentActivity() {
                                     repository,
                                     vaultStore,
                                 )
+                            Screen.Templates -> TemplateScreen(repository)
                             Screen.Vault -> VaultScreen(vaultStore, repository)
                             Screen.Settings -> SettingsScreen(
                                 repository = repository,

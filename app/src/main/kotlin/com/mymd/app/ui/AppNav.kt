@@ -30,6 +30,8 @@ sealed interface Screen {
     data class Mosaic(val item: MediaItem) : Screen
     data class PhotoEditor(val item: MediaItem) : Screen
     data class ProjectEditor(val projectId: String) : Screen
+    /** Local template library and slot-filling flow (issue #108). */
+    data object Templates : Screen
     data object Vault : Screen
     data object Settings : Screen
     /** Cache accounting and explicit cleanup (issue #74). */

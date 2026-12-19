@@ -43,6 +43,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
@@ -128,6 +129,7 @@ import com.mymd.app.data.ProjectBundle
 import com.mymd.app.data.ProjectBundleException
 import com.mymd.app.data.ProjectStore
 import com.mymd.app.data.RenameResult
+import com.mymd.app.data.TemplateStore
 import com.mymd.app.data.TrashEntry
 import com.mymd.app.data.VaultStore
 import com.mymd.app.data.WorkbenchPrefs
@@ -243,6 +245,7 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
     // Crash recovery prompt (issue #107): staged unsaved version found at startup.
     var pendingRecovery by remember { mutableStateOf<Pair<String, Project>?>(null) }
     val projectStore = remember { ProjectStore(File(context.filesDir, "projects")) }
+    val templateStore = remember { TemplateStore(File(context.filesDir, "templates")) }
     // Projects use the `.mymdproj` zip bundle (edit-spec §14); the launchers
     // only hand over bytes — all zip work runs on IO.
     var exportProject by remember { mutableStateOf<Project?>(null) }
@@ -538,6 +541,22 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                 reloadProjects()
                 snack("已重命名为「${renamed.name}」")
             }
+        }
+    }
+
+    /** Saves any project as a local template recipe (issue #108). */
+    fun saveTemplate(project: Project) {
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching { templateStore.saveFromProject(project, project.name) }.getOrNull()
+            }
+            snack(
+                if (saved != null) {
+                    "已存为模板「${saved.name}」· ${saved.slots.size} 个素材槽"
+                } else {
+                    "保存模板失败"
+                },
+            )
         }
     }
 
@@ -869,6 +888,11 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
                             )
                         }
                     }
+                    item(key = "templates") {
+                        FadeRise(visible = true, delayMs = 60) {
+                            TemplateEntryCard(onClick = { state.go(Screen.Templates) })
+                        }
+                    }
                     item(key = "tools") {
                         FadeRise(visible = true, delayMs = 80) {
                             ToolsGrid(onTool = { tool = it })
@@ -1088,6 +1112,10 @@ fun HomeScreen(repository: MediaRepository, vaultStore: VaultStore) {
             },
             onDuplicate = ::duplicateProject,
             onExport = ::exportProjectTo,
+            onSaveTemplate = { project ->
+                projectSheet = false
+                saveTemplate(project)
+            },
             onDelete = ::deleteProject,
             onImport = {
                 projectSheet = false
@@ -1750,6 +1778,61 @@ private fun HeroCard(draftCount: Int, onClick: () -> Unit) {
                     modifier = Modifier.size(IconSize.md),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun TemplateEntryCard(onClick: () -> Unit) {
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(Radii.cardShape)
+            .clickable(onClick = onClick)
+            .a11yButton("模板库，6 个内置模板，一键套用", onTap = onClick),
+        corner = Radii.card,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.md, vertical = Spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(Radii.controlShape)
+                    .background(Palette.Accent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Bookmarks,
+                    contentDescription = null,
+                    tint = Palette.Accent,
+                    modifier = Modifier.size(IconSize.md),
+                )
+            }
+            Spacer(Modifier.width(Spacing.md))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "模板库",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Palette.Ink,
+                )
+                Text(
+                    text = "旅行 Vlog / 开箱 / 口播 / 卡点 / 美食 / 日常",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = null,
+                tint = Palette.Muted,
+                modifier = Modifier.size(IconSize.md),
+            )
         }
     }
 }
@@ -2658,6 +2741,7 @@ private fun ProjectSheet(
     onRename: (Project) -> Unit,
     onDuplicate: (Project) -> Unit,
     onExport: (Project) -> Unit,
+    onSaveTemplate: (Project) -> Unit,
     onDelete: (Project) -> Unit,
     onImport: () -> Unit,
     onOpenTrash: () -> Unit,
@@ -2806,6 +2890,7 @@ private fun ProjectSheet(
                             onRename = onRename,
                             onDuplicate = onDuplicate,
                             onExport = onExport,
+                            onSaveTemplate = onSaveTemplate,
                             onDelete = onDelete,
                         )
                     }
@@ -2835,6 +2920,7 @@ private fun ProjectSheet(
                         onRename = onRename,
                         onDuplicate = onDuplicate,
                         onExport = onExport,
+                        onSaveTemplate = onSaveTemplate,
                         onDelete = onDelete,
                     )
                 }
@@ -2868,6 +2954,7 @@ private fun ProjectRow(
     onRename: (Project) -> Unit,
     onDuplicate: (Project) -> Unit,
     onExport: (Project) -> Unit,
+    onSaveTemplate: (Project) -> Unit,
     onDelete: (Project) -> Unit,
 ) {
     Box {
@@ -3024,6 +3111,14 @@ private fun ProjectRow(
                 onClick = {
                     onMenuFor(null)
                     onExport(project)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("另存为模板") },
+                leadingIcon = { Icon(Icons.Filled.Bookmarks, contentDescription = null) },
+                onClick = {
+                    onMenuFor(null)
+                    onSaveTemplate(project)
                 },
             )
             DropdownMenuItem(

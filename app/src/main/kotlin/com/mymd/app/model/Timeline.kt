@@ -102,6 +102,54 @@ data class ChromaKey(
 }
 
 /**
+ * 画布背景 (issue #102): what fills the part of the project frame a
+ * letterboxed source leaves empty. Shown only when the current material's
+ * aspect ratio differs from the project frame's. [BLUR] samples the current
+ * frame filled (cover) to the canvas and runs the compositor's local Gaussian
+ * approximation; [GRADIENT] is a top-to-bottom linear gradient between
+ * [CanvasBackground.gradientStart] and [CanvasBackground.gradientEnd].
+ */
+enum class CanvasBackgroundMode(val label: String) {
+    SOLID("纯色"),
+    BLUR("模糊"),
+    GRADIENT("渐变"),
+}
+
+data class CanvasBackground(
+    val mode: CanvasBackgroundMode = CanvasBackgroundMode.SOLID,
+    /** Solid colour, packed ARGB. */
+    val color: Int = DEFAULT_COLOR,
+    /** Top colour of the gradient. */
+    val gradientStart: Int = DEFAULT_GRADIENT_START,
+    /** Bottom colour of the gradient. */
+    val gradientEnd: Int = DEFAULT_GRADIENT_END,
+    /** Blur slider 0..100; [com.mymd.app.render.RenderPlanBuilder] maps it to px. */
+    val blurRadius: Int = DEFAULT_BLUR_RADIUS,
+) {
+    /** Default solid black equals the old clear colour, so it needs no draw op. */
+    val isCustomized: Boolean
+        get() = mode != CanvasBackgroundMode.SOLID || color != DEFAULT_COLOR
+
+    fun normalized(): CanvasBackground = copy(
+        color = color or OPAQUE,
+        gradientStart = gradientStart or OPAQUE,
+        gradientEnd = gradientEnd or OPAQUE,
+        blurRadius = blurRadius.coerceIn(MIN_BLUR_RADIUS, MAX_BLUR_RADIUS),
+    )
+
+    companion object {
+        const val OPAQUE = 0xFF000000.toInt()
+        const val DEFAULT_COLOR = OPAQUE
+        const val DEFAULT_GRADIENT_START = 0xFF0F2027.toInt()
+        const val DEFAULT_GRADIENT_END = 0xFF2C5364.toInt()
+        const val DEFAULT_BLUR_RADIUS = 40
+        const val MIN_BLUR_RADIUS = 0
+        const val MAX_BLUR_RADIUS = 100
+        val BLUR_RANGE = MIN_BLUR_RADIUS.toFloat()..MAX_BLUR_RADIUS.toFloat()
+    }
+}
+
+/**
  * The 比例 presets offered by the project tool row (issue #68). [ORIGINAL]
  * restores the dimensions the project was created with; the others set a
  * fixed frame that preview and export both read from `Project.width/height`.
@@ -164,6 +212,8 @@ data class Project(
      * they are exported again.
      */
     val exportedAt: Long? = null,
+    /** 画布背景 (issue #102): colour / blur / gradient behind letterboxed media. */
+    val canvasBackground: CanvasBackground = CanvasBackground(),
 )
 
 /**
@@ -1433,6 +1483,14 @@ object TimelineJson {
             put("warmth", adjust.warmth)
             put("sharpen", adjust.sharpen)
         })
+        root.put("canvasBackground", JSONObject().apply {
+            val background = project.canvasBackground.normalized()
+            put("mode", background.mode.name)
+            put("color", background.color)
+            put("gradientStart", background.gradientStart)
+            put("gradientEnd", background.gradientEnd)
+            put("blurRadius", background.blurRadius)
+        })
         root.put("playheadMs", project.playheadMs)
         root.put("zoomPxPerSec", project.zoomPxPerSec.toDouble())
         root.put("snapEnabled", project.snapEnabled)
@@ -1508,6 +1566,25 @@ object TimelineJson {
                     sharpen = adjust.optInt("sharpen", 0),
                 ).normalized()
             } ?: ColorAdjust(),
+            canvasBackground = root.optJSONObject("canvasBackground")?.let { bg ->
+                CanvasBackground(
+                    mode = runCatching {
+                        CanvasBackgroundMode.valueOf(
+                            bg.optString("mode", CanvasBackgroundMode.SOLID.name),
+                        )
+                    }.getOrDefault(CanvasBackgroundMode.SOLID),
+                    color = bg.optInt("color", CanvasBackground.DEFAULT_COLOR),
+                    gradientStart = bg.optInt(
+                        "gradientStart",
+                        CanvasBackground.DEFAULT_GRADIENT_START,
+                    ),
+                    gradientEnd = bg.optInt(
+                        "gradientEnd",
+                        CanvasBackground.DEFAULT_GRADIENT_END,
+                    ),
+                    blurRadius = bg.optInt("blurRadius", CanvasBackground.DEFAULT_BLUR_RADIUS),
+                ).normalized()
+            } ?: CanvasBackground(),
             tracks = tracks,
             playheadMs = root.optLong("playheadMs", 0L).coerceAtLeast(0L),
             zoomPxPerSec = root.optDouble("zoomPxPerSec", DEFAULT_ZOOM_PX_PER_SEC.toDouble())

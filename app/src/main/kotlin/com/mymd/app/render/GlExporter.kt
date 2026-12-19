@@ -836,17 +836,18 @@ class GlExporter(
     /**
      * Whether the compatibility pipeline can stand in for the GL pass.
      *
-     * The ffmpeg graph has no 调节, 混合, 蒙版 or 色度抠图 stages (issues #71
-     * and #101), so a project that uses any of them must not silently export
-     * without the effect: those exports fail with a clear message instead of
-     * producing a file that disagrees with the preview. Everything else may
-     * fall back.
+     * The ffmpeg graph has no 调节, 混合, 蒙版, 色度抠图 or 画布背景 stages
+     * (issues #71, #101 and #102), so a project that uses any of them must not
+     * silently export without the effect: those exports fail with a clear
+     * message instead of producing a file that disagrees with the preview.
+     * Everything else may fall back.
      */
     private fun canUseCompatibilityExporter(project: Project): Boolean =
         !project.usesGlOnlyEffects()
 
     private fun Project.usesGlOnlyEffects(): Boolean =
         !colorAdjust.isNeutral ||
+            canvasBackground.isCustomized ||
             tracks.any { track ->
                 track.kind.isEffectTrack ||
                     track.clips.any { clip ->

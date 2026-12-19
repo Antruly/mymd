@@ -1,6 +1,8 @@
 package com.mymd.app.render
 
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.CanvasBackground
+import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.MaskShape
@@ -10,11 +12,15 @@ import com.mymd.app.model.TextAnim
 import com.mymd.app.model.TextAnimation
 import com.mymd.app.model.TextEasing
 import com.mymd.app.model.TextOverlay
+import com.mymd.app.model.TimelineJson
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
 import com.mymd.app.model.Transform
 import com.mymd.app.model.textFrameOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -314,6 +320,130 @@ class RenderPlanTest {
         val quarter = RenderPlanBuilder.from(loopProject, atMs = 250L)
             .composeAt(250L).single()
         assertEquals(6f, quarter.textAnim!!.rotationDeg, 1e-2f)
+    }
+
+    // ---- 画布背景 (issue #102) ---------------------------------------------
+
+    private fun videoProject(background: CanvasBackground) = project(
+        videoTrack("v", clip("a")),
+    ).copy(canvasBackground = background)
+
+    @Test
+    fun canvasBackgroundHiddenWhenSourceMatchesProjectAspect() {
+        val bg = CanvasBackground(mode = CanvasBackgroundMode.SOLID, color = 0xFFFFFFFF.toInt())
+        val plan = RenderPlanBuilder.from(
+            videoProject(bg),
+            atMs = 500L,
+            sourceSizes = mapOf("v" to SizePx(1080, 1920)),
+        )
+        assertNull(plan.background)
+        assertEquals(1, plan.composeAt(500L).size)
+    }
+
+    @Test
+    fun solidBackgroundDrawsFullFrameBelowLetterboxedPicture() {
+        val bg = CanvasBackground(mode = CanvasBackgroundMode.SOLID, color = 0xFFFFFFFF.toInt())
+        val plan = RenderPlanBuilder.from(
+            videoProject(bg),
+            atMs = 500L,
+            sourceSizes = mapOf("v" to SizePx(1920, 1080)),
+        )
+        val spec = plan.background!!.spec
+        assertEquals(CanvasBackgroundMode.SOLID, spec.mode)
+        assertEquals(0xFFFFFFFF.toInt(), spec.color)
+        val ops = plan.composeAt(500L)
+        assertEquals(2, ops.size)
+        assertEquals(LayerKind.BACKGROUND, ops[0].kind)
+        val backgroundOp = ops[0]
+        assertEquals(LayerRect(0f, 0f, 1080f, 1920f), backgroundOp.destRect)
+        assertTrue(backgroundOp.needsTexture)
+        assertNull(backgroundOp.sourceKey)
+        assertEquals(CropRect.FULL, backgroundOp.sourceRect)
+        assertTrue(backgroundOp.z < ops[1].z)
+        assertEquals(LayerKind.VIDEO, ops[1].kind)
+    }
+
+    @Test
+    fun defaultBlackBackgroundStaysImplicit() {
+        val plan = RenderPlanBuilder.from(
+            videoProject(CanvasBackground()),
+            atMs = 500L,
+            sourceSizes = mapOf("v" to SizePx(1920, 1080)),
+        )
+        assertNull(plan.background)
+        assertEquals(LayerKind.VIDEO, plan.composeAt(500L).single().kind)
+    }
+
+    @Test
+    fun gradientBackgroundUsesBothRangeEndpoints() {
+        val bg = CanvasBackground(
+            mode = CanvasBackgroundMode.GRADIENT,
+            gradientStart = 0xFF112233.toInt(),
+            gradientEnd = 0xFF445566.toInt(),
+        )
+        val plan = RenderPlanBuilder.from(
+            videoProject(bg),
+            atMs = 500L,
+            sourceSizes = mapOf("v" to SizePx(1920, 1080)),
+        )
+        val spec = plan.background!!.spec
+        assertEquals(CanvasBackgroundMode.GRADIENT, spec.mode)
+        assertEquals(0xFF112233.toInt(), spec.color)
+        assertEquals(0xFF445566.toInt(), spec.colorEnd)
+        val op = plan.composeAt(500L).first()
+        assertEquals(LayerKind.BACKGROUND, op.kind)
+        assertEquals(LayerSource.Background(spec), op.source)
+    }
+
+    @Test
+    fun blurBackgroundSamplesBaseFrameWithCoverCropAndRadius() {
+        val bg = CanvasBackground(mode = CanvasBackgroundMode.BLUR, blurRadius = 50)
+        val plan = RenderPlanBuilder.from(
+            videoProject(bg),
+            atMs = 500L,
+            sourceSizes = mapOf("v" to SizePx(1920, 1080)),
+        )
+        val background = plan.background!!
+        assertEquals(CanvasBackgroundMode.BLUR, background.spec.mode)
+        assertEquals("v", background.sourceKey)
+        // 16:9 source into 9:16 frame: cover keeps full height and centre-crops width.
+        val visible = (1080f / 1920f) / (1920f / 1080f)
+        assertEquals((1f - visible) / 2f, background.sourceRect.left, 1e-4f)
+        assertEquals(1f - (1f - visible) / 2f, background.sourceRect.right, 1e-4f)
+        assertEquals(0f, background.sourceRect.top, 1e-4f)
+        assertEquals(1f, background.sourceRect.bottom, 1e-4f)
+        assertTrue(background.spec.blurUvX > 0f)
+        assertTrue(background.spec.blurUvY > 0f)
+        assertTrue(background.spec.blurUvX > background.spec.blurUvY)
+
+        val zero = RenderPlanBuilder.from(
+            videoProject(CanvasBackground(mode = CanvasBackgroundMode.BLUR, blurRadius = 0)),
+            atMs = 500L,
+            sourceSizes = mapOf("v" to SizePx(1920, 1080)),
+        ).background!!
+        assertEquals(0f, zero.spec.blurUvX, 0f)
+        assertEquals(0f, zero.spec.blurUvY, 0f)
+    }
+
+    @Test
+    fun canvasBackgroundRoundTripsAndOldProjectsDefault() {
+        val bg = CanvasBackground(
+            mode = CanvasBackgroundMode.GRADIENT,
+            color = 0xFF010203.toInt(),
+            gradientStart = 0xFF112233.toInt(),
+            gradientEnd = 0xFF445566.toInt(),
+            blurRadius = 70,
+        )
+        val original = videoProject(bg)
+        val encoded = TimelineJson.encode(original)
+        assertTrue(encoded.contains("\"canvasBackground\""))
+        val restored = TimelineJson.decode(encoded)!!
+        assertEquals(bg.normalized(), restored.canvasBackground)
+        val withoutField = Regex("\"canvasBackground\":\\{[^}]*\\},").replace(encoded, "")
+        assertTrue(!withoutField.contains("canvasBackground"))
+        val old = TimelineJson.decode(withoutField)!!
+        assertEquals(CanvasBackground(), old.canvasBackground)
+        assertFalse(old.canvasBackground.isCustomized)
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.mymd.app.render
 
+import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
@@ -77,6 +78,7 @@ object RenderPlanBuilder {
             val trackZ = trackZ(project, index)
             layers += videoLayers(project, track, index, trackZ, ms, sourceSizes, availableSources)
         }
+        val background = canvasBackground(project, width, height, layers, sourceSizes)
         if (includeOverlays) layers += overlayLayers(project, ms)
         return RenderPlan(
             projectId = project.id,
@@ -87,7 +89,104 @@ object RenderPlanBuilder {
             layers = layers,
             audio = audioLayers(project),
             effects = effectsAt(project, ms),
+            background = background,
         )
+    }
+
+    /**
+     * 画布背景 (issue #102): resolved once here. Visible only when the base
+     * picture's source aspect differs from the project frame (otherwise there
+     * are no letterbox bars to fill) and a non-default background is set. The
+     * blur mode uses the base layer's texture key and a centre cover crop; the
+     * shader receives only the plan's values.
+     */
+    private fun canvasBackground(
+        project: Project,
+        width: Int,
+        height: Int,
+        layers: List<Layer>,
+        sourceSizes: Map<String, SizePx>,
+    ): CanvasBackgroundOp? {
+        val background = project.canvasBackground.normalized()
+        if (!background.isCustomized) return null
+        val base = layers
+            .filter {
+                it.kind == LayerKind.VIDEO || it.kind == LayerKind.IMAGE ||
+                    it.kind == LayerKind.PIP
+            }
+            .minByOrNull { it.z } ?: return null
+        val sourceKey = base.sourceKey ?: return null
+        val size = sourceSizes[sourceKey] ?: return null
+        if (!aspectDiffers(size, width, height)) return null
+        val spec = when (background.mode) {
+            CanvasBackgroundMode.SOLID -> BackgroundSpec(
+                mode = background.mode,
+                color = background.color,
+                colorEnd = background.color,
+            )
+            CanvasBackgroundMode.GRADIENT -> BackgroundSpec(
+                mode = background.mode,
+                color = background.gradientStart,
+                colorEnd = background.gradientEnd,
+            )
+            CanvasBackgroundMode.BLUR -> {
+                val radiusPx = background.blurRadius / 100f *
+                    minOf(width, height).toFloat() * MAX_BLUR_PX_FRACTION
+                BackgroundSpec(
+                    mode = background.mode,
+                    color = background.color,
+                    colorEnd = background.color,
+                    blurUvX = radiusPx / width.coerceAtLeast(1),
+                    blurUvY = radiusPx / height.coerceAtLeast(1),
+                )
+            }
+        }
+        return CanvasBackgroundOp(
+            spec = spec,
+            sourceKey = sourceKey.takeIf { background.mode == CanvasBackgroundMode.BLUR },
+            sourceRect = if (background.mode == CanvasBackgroundMode.BLUR) {
+                coverCrop(size.width, size.height, width, height)
+            } else {
+                CropRect.FULL
+            },
+        )
+    }
+
+    /** True when the source aspect differs from the frame by more than 0.1 %. */
+    private fun aspectDiffers(size: SizePx, frameWidth: Int, frameHeight: Int): Boolean {
+        if (size.width <= 0 || size.height <= 0 || frameWidth <= 0 || frameHeight <= 0) {
+            return false
+        }
+        val source = size.width.toDouble() / size.height
+        val frame = frameWidth.toDouble() / frameHeight
+        return kotlin.math.abs(source - frame) / frame > ASPECT_EPSILON
+    }
+
+    /**
+     * Normalised centre crop of a source picture that fills [frameWidth] ×
+     * [frameHeight] without distortion (CSS `object-fit: cover`). Used as the
+     * blur background's sourceRect.
+     */
+    private fun coverCrop(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+    ): CropRect {
+        if (sourceWidth <= 0 || sourceHeight <= 0 || frameWidth <= 0 || frameHeight <= 0) {
+            return CropRect.FULL
+        }
+        val sourceAspect = sourceWidth.toFloat() / sourceHeight
+        val frameAspect = frameWidth.toFloat() / frameHeight
+        return if (sourceAspect > frameAspect) {
+            val visible = frameAspect / sourceAspect
+            val left = (1f - visible) / 2f
+            CropRect(left = left, top = 0f, right = 1f - left, bottom = 1f)
+        } else {
+            val visible = sourceAspect / frameAspect
+            val top = (1f - visible) / 2f
+            CropRect(left = 0f, top = top, right = 1f, bottom = 1f - top)
+        }
     }
 
     /**
@@ -554,6 +653,11 @@ object RenderPlanBuilder {
         path.substringAfterLast('.', "").lowercase(Locale.US) in IMAGE_EXTENSIONS
 
     private const val BASE_Z_STEP = 4
+
+    /** Blur radius 100 maps to this fraction of the frame's shorter side. */
+    private const val MAX_BLUR_PX_FRACTION = 0.08f
+
+    private const val ASPECT_EPSILON = 0.001
 
     private val IMAGE_EXTENSIONS =
         setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif")

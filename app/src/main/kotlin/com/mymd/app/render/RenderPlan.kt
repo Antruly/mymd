@@ -1,6 +1,7 @@
 package com.mymd.app.render
 
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectSpec
@@ -55,6 +56,13 @@ data class RenderPlan(
      * and runs one FBO pass per spec before drawing the next layers.
      */
     val effects: List<EffectSpec> = emptyList(),
+    /**
+     * 画布背景 (issue #102), resolved at plan time. Non-null only when the
+     * base picture's aspect ratio differs from the project frame and a
+     * non-default background is configured; all geometry, colours, blur radius
+     * and the blur source are baked in here.
+     */
+    val background: CanvasBackgroundOp? = null,
 ) {
 
     /** The audio layer of [clipId], if the clip is audible in this plan. */
@@ -75,12 +83,18 @@ data class RenderPlan(
      * compose at the time the plan was built. Querying another time only
      * filters, it does not re-evaluate animation.
      */
-    fun composeAt(timeMs: Long): List<DrawOp> = layers
-        .asSequence()
-        .filter { timeMs >= it.startMs && timeMs < it.endMs }
-        .map { it.toDrawOp() }
-        .sortedBy { it.z }
-        .toList()
+    fun composeAt(timeMs: Long): List<DrawOp> {
+        val visible = layers
+            .asSequence()
+            .filter { timeMs >= it.startMs && timeMs < it.endMs }
+            .map { it.toDrawOp() }
+        val all = if (background != null && width > 0 && height > 0) {
+            sequenceOf(background.toDrawOp(width, height)) + visible
+        } else {
+            visible
+        }
+        return all.sortedBy { it.z }.toList()
+    }
 }
 
 /**
@@ -138,6 +152,8 @@ enum class LayerKind {
     MOSAIC,
     /** A video picture above the base track. */
     PIP,
+    /** 画布背景 (issue #102), always the bottom-most op. */
+    BACKGROUND,
 }
 
 /** Axis-aligned rectangle in project frame pixels, y down. */
@@ -202,6 +218,9 @@ sealed class LayerSource {
     /** A flat colour, used for the fade-through-black midpoint of a transition. */
     data class Solid(val argb: Int = OPAQUE_BLACK) : LayerSource()
 
+    /** 画布背景 (issue #102): solid, gradient or blurred current frame. */
+    data class Background(val spec: BackgroundSpec) : LayerSource()
+
     companion object {
         const val OPAQUE_BLACK = 0xFF000000.toInt()
     }
@@ -209,6 +228,54 @@ sealed class LayerSource {
 
 /** Source and destination sizes for the layers of one plan. */
 data class SizePx(val width: Int, val height: Int)
+
+/**
+ * Rendering parameters of the canvas background (issue #102). Colours are
+ * packed ARGB; [blurUvX]/[blurUvY] are the blur radius expressed as fractions
+ * of the project frame width/height so preview and export blur identically.
+ */
+data class BackgroundSpec(
+    val mode: CanvasBackgroundMode,
+    val color: Int,
+    val colorEnd: Int = color,
+    val blurUvX: Float = 0f,
+    val blurUvY: Float = 0f,
+)
+
+/**
+ * One frame's canvas background (issue #102). [sourceKey] and [sourceRect]
+ * exist only for [CanvasBackgroundMode.BLUR]: the key is the base picture's
+ * texture and the rect is the centre-crop that fills the canvas without
+ * distortion. The op is placed below every track layer.
+ */
+data class CanvasBackgroundOp(
+    val spec: BackgroundSpec,
+    val sourceKey: String? = null,
+    val sourceRect: CropRect = CropRect.FULL,
+    val z: Int = Z,
+) {
+    fun toDrawOp(width: Int, height: Int): DrawOp = DrawOp(
+        kind = LayerKind.BACKGROUND,
+        z = z,
+        trackIndex = -1,
+        startMs = Long.MIN_VALUE,
+        endMs = Long.MAX_VALUE,
+        sourceRect = sourceRect,
+        destRect = LayerRect(0f, 0f, width.toFloat(), height.toFloat()),
+        rotation = 0f,
+        alpha = 1f,
+        blend = BlendMode.NORMAL,
+        mask = null,
+        adjustments = null,
+        source = LayerSource.Background(spec),
+        sourceKey = sourceKey,
+        clipId = null,
+    )
+
+    companion object {
+        const val Z = -1_000_000
+    }
+}
 
 /**
  * One side of a transition shader pass (issue #100). The outgoing and incoming
@@ -348,9 +415,14 @@ data class DrawOp(
     val chromaKey: ChromaKey? = null,
 ) {
 
-    /** True for ops whose texture must be supplied as a real image. */
+    /**
+     * True for ops the renderer must not drop. Video/image/PIP ops bind a
+     * texture; BACKGROUND ops draw from their [BackgroundSpec] (and bind the
+     * base picture only in blur mode).
+     */
     val needsTexture: Boolean
-        get() = kind == LayerKind.VIDEO || kind == LayerKind.IMAGE || kind == LayerKind.PIP
+        get() = kind == LayerKind.VIDEO || kind == LayerKind.IMAGE ||
+            kind == LayerKind.PIP || kind == LayerKind.BACKGROUND
 
     /**
      * GL model matrix: the unit quad scaled to [destRect], rotated about its

@@ -200,6 +200,8 @@ import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.upscaleWarning
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.CanvasBackground
+import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
 import com.mymd.app.model.ColorAdjust
@@ -1661,6 +1663,18 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         showToast("已切换为 ${aspect.label} · ${next.width}×${next.height}")
     }
 
+    /** Live 画布背景 edit while the blur slider is dragged (issue #102). */
+    fun updateCanvasBackgroundLive(next: CanvasBackground) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        project = base.copy(canvasBackground = next.normalized())
+    }
+
+    /** One-shot 画布背景 edit (mode / colour / gradient), undoable. */
+    fun commitCanvasBackground(next: CanvasBackground) {
+        commitEdit { it.copy(canvasBackground = next.normalized()) }
+    }
+
     /** `调节` slider updates: live values, one undo step per drag. */
     fun updateColorAdjust(next: ColorAdjust) {
         val base = project ?: return
@@ -2777,7 +2791,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     EditorPanelKind.ADJUST -> "亮度 · 对比 · 饱和 · 色温 · 锐化"
                     EditorPanelKind.BLEND -> "当前片段的混合模式"
                     EditorPanelKind.MASK -> "线性 · 矩形 · 圆形 · 爱心"
-                    EditorPanelKind.RATIO -> "工程画面比例"
+                    EditorPanelKind.RATIO -> "工程画面比例 · 画布背景"
                     EditorPanelKind.EFFECT -> "叠加在画面上的动态特效"
                     EditorPanelKind.FILTER -> "调色滤镜与导入 LUT"
                     EditorPanelKind.CHROMA -> "色度抠图 · 仅视频 / 画中画层"
@@ -3077,6 +3091,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                             RatioPanel(
                                 project = proj,
                                 onPick = { aspect -> applyAspect(aspect) },
+                                onBackgroundChange = { next -> commitCanvasBackground(next) },
+                                onBackgroundLive = { next -> updateCanvasBackgroundLive(next) },
+                                onEditStart = { beginEdit() },
+                                onEditEnd = { finishEdit() },
                             )
                         }
                     }
@@ -7711,19 +7729,114 @@ private fun ChromaKeyPanel(
     }
 }
 
-/** 比例 panel (issue #68): applies a frame to the whole project. */
+/**
+ * 比例 → 背景 panel (issues #68, #102): the first tab applies a frame to the
+ * whole project, the second edits the canvas background that fills the
+ * letterbox bars whenever the material's aspect ratio differs from the frame.
+ */
 @Composable
 private fun RatioPanel(
     project: Project,
     onPick: (ProjectAspect) -> Unit,
+    onBackgroundChange: (CanvasBackground) -> Unit,
+    onBackgroundLive: (CanvasBackground) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
 ) {
     val active = project.currentAspect()
+    var tab by remember { mutableStateOf(0) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = "当前 ${project.width} × ${project.height}",
-            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-            color = Palette.Muted,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TimeChip(label = "比例", active = tab == 0, onClick = { tab = 0 })
+            TimeChip(label = "背景", active = tab == 1, onClick = { tab = 1 })
+        }
+        if (tab == 0) {
+            Text(
+                text = "当前 ${project.width} × ${project.height}",
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = Palette.Muted,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProjectAspect.entries.forEach { aspect ->
+                    TimeChip(
+                        label = aspect.label,
+                        active = aspect == active,
+                        onClick = { onPick(aspect) },
+                    )
+                }
+            }
+            Text(
+                text = if (active == ProjectAspect.ORIGINAL) {
+                    "原始 = 创建工程时的 ${project.originalWidth} × ${project.originalHeight}"
+                } else {
+                    "预览与导出都使用新比例，画面按比例重新适配。"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+            )
+        } else {
+            CanvasBackgroundPanel(
+                background = project.canvasBackground,
+                onLiveChange = onBackgroundLive,
+                onChange = onBackgroundChange,
+                onEditStart = onEditStart,
+                onEditEnd = onEditEnd,
+            )
+        }
+    }
+}
+
+private val BACKGROUND_SOLID_COLORS: List<Pair<String, Int>> = listOf(
+    "黑" to 0xFF000000.toInt(),
+    "白" to 0xFFFFFFFF.toInt(),
+    "深灰" to 0xFF2B2B2F.toInt(),
+    "浅灰" to 0xFFE5E7EB.toInt(),
+    "红" to 0xFFE5484D.toInt(),
+    "橙" to 0xFFF97316.toInt(),
+    "黄" to 0xFFFACC15.toInt(),
+    "绿" to 0xFF22C55E.toInt(),
+    "青" to 0xFF06B6D4.toInt(),
+    "蓝" to 0xFF3B82F6.toInt(),
+    "紫" to 0xFF8B5CF6.toInt(),
+    "粉" to 0xFFEC4899.toInt(),
+)
+
+private data class BackgroundGradient(
+    val label: String,
+    val start: Int,
+    val end: Int,
+)
+
+private val BACKGROUND_GRADIENTS = listOf(
+    BackgroundGradient("夜空", 0xFF0F2027.toInt(), 0xFF2C5364.toInt()),
+    BackgroundGradient("暮光", 0xFF42275A.toInt(), 0xFF734B6D.toInt()),
+    BackgroundGradient("暖阳", 0xFFF2994A.toInt(), 0xFFF2C94C.toInt()),
+    BackgroundGradient("深海", 0xFF141E30.toInt(), 0xFF243B55.toInt()),
+    BackgroundGradient("薄荷", 0xFF11998E.toInt(), 0xFF38EF7D.toInt()),
+    BackgroundGradient("玫瑰", 0xFF8E2DE2.toInt(), 0xFFDB6AD0.toInt()),
+)
+
+/** 画布背景 controls (issue #102): 纯色 / 模糊滑杆 / 渐变. */
+@Composable
+private fun CanvasBackgroundPanel(
+    background: CanvasBackground,
+    onLiveChange: (CanvasBackground) -> Unit,
+    onChange: (CanvasBackground) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    val bg = background.normalized()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -7731,22 +7844,147 @@ private fun RatioPanel(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ProjectAspect.entries.forEach { aspect ->
+            CanvasBackgroundMode.entries.forEach { mode ->
                 TimeChip(
-                    label = aspect.label,
-                    active = aspect == active,
-                    onClick = { onPick(aspect) },
+                    label = mode.label,
+                    active = bg.mode == mode,
+                    onClick = { if (mode != bg.mode) onChange(bg.copy(mode = mode)) },
+                )
+            }
+        }
+        when (bg.mode) {
+            CanvasBackgroundMode.SOLID -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BACKGROUND_SOLID_COLORS.forEach { (label, argb) ->
+                        BackgroundColorSwatch(
+                            label = label,
+                            argb = argb,
+                            active = bg.color == (argb or CanvasBackground.OPAQUE),
+                            onClick = { onChange(bg.copy(color = argb)) },
+                        )
+                    }
+                }
+            }
+            CanvasBackgroundMode.BLUR -> {
+                PanelSlider(
+                    label = "模糊半径",
+                    valueText = bg.blurRadius.toString(),
+                    value = bg.blurRadius.toFloat(),
+                    range = CanvasBackground.BLUR_RANGE,
+                    onValueChange = {
+                        onLiveChange(bg.copy(blurRadius = it.roundToInt()))
+                    },
+                    onEditStart = onEditStart,
+                    onEditEnd = onEditEnd,
+                )
+                Text(
+                    text = "取当前帧按比例铺满画布后做 13 点高斯近似模糊；本地 GL 着色器，无联网素材。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
+                )
+            }
+            CanvasBackgroundMode.GRADIENT -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BACKGROUND_GRADIENTS.forEach { preset ->
+                        BackgroundGradientSwatch(
+                            preset = preset,
+                            active = bg.gradientStart == preset.start &&
+                                bg.gradientEnd == preset.end,
+                            onClick = {
+                                onChange(
+                                    bg.copy(
+                                        gradientStart = preset.start,
+                                        gradientEnd = preset.end,
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                }
+                Text(
+                    text = "从上到下的线性渐变，颜色随工程保存。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.Muted,
                 )
             }
         }
         Text(
-            text = if (active == ProjectAspect.ORIGINAL) {
-                "原始 = 创建工程时的 ${project.originalWidth} × ${project.originalHeight}"
-            } else {
-                "预览与导出都使用新比例，画面按比例重新适配。"
-            },
+            text = "仅当素材比例与工程比例不同（出现黑边）时显示；先画背景再按比例放置画面，预览与导出同源。",
             style = MaterialTheme.typography.labelSmall,
             color = Palette.Muted,
+        )
+    }
+}
+
+@Composable
+private fun BackgroundColorSwatch(
+    label: String,
+    argb: Int,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clickable(onClickLabel = "背景色 $label", onClick = onClick)
+            .a11yButton("背景色 $label", selected = active, onTap = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(Radii.controlShape)
+                .background(Color(argb))
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                ),
+        )
+    }
+}
+
+@Composable
+private fun BackgroundGradientSwatch(
+    preset: BackgroundGradient,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .height(48.dp)
+            .width(64.dp)
+            .clickable(onClickLabel = "${preset.label}渐变", onClick = onClick)
+            .a11yButton("${preset.label}渐变", selected = active, onTap = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(56.dp)
+                .height(36.dp)
+                .clip(Radii.controlShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(preset.start), Color(preset.end)),
+                    ),
+                )
+                .border(
+                    width = if (active) 2.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = Radii.controlShape,
+                ),
         )
     }
 }

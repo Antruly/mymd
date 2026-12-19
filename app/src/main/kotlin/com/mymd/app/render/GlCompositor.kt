@@ -18,6 +18,7 @@ import android.util.Log
 import android.view.Surface
 import com.mymd.app.BuildConfig
 import com.mymd.app.model.BlendMode
+import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectKind
@@ -75,6 +76,13 @@ data class GlLayer(
     val transitionProgress: Float = 0f,
     /** 色度抠图 parameters for this layer (issue #101); null keeps it opaque. */
     val chromaKey: ChromaKey? = null,
+    /**
+     * 画布背景 (issue #102): when non-null this layer is the project's canvas
+     * background and is drawn by the background programs instead of the layer
+     * shader. [backgroundCrop] is the normalised cover crop for blur mode.
+     */
+    val background: BackgroundSpec? = null,
+    val backgroundCrop: CropRect = CropRect.FULL,
 ) {
     companion object {
         /**
@@ -87,22 +95,49 @@ data class GlLayer(
             frameWidth: Int,
             frameHeight: Int,
             texture: DrawTexture,
+        ): GlLayer {
+            val spec = (op.source as? LayerSource.Background)?.spec
+            if (spec != null) {
+                return background(op, frameWidth, frameHeight, spec, texture)
+            }
+            return GlLayer(
+                textureId = texture.textureId,
+                matrix = op.matrix(frameWidth, frameHeight),
+                alpha = op.alpha,
+                z = op.z,
+                external = texture.external,
+                texMatrix = texture.texMatrix,
+                adjustments = op.adjustments,
+                mask = op.mask,
+                blend = op.blend,
+                destWidth = op.destRect.width,
+                destHeight = op.destRect.height,
+                transitionRole = op.transition?.role ?: 0,
+                transitionMode = op.transition?.shaderId ?: -1,
+                transitionProgress = op.transition?.progress ?: 0f,
+                chromaKey = op.chromaKey,
+            )
+        }
+
+        /**
+         * A background layer from a BACKGROUND [DrawOp]; [texture] is only
+         * needed for blur mode (solid/gradient pass null).
+         */
+        fun background(
+            op: DrawOp,
+            frameWidth: Int,
+            frameHeight: Int,
+            spec: BackgroundSpec,
+            texture: DrawTexture?,
         ): GlLayer = GlLayer(
-            textureId = texture.textureId,
+            textureId = texture?.textureId ?: 0,
             matrix = op.matrix(frameWidth, frameHeight),
-            alpha = op.alpha,
+            alpha = 1f,
             z = op.z,
-            external = texture.external,
-            texMatrix = texture.texMatrix,
-            adjustments = op.adjustments,
-            mask = op.mask,
-            blend = op.blend,
-            destWidth = op.destRect.width,
-            destHeight = op.destRect.height,
-            transitionRole = op.transition?.role ?: 0,
-            transitionMode = op.transition?.shaderId ?: -1,
-            transitionProgress = op.transition?.progress ?: 0f,
-            chromaKey = op.chromaKey,
+            external = texture?.external ?: false,
+            texMatrix = texture?.texMatrix,
+            background = spec,
+            backgroundCrop = op.sourceRect,
         )
     }
 }
@@ -276,6 +311,25 @@ class GlCompositor(
     private var transitionAspectLocation = -1
     private var transitionMvpLocation = -1
     private var transitionTexMatrixLocation = -1
+
+    /** 画布背景 programs (issue #102): colour/gradient and 2D/OES blur. */
+    private var bgColorProgram = 0
+    private var bgColorMvpLocation = -1
+    private var bgColorModeLocation = -1
+    private var bgColorColorLocation = -1
+    private var bgColorColor2Location = -1
+    private var bgBlur2dProgram = 0
+    private var bgBlur2dMvpLocation = -1
+    private var bgBlur2dTexLocation = -1
+    private var bgBlur2dTexMatrixLocation = -1
+    private var bgBlur2dCropLocation = -1
+    private var bgBlur2dBlurLocation = -1
+    private var bgBlurExtProgram = 0
+    private var bgBlurExtMvpLocation = -1
+    private var bgBlurExtTexLocation = -1
+    private var bgBlurExtTexMatrixLocation = -1
+    private var bgBlurExtCropLocation = -1
+    private var bgBlurExtBlurLocation = -1
 
     /** Uploaded 3D LUT textures by content hash. */
     private val lutTextures = LinkedHashMap<String, Int>()
@@ -540,6 +594,14 @@ class GlCompositor(
         effects: List<EffectSpec> = emptyList(),
     ): Boolean {
         val layers = ops.mapNotNull { op ->
+            if (op.kind == LayerKind.BACKGROUND) {
+                val spec = (op.source as? LayerSource.Background)?.spec
+                    ?: return@mapNotNull null
+                val texture = op.sourceKey?.let { textures[it] }
+                return@mapNotNull GlLayer.background(
+                    op, frameWidth, frameHeight, spec, texture,
+                )
+            }
             val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
@@ -716,6 +778,14 @@ class GlCompositor(
         readback: Boolean = false,
     ): Boolean {
         val layers = ops.mapNotNull { op ->
+            if (op.kind == LayerKind.BACKGROUND) {
+                val spec = (op.source as? LayerSource.Background)?.spec
+                    ?: return@mapNotNull null
+                val texture = op.sourceKey?.let { textures[it] }
+                return@mapNotNull GlLayer.background(
+                    op, frameWidth, frameHeight, spec, texture,
+                )
+            }
             val texture = op.sourceKey?.let { textures[it] } ?: return@mapNotNull null
             GlLayer.from(op, frameWidth, frameHeight, texture)
         }
@@ -752,6 +822,8 @@ class GlCompositor(
                     transitionMode = it.transitionMode,
                     transitionProgress = it.transitionProgress,
                     chromaKey = it.chromaKey,
+                    background = it.background,
+                    backgroundCrop = it.backgroundCrop,
                 )
             }
 
@@ -1562,6 +1634,10 @@ class GlCompositor(
         frameWidth: Int,
         frameHeight: Int,
     ) {
+        if (layer.background != null) {
+            drawBackground(layer, projection)
+            return
+        }
         val mask = layer.mask?.takeIf { it.isActive }
         val adjust = layer.adjustments
         // No takeIf here: it boxes the nullable Float on a per-frame path.
@@ -1661,6 +1737,83 @@ class GlCompositor(
             )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
+    }
+
+    /**
+     * Draws the project's canvas background (issue #102) as a full-content
+     * quad. Geometry, colours, blur radius and cover crop all come from the
+     * plan's [BackgroundSpec]/[DrawOp]; preview and GL export call this same
+     * function. Solid/gradient use a no-texture shader; blur samples the base
+     * picture's texture with a 13-tap Gaussian approximation.
+     */
+    private fun drawBackground(layer: GlLayer, projection: FloatArray) {
+        val spec = layer.background ?: return
+        GlMatrix.multiplyInto(mvpScratch, projection, layer.matrix)
+        if (spec.mode == CanvasBackgroundMode.BLUR) {
+            val crop = layer.backgroundCrop
+            if (layer.external) {
+                val entry = externalTextures[layer.textureId] ?: return
+                if (entry.glName == 0) return
+                GLES30.glUseProgram(bgBlurExtProgram)
+                GLES30.glUniform1i(bgBlurExtTexLocation, 0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, entry.glName)
+                GLES30.glUniformMatrix4fv(bgBlurExtMvpLocation, 1, false, mvpScratch, 0)
+                val st = if (entry.hasTexMatrix) {
+                    entry.texMatrix
+                } else {
+                    layer.texMatrix ?: IDENTITY
+                }
+                GlMatrix.multiplyInto(texMatrixScratch, st, FLIP_V)
+                GLES30.glUniformMatrix4fv(
+                    bgBlurExtTexMatrixLocation, 1, false, texMatrixScratch, 0,
+                )
+                setBackgroundBlurUniforms(
+                    crop, spec, bgBlurExtCropLocation, bgBlurExtBlurLocation,
+                )
+            } else {
+                if (layer.textureId <= 0) return
+                GLES30.glUseProgram(bgBlur2dProgram)
+                GLES30.glUniform1i(bgBlur2dTexLocation, 0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.textureId)
+                GLES30.glUniformMatrix4fv(bgBlur2dMvpLocation, 1, false, mvpScratch, 0)
+                GLES30.glUniformMatrix4fv(
+                    bgBlur2dTexMatrixLocation, 1, false, IDENTITY, 0,
+                )
+                setBackgroundBlurUniforms(
+                    crop, spec, bgBlur2dCropLocation, bgBlur2dBlurLocation,
+                )
+            }
+        } else {
+            GLES30.glUseProgram(bgColorProgram)
+            GLES30.glUniformMatrix4fv(bgColorMvpLocation, 1, false, mvpScratch, 0)
+            GLES30.glUniform1i(
+                bgColorModeLocation,
+                if (spec.mode == CanvasBackgroundMode.GRADIENT) 1 else 0,
+            )
+            setBackgroundColor(bgColorColorLocation, spec.color)
+            setBackgroundColor(bgColorColor2Location, spec.colorEnd)
+        }
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun setBackgroundBlurUniforms(
+        crop: CropRect,
+        spec: BackgroundSpec,
+        cropLocation: Int,
+        blurLocation: Int,
+    ) {
+        GLES30.glUniform4f(cropLocation, crop.left, crop.top, crop.right, crop.bottom)
+        GLES30.glUniform2f(blurLocation, spec.blurUvX, spec.blurUvY)
+    }
+
+    /** Packs an ARGB colour into the RGB uniform channels (premultiplied 1.0). */
+    private fun setBackgroundColor(location: Int, color: Int) {
+        GLES30.glUniform3f(
+            location,
+            ((color shr 16) and 0xFF) / 255f,
+            ((color shr 8) and 0xFF) / 255f,
+            (color and 0xFF) / 255f,
+        )
     }
 
     /**
@@ -1988,6 +2141,9 @@ class GlCompositor(
         compositeProgram = 0
         postProgram = 0
         transitionProgram = 0
+        bgColorProgram = 0
+        bgBlur2dProgram = 0
+        bgBlurExtProgram = 0
         vao = 0
         vbo = 0
         mvpLocation = -1
@@ -2044,6 +2200,20 @@ class GlCompositor(
         transitionAspectLocation = -1
         transitionMvpLocation = -1
         transitionTexMatrixLocation = -1
+        bgColorMvpLocation = -1
+        bgColorModeLocation = -1
+        bgColorColorLocation = -1
+        bgColorColor2Location = -1
+        bgBlur2dMvpLocation = -1
+        bgBlur2dTexLocation = -1
+        bgBlur2dTexMatrixLocation = -1
+        bgBlur2dCropLocation = -1
+        bgBlur2dBlurLocation = -1
+        bgBlurExtMvpLocation = -1
+        bgBlurExtTexLocation = -1
+        bgBlurExtTexMatrixLocation = -1
+        bgBlurExtCropLocation = -1
+        bgBlurExtBlurLocation = -1
         lutTextures.clear()
         resetTarget(accumTarget)
         resetTarget(pingTarget)
@@ -2067,6 +2237,9 @@ class GlCompositor(
             if (compositeProgram != 0) GLES30.glDeleteProgram(compositeProgram)
             if (postProgram != 0) GLES30.glDeleteProgram(postProgram)
             if (transitionProgram != 0) GLES30.glDeleteProgram(transitionProgram)
+            if (bgColorProgram != 0) GLES30.glDeleteProgram(bgColorProgram)
+            if (bgBlur2dProgram != 0) GLES30.glDeleteProgram(bgBlur2dProgram)
+            if (bgBlurExtProgram != 0) GLES30.glDeleteProgram(bgBlurExtProgram)
             if (lutTextures.isNotEmpty()) {
                 val names = lutTextures.values.toIntArray()
                 GLES30.glDeleteTextures(names.size, names, 0)
@@ -2195,6 +2368,75 @@ class GlCompositor(
         transitionMvpLocation = GLES30.glGetUniformLocation(transition, "uMvp")
         transitionTexMatrixLocation = GLES30.glGetUniformLocation(transition, "uTexMat")
 
+        // 画布背景 programs (issue #102).
+        val bgColor = linkProgram(BG_COLOR_FRAGMENT_SHADER, BG_VERTEX_SHADER)
+        if (bgColor == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            GLES30.glDeleteProgram(videoProgram)
+            GLES30.glDeleteProgram(blendProgram)
+            GLES30.glDeleteProgram(effectProgram)
+            GLES30.glDeleteProgram(transition)
+            program = 0
+            externalProgram = 0
+            compositeProgram = 0
+            postProgram = 0
+            transitionProgram = 0
+            return false
+        }
+        bgColorProgram = bgColor
+        bgColorMvpLocation = GLES30.glGetUniformLocation(bgColor, "uMvp")
+        bgColorModeLocation = GLES30.glGetUniformLocation(bgColor, "uMode")
+        bgColorColorLocation = GLES30.glGetUniformLocation(bgColor, "uColor")
+        bgColorColor2Location = GLES30.glGetUniformLocation(bgColor, "uColor2")
+
+        val bgBlur2d = linkProgram(BG_BLUR_FRAGMENT_SHADER, BG_VERTEX_SHADER)
+        if (bgBlur2d == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            GLES30.glDeleteProgram(videoProgram)
+            GLES30.glDeleteProgram(blendProgram)
+            GLES30.glDeleteProgram(effectProgram)
+            GLES30.glDeleteProgram(transition)
+            GLES30.glDeleteProgram(bgColor)
+            program = 0
+            externalProgram = 0
+            compositeProgram = 0
+            postProgram = 0
+            transitionProgram = 0
+            bgColorProgram = 0
+            return false
+        }
+        bgBlur2dProgram = bgBlur2d
+        bgBlur2dMvpLocation = GLES30.glGetUniformLocation(bgBlur2d, "uMvp")
+        bgBlur2dTexLocation = GLES30.glGetUniformLocation(bgBlur2d, "uTex")
+        bgBlur2dTexMatrixLocation = GLES30.glGetUniformLocation(bgBlur2d, "uTexMat")
+        bgBlur2dCropLocation = GLES30.glGetUniformLocation(bgBlur2d, "uCrop")
+        bgBlur2dBlurLocation = GLES30.glGetUniformLocation(bgBlur2d, "uBlur")
+
+        val bgBlurExt = linkProgram(BG_BLUR_EXTERNAL_FRAGMENT_SHADER, BG_VERTEX_SHADER)
+        if (bgBlurExt == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            GLES30.glDeleteProgram(videoProgram)
+            GLES30.glDeleteProgram(blendProgram)
+            GLES30.glDeleteProgram(effectProgram)
+            GLES30.glDeleteProgram(transition)
+            GLES30.glDeleteProgram(bgColor)
+            GLES30.glDeleteProgram(bgBlur2d)
+            program = 0
+            externalProgram = 0
+            compositeProgram = 0
+            postProgram = 0
+            transitionProgram = 0
+            bgColorProgram = 0
+            bgBlur2dProgram = 0
+            return false
+        }
+        bgBlurExtProgram = bgBlurExt
+        bgBlurExtMvpLocation = GLES30.glGetUniformLocation(bgBlurExt, "uMvp")
+        bgBlurExtTexLocation = GLES30.glGetUniformLocation(bgBlurExt, "uTex")
+        bgBlurExtTexMatrixLocation = GLES30.glGetUniformLocation(bgBlurExt, "uTexMat")
+        bgBlurExtCropLocation = GLES30.glGetUniformLocation(bgBlurExt, "uCrop")
+        bgBlurExtBlurLocation = GLES30.glGetUniformLocation(bgBlurExt, "uBlur")
+
         val data = floatArrayOf(
             -1f, -1f, 0f, 1f,
             1f, -1f, 1f, 1f,
@@ -2232,9 +2474,12 @@ class GlCompositor(
         return true
     }
 
-    /** Compiles [VERTEX_SHADER] plus [fragmentSource] and links them. */
-    private fun linkProgram(fragmentSource: String): Int {
-        val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+    /** Compiles [vertexSource] plus [fragmentSource] and links them. */
+    private fun linkProgram(
+        fragmentSource: String,
+        vertexSource: String = VERTEX_SHADER,
+    ): Int {
+        val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, vertexSource)
         if (vertexShader == 0) return 0
         val fragmentShader = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource)
         if (fragmentShader == 0) {
@@ -2438,6 +2683,88 @@ class GlCompositor(
                 gl_Position = uMvp * vec4(aPosition, 0.0, 1.0);
                 vTexCoord = (uTexMat * vec4(aTexCoord, 0.0, 1.0)).xy;
             }
+        """.trimIndent()
+
+        // 画布背景 (issue #102). The vertex stage keeps the content-frame UV
+        // (v=0 at the top) so the gradient is top-to-bottom and blur taps stay
+        // in frame space; samples map through the plan's cover crop and the
+        // source texture matrix.
+        val BG_VERTEX_SHADER = """
+            #version 300 es
+            layout(location = 0) in vec2 aPosition;
+            layout(location = 1) in vec2 aTexCoord;
+            uniform mat4 uMvp;
+            out vec2 vFrameUv;
+            void main() {
+                gl_Position = uMvp * vec4(aPosition, 0.0, 1.0);
+                vFrameUv = aTexCoord;
+            }
+        """.trimIndent()
+
+        val BG_COLOR_FRAGMENT_SHADER = """
+            #version 300 es
+            precision mediump float;
+            uniform int uMode;
+            uniform vec3 uColor;
+            uniform vec3 uColor2;
+            in vec2 vFrameUv;
+            out vec4 fragColor;
+            void main() {
+                vec3 c = uColor;
+                if (uMode == 1) {
+                    c = mix(uColor, uColor2, clamp(vFrameUv.y, 0.0, 1.0));
+                }
+                fragColor = vec4(c, 1.0);
+            }
+        """.trimIndent()
+
+        val BG_BLUR_BODY = """
+            uniform mat4 uTexMat;
+            uniform vec4 uCrop;
+            uniform vec2 uBlur;
+            in vec2 vFrameUv;
+            out vec4 fragColor;
+            vec3 sampleFrame(vec2 frameUv) {
+                vec2 uv = clamp(frameUv, 0.0, 1.0);
+                vec2 cropped = vec2(
+                    mix(uCrop.x, uCrop.z, uv.x),
+                    mix(uCrop.y, uCrop.w, uv.y)
+                );
+                vec2 tuv = (uTexMat * vec4(cropped, 0.0, 1.0)).xy;
+                return texture(uTex, tuv).rgb;
+            }
+            void main() {
+                vec2 o = uBlur;
+                vec3 c = sampleFrame(vFrameUv) * 0.20;
+                c += sampleFrame(vFrameUv + vec2(o.x * 0.55, 0.0)) * 0.09;
+                c += sampleFrame(vFrameUv - vec2(o.x * 0.55, 0.0)) * 0.09;
+                c += sampleFrame(vFrameUv + vec2(0.0, o.y * 0.55)) * 0.09;
+                c += sampleFrame(vFrameUv - vec2(0.0, o.y * 0.55)) * 0.09;
+                c += sampleFrame(vFrameUv + vec2(o.x * 0.39, o.y * 0.39)) * 0.06;
+                c += sampleFrame(vFrameUv + vec2(-o.x * 0.39, o.y * 0.39)) * 0.06;
+                c += sampleFrame(vFrameUv + vec2(o.x * 0.39, -o.y * 0.39)) * 0.06;
+                c += sampleFrame(vFrameUv + vec2(-o.x * 0.39, -o.y * 0.39)) * 0.06;
+                c += sampleFrame(vFrameUv + vec2(o.x * 1.1, 0.0)) * 0.05;
+                c += sampleFrame(vFrameUv - vec2(o.x * 1.1, 0.0)) * 0.05;
+                c += sampleFrame(vFrameUv + vec2(0.0, o.y * 1.1)) * 0.05;
+                c += sampleFrame(vFrameUv - vec2(0.0, o.y * 1.1)) * 0.05;
+                fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+            }
+        """.trimIndent()
+
+        val BG_BLUR_FRAGMENT_SHADER = """
+            #version 300 es
+            precision mediump float;
+            uniform sampler2D uTex;
+            $BG_BLUR_BODY
+        """.trimIndent()
+
+        val BG_BLUR_EXTERNAL_FRAGMENT_SHADER = """
+            #version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision mediump float;
+            uniform samplerExternalOES uTex;
+            $BG_BLUR_BODY
         """.trimIndent()
 
         // Uniform block shared by both layer shaders (issue #71): 调节 and

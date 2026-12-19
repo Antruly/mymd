@@ -150,6 +150,13 @@ class GlCompositor(
     ) {
         /** GL name in the current context, 0 while the context is gone. */
         var glName: Int = 0
+        /**
+         * SurfaceTexture transform read after the latest updateTexImage.
+         * Reading it before the first update returns identity, which flips
+         * the first decoded frame (and an offscreen single-frame capture) —
+         * issue #96.
+         */
+        val transform = FloatArray(16)
     }
 
     private class FrameRequest(
@@ -290,7 +297,6 @@ class GlCompositor(
 
     /** Bitmaps backing uploaded textures, kept so a lost context can be rebuilt. */
     private val uploaded = LinkedHashMap<Int, Bitmap>()
-    private var nextTextureId = 1
 
     /** Video textures by handle; their GL names are context-local. */
     private val externalTextures = LinkedHashMap<Int, ExternalEntry>()
@@ -935,6 +941,7 @@ class GlCompositor(
             if (entry.glName == 0) continue
             try {
                 entry.surfaceTexture.updateTexImage()
+                entry.surfaceTexture.getTransformMatrix(entry.transform)
             } catch (t: Throwable) {
                 Log.w(TAG, "updateTexImage failed: ${t.message}")
             }
@@ -1351,8 +1358,14 @@ class GlCompositor(
             GLES30.glUniformMatrix4fv(externalMvpLocation, 1, false, mvpScratch, 0)
             // Our quad has v=0 on its top edge (bitmap convention); the
             // SurfaceTexture matrix expects the opposite, so compose with
-            // a vertical flip.
-            val st = layer.texMatrix ?: IDENTITY
+            // a vertical flip. Use the matrix captured right after this
+            // frame's updateTexImage rather than the pre-draw copy: before the
+            // first update the SurfaceTexture still reports identity (#96).
+            val st = if (entry.transform.all { it == 0f }) {
+                layer.texMatrix ?: IDENTITY
+            } else {
+                entry.transform
+            }
             GlMatrix.multiplyInto(texMatrixScratch, st, FLIP_V)
             GLES30.glUniformMatrix4fv(
                 externalTexMatrixLocation, 1, false, texMatrixScratch, 0,
@@ -1904,9 +1917,17 @@ class GlCompositor(
     private fun uploadOnGlThread(bitmap: Bitmap): Int {
         if (stopped.get() || bitmap.isRecycled) return -1
         if (!ensureEgl()) return -1
-        val id = nextTextureId++
+        // Use a GL-allocated name: external (OES) video textures allocate
+        // names from the same namespace, so a private counter starting at 1
+        // collided with the first decoder texture and the overlay canvas
+        // never reached the screen (issue #96).
+        val names = IntArray(1)
+        GLES30.glGenTextures(1, names, 0)
+        val id = names[0]
+        if (id == 0) return -1
         uploaded[id] = bitmap
         if (!uploadTexture(id, bitmap)) {
+            GLES30.glDeleteTextures(1, names, 0)
             uploaded.remove(id)
             return -1
         }

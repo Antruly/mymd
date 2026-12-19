@@ -2,6 +2,7 @@ package com.mymd.app.ui.components
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.compose.ui.geometry.Offset
@@ -10,7 +11,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.mymd.app.data.FontStore
 import com.mymd.app.model.Clip
+import com.mymd.app.model.TextBubble
 import com.mymd.app.model.TextOverlay
 import com.mymd.app.model.TEXT_REFERENCE_WIDTH_PX
 import com.mymd.app.model.estimatedTextWidth
@@ -33,8 +36,14 @@ typealias TextFrame = com.mymd.app.model.TextFrame
 /** Distance from the top of the text block to the first baseline. */
 private const val TEXT_ASCENT_RATIO = 0.93f
 
-/** Maps the three model families to the closest platform typeface. */
+/**
+ * Maps the three built-in model families to the closest platform typeface and
+ * resolves `custom:<name>` imports from app files (issue #96).
+ */
 fun typefaceFor(fontFamily: String, bold: Boolean, italic: Boolean): Typeface {
+    if (FontStore.isCustom(fontFamily)) {
+        FontStore.typefaceFor(fontFamily, bold, italic)?.let { return it }
+    }
     val base = when (fontFamily.lowercase()) {
         "serif" -> Typeface.SERIF
         "mono" -> Typeface.MONOSPACE
@@ -125,47 +134,15 @@ fun drawTextOverlay(
     }
     canvas.rotate(rotation, frame.centerX, frame.centerY)
 
-    // Background box first, behind stroke and fill.
-    text.boxColor?.let { box ->
-        parseColor(box)?.let { boxArgb ->
-            val pad = frame.boxPadding
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                setColor(boxArgb)
-                this.alpha = (opacity * 255f).roundToInt().coerceIn(0, 255)
-            }
-            val rect = RectF(
-                frame.left - pad,
-                frame.top - pad + frame.fontPx * 0.08f,
-                frame.right + pad,
-                frame.bottom + pad - frame.fontPx * 0.08f,
-            )
-            canvas.drawRoundRect(rect, 6f * scale, 6f * scale, paint)
-        }
-    }
+    // Background first, behind shadow, stroke and fill: a bubble (four
+    // presets) or the plain rounded background box (issue #96).
+    drawTextBackdrop(canvas, frame, text, opacity, scale)
 
     val typeface = typefaceFor(text.fontFamily, text.bold, text.italic)
     val strokePx = text.strokePx.coerceIn(0, 8) * scale
     val shadowPx = text.shadowPx.coerceIn(0, 16) * scale
 
-    val fill = textPaint(typeface, frame.fontPx, color, opacity).apply {
-        textAlign = paintAlign(text.align)
-        if (shadowPx > 0f) {
-            setShadowLayer(
-                shadowPx,
-                shadowPx,
-                shadowPx,
-                parseColor(text.shadowColor)?.let {
-                    android.graphics.Color.argb(
-                        (opacity * 255f).roundToInt().coerceIn(0, 255),
-                        android.graphics.Color.red(it),
-                        android.graphics.Color.green(it),
-                        android.graphics.Color.blue(it),
-                    )
-                } ?: android.graphics.Color.argb(115, 0, 0, 0),
-            )
-        }
-    }
+    val fill = textPaint(typeface, frame.fontPx, color, opacity)
     val stroke = if (strokePx > 0f) {
         textPaint(typeface, frame.fontPx, parseColor(text.strokeColor) ?: android.graphics.Color.BLACK, opacity)
             .apply {
@@ -173,8 +150,29 @@ fun drawTextOverlay(
                 strokeWidth = strokePx
                 strokeJoin = Paint.Join.ROUND
                 strokeCap = Paint.Cap.ROUND
-                textAlign = paintAlign(text.align)
             }
+    } else {
+        null
+    }
+    // Shadow is drawn as its own pass so it stays independent of the stroke
+    // width and colour. Zero offsets keep the legacy diagonal drop shadow.
+    val shadow = if (text.shadowPx > 0) {
+        val shadowArgb = parseColor(text.shadowColor)?.let { shadowColor ->
+            android.graphics.Color.argb(
+                android.graphics.Color.alpha(shadowColor),
+                android.graphics.Color.red(shadowColor),
+                android.graphics.Color.green(shadowColor),
+                android.graphics.Color.blue(shadowColor),
+            )
+        } ?: android.graphics.Color.argb(115, 0, 0, 0)
+        val paint = textPaint(typeface, frame.fontPx, shadowArgb, opacity).apply {
+            setShadowLayer(shadowPx, 0f, 0f, shadowArgb)
+        }
+        val legacy = text.shadowOffsetX == 0 && text.shadowOffsetY == 0
+        paint to (
+            (if (legacy) text.shadowPx else text.shadowOffsetX) * scale to
+                (if (legacy) text.shadowPx else text.shadowOffsetY) * scale
+            )
     } else {
         null
     }
@@ -189,12 +187,150 @@ fun drawTextOverlay(
             "right", "右" -> frame.right
             else -> frame.centerX
         }
-        stroke?.let { canvas.drawText(line, x, baseline, it) }
-        canvas.drawText(line, x, baseline, fill)
+        shadow?.let { (paint, offset) ->
+            drawLineText(
+                canvas, line, x + offset.first, baseline + offset.second,
+                text.align, frame.letterSpacingPx, paint,
+            )
+        }
+        stroke?.let {
+            drawLineText(canvas, line, x, baseline, text.align, frame.letterSpacingPx, it)
+        }
+        drawLineText(canvas, line, x, baseline, text.align, frame.letterSpacingPx, fill)
     }
 
     canvas.restore()
     return frame
+}
+
+/** Default translucent fill for a bubble when [TextOverlay.boxColor] is null. */
+private const val DEFAULT_BUBBLE_COLOR = "#CC101010"
+
+/**
+ * Draws the background block or one of the four bubble shapes behind the
+ * shared text frame. Only the shape differs; padding and colours come from
+ * [TextOverlay] so preview and GL export share one drawing path.
+ */
+private fun drawTextBackdrop(
+    canvas: Canvas,
+    frame: TextFrame,
+    text: TextOverlay,
+    opacity: Float,
+    scale: Float,
+) {
+    val bubble = TextBubble.of(text.bubbleStyle)
+    val boxColor = text.boxColor?.let(::parseColor)
+    if (bubble == TextBubble.NONE) {
+        if (boxColor == null) return
+        val pad = frame.boxPadding
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = boxColor
+            alpha = (opacity * android.graphics.Color.alpha(boxColor)).roundToInt().coerceIn(0, 255)
+        }
+        val rect = RectF(
+            frame.left - pad,
+            frame.top - pad + frame.fontPx * 0.08f,
+            frame.right + pad,
+            frame.bottom + pad - frame.fontPx * 0.08f,
+        )
+        canvas.drawRoundRect(rect, 6f * scale, 6f * scale, paint)
+        return
+    }
+    val fillArgb = boxColor ?: (parseColor(DEFAULT_BUBBLE_COLOR) ?: android.graphics.Color.BLACK)
+    val pad = frame.boxPadding + frame.fontPx * 0.18f
+    val tail = if (bubble == TextBubble.SPEECH) frame.fontPx * 0.35f else 0f
+    val rect = RectF(
+        frame.left - pad,
+        frame.top - pad,
+        frame.right + pad,
+        frame.bottom + pad - tail,
+    )
+    val alpha = (opacity * android.graphics.Color.alpha(fillArgb)).roundToInt().coerceIn(0, 255)
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = fillArgb
+        this.alpha = alpha
+    }
+    when (bubble) {
+        TextBubble.ROUND -> {
+            val radius = frame.fontPx * 0.38f
+            canvas.drawRoundRect(rect, radius, radius, fill)
+        }
+        TextBubble.CAPSULE -> {
+            val radius = minOf(rect.height(), rect.width()) / 2f
+            canvas.drawRoundRect(rect, radius, radius, fill)
+        }
+        TextBubble.SPEECH -> {
+            val radius = frame.fontPx * 0.32f
+            canvas.drawRoundRect(rect, radius, radius, fill)
+            val tailPath = Path().apply {
+                val x0 = rect.left + pad + frame.fontPx * 0.35f
+                val x1 = x0 + frame.fontPx * 0.55f
+                moveTo(x0, rect.bottom - 1f)
+                lineTo(x1, rect.bottom - 1f)
+                lineTo(x0 + frame.fontPx * 0.08f, rect.bottom + tail)
+                close()
+            }
+            canvas.drawPath(tailPath, fill)
+        }
+        TextBubble.FRAME -> {
+            val radius = frame.fontPx * 0.20f
+            canvas.drawRoundRect(rect, radius, radius, fill)
+            val borderColor = parseColor("#FFFFFF") ?: android.graphics.Color.WHITE
+            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = borderColor
+                this.alpha = (opacity * 0.9f * 255f).roundToInt().coerceIn(0, 255)
+                strokeWidth = (frame.fontPx * 0.09f).coerceAtLeast(2f * scale)
+                strokeJoin = Paint.Join.ROUND
+            }
+            canvas.drawRoundRect(rect, radius, radius, border)
+        }
+        else -> canvas.drawRoundRect(rect, frame.fontPx * 0.38f, frame.fontPx * 0.38f, fill)
+    }
+}
+
+/**
+ * Draws one line anchored at [x] according to [align]. With zero letter
+ * spacing the whole line is one `drawText` (keeping kerning); positive spacing
+ * lays out code points with `frame.letterSpacingPx` between them.
+ */
+private fun drawLineText(
+    canvas: Canvas,
+    line: String,
+    x: Float,
+    baseline: Float,
+    align: String,
+    spacingPx: Float,
+    paint: Paint,
+) {
+    if (spacingPx <= 0f) {
+        paint.textAlign = paintAlign(align)
+        canvas.drawText(line, x, baseline, paint)
+        return
+    }
+    val pieces = ArrayList<String>()
+    var index = 0
+    while (index < line.length) {
+        val codePoint = line.codePointAt(index)
+        val count = Character.charCount(codePoint)
+        pieces += line.substring(index, index + count)
+        index += count
+    }
+    val widths = FloatArray(pieces.size) { paint.measureText(pieces[it]) }
+    var total = spacingPx * (pieces.size - 1).coerceAtLeast(0)
+    for (width in widths) total += width
+    var cursor = when (align.lowercase()) {
+        "left", "左" -> x
+        "right", "右" -> x - total
+        else -> x - total / 2f
+    }
+    paint.textAlign = Paint.Align.LEFT
+    pieces.forEachIndexed { i, piece ->
+        canvas.drawText(piece, cursor, baseline, paint)
+        cursor += widths[i] + spacingPx
+    }
 }
 
 /**
@@ -224,7 +360,7 @@ private fun textPaint(
     this.typeface = typeface
     textSize = fontSizePx
     this.color = color
-    alpha = (opacity * 255f).roundToInt().coerceIn(0, 255)
+    alpha = (opacity * android.graphics.Color.alpha(color)).roundToInt().coerceIn(0, 255)
 }
 
 private fun paintAlign(align: String): Paint.Align = when (align.lowercase()) {

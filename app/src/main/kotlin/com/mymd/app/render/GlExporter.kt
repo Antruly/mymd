@@ -33,6 +33,7 @@ import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Project
 import com.mymd.app.model.isEffectTrack
 import com.mymd.app.model.effectiveDurationMs
+import com.mymd.app.model.requiresGlBitmapText
 import java.io.File
 import java.io.FileFilter
 import java.text.SimpleDateFormat
@@ -604,7 +605,7 @@ class GlExporter(
                 // (调节/混合/蒙版) cannot be reproduced by ffmpeg, so name the
                 // real reason instead of a generic failure (issue #71).
                 val message = if (project.usesGlOnlyEffects()) {
-                    "该设备的 GL 导出失败；调节、混合与蒙版只支持 GL 导出"
+                    "该设备的 GL 导出失败；调节、混合、蒙版与字体/气泡样式只支持 GL 导出"
                 } else {
                     fallback.error ?: failureMessage(t)
                 }
@@ -848,7 +849,8 @@ class GlExporter(
             tracks.any { track ->
                 track.kind.isEffectTrack ||
                     track.clips.any { clip -> clip.blend != BlendMode.NORMAL || clip.mask != null }
-            }
+            } ||
+            requiresGlBitmapText()
 
     private fun uniqueOutput(
         dir: File,

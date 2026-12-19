@@ -30,6 +30,7 @@ import com.mymd.app.edit.TimelineExporter
 import com.mymd.app.edit.normalized
 import com.mymd.app.model.Project
 import com.mymd.app.model.effectiveDurationMs
+import com.mymd.app.model.requiresGlBitmapText
 import com.mymd.app.render.ExportCancelledException
 import com.mymd.app.render.GlExporter
 import java.io.File
@@ -177,10 +178,24 @@ class ExportService : Service() {
             runCatching { stateStore.save(initial) }
                 .onFailure { Log.w(TAG, "state write failed: ${it.message}") }
             runCatching { notify(buildNotification(0f, "正在准备", running = true)) }
-            if (settings.encoder == ExportEncoder.FFMPEG) {
+            if (settings.encoder == ExportEncoder.FFMPEG && !project.requiresGlBitmapText()) {
                 launchCompatibilityExport(project, settings, resume)
             } else {
-                launchExport(project, settings, resume)
+                if (settings.encoder == ExportEncoder.FFMPEG) {
+                    // 字间距 / 气泡 / 导入字体 / 阴影偏移 cannot be expressed by
+                    // ffmpeg drawtext (#96): use the GL bitmap text exporter.
+                    Log.i(TAG, "text styles need GL bitmap export; switching pipeline=GL")
+                    ExportJobs.progress(0f, "文字样式改用 GL 位图导出")
+                }
+                launchExport(
+                    project,
+                    if (settings.encoder == ExportEncoder.FFMPEG) {
+                        settings.copy(encoder = ExportEncoder.GL)
+                    } else {
+                        settings
+                    },
+                    resume,
+                )
             }
         }
     }

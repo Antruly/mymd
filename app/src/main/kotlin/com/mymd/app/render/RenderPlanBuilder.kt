@@ -400,29 +400,63 @@ object RenderPlanBuilder {
         val centerY = (0.5f + shown.y).coerceIn(0f, 1f) * fh
         val duration = clip.durationMs()
         val local = (atMs - clip.timelineStartMs).coerceAtLeast(0L)
-        val anim: TextAnimFrame? = text?.let {
-            TextAnimationEval.frameAt(it, local, duration)
+        // Stickers share the text animation evaluator and catalogue (#99).
+        // The result is resolved here, inside the plan, and baked into the
+        // layer geometry/opacity so preview and export only apply the op.
+        val anim: TextAnimFrame = if (text != null) {
+            TextAnimationEval.frameAt(text, local, duration)
+        } else {
+            TextAnimationEval.frameAt(
+                TextOverlay(
+                    text = "",
+                    enterAnim = clip.enterAnim,
+                    exitAnim = clip.exitAnim,
+                    loopAnim = clip.loopAnim,
+                    animMs = clip.animMs,
+                    enterEasing = clip.enterEasing,
+                    exitEasing = clip.exitEasing,
+                    loopEasing = clip.loopEasing,
+                ),
+                local,
+                duration,
+            )
         }
-        val rect = if (text != null) {
+        val baseRect = if (text != null) {
             textRect(text, centerX, centerY, fw, fh) ?: return null
         } else {
             val side = stickerSidePx(fw, shown.scale)
             if (side <= 0f) return null
             LayerRect.centred(centerX, centerY, side, side)
         }
-        val animClip = if (text != null && anim != null) {
-            textClipRect(rect, anim, fw)
+        val isSticker = text == null
+        val rect = if (isSticker) {
+            val scale = anim.scale.coerceAtLeast(0f)
+            val unit = fw / TEXT_REFERENCE_WIDTH_PX
+            LayerRect.centred(
+                centerX = baseRect.centerX + anim.shakeDp * unit,
+                centerY = baseRect.centerY + anim.riseDp * unit,
+                width = baseRect.width * scale,
+                height = baseRect.height * scale,
+            )
         } else {
-            null
+            baseRect
         }
+        val animClip = textClipRect(baseRect, anim, fw)
         return Layer(
             kind = if (text != null) LayerKind.TEXT else LayerKind.STICKER,
             trackIndex = trackIndex,
             z = OVERLAY_Z + overlayIndex,
             startMs = clip.timelineStartMs,
             endMs = clip.timelineStartMs + duration,
-            transform = LayerTransform(rect, shown.rotation),
-            opacity = shown.alpha,
+            transform = LayerTransform(
+                rect = rect,
+                rotation = shown.rotation + if (isSticker) anim.rotationDeg else 0f,
+            ),
+            opacity = if (isSticker) {
+                (shown.alpha * anim.alpha).coerceIn(0f, 1f)
+            } else {
+                shown.alpha
+            },
             crop = null,
             // Text and stickers are rasterised by the Compose overlay and the
             // exporter's canvas, so the GL grade is not applied to them.

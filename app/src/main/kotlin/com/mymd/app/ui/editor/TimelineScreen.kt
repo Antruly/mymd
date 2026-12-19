@@ -299,6 +299,7 @@ import com.mymd.app.ui.components.ExportState
 import com.mymd.app.ui.components.GlassCard
 import com.mymd.app.ui.components.GlassIconButton
 import com.mymd.app.ui.components.GlassSlider
+import com.mymd.app.ui.components.ImportedSticker
 import com.mymd.app.ui.components.TextControls
 import com.mymd.app.ui.components.TextPresetPanel
 import com.mymd.app.ui.components.a11yButton
@@ -2766,20 +2767,53 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                         commitEdit { p -> p.updateClip(updated.id) { updated } }
                                     },
                                 )
-                                TextPanelTab.ANIMATION -> ClipAnimationPanel(
-                                    clip = stickerClip,
-                                    playheadMs = playback.playheadMs,
-                                    keyframeProperty = keyframeProperty,
-                                    onToggleKeyframe = { prop -> toggleKeyframe(stickerClip, prop) },
-                                    onSelectKeyframe = { prop -> keyframeProperty = prop },
-                                    onPreview = {
-                                        current?.let { proj ->
-                                            playback.pause()
-                                            playback.seek(proj, stickerClip.timelineStartMs)
-                                            playback.play(proj)
-                                        }
-                                    },
-                                )
+                                TextPanelTab.ANIMATION -> Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    // Stickers reuse the text animation catalogue
+                                    // and evaluator (#99): enter/exit/loop frames
+                                    // are resolved by RenderPlan for preview and
+                                    // export alike.
+                                    TextAnimationPanel(
+                                        text = stickerClip.stickerAnimationOverlay(),
+                                        onLiveChange = { next ->
+                                            applyClipLive(
+                                                stickerClip.withStickerAnimationFrom(next),
+                                            )
+                                        },
+                                        onCommit = { next ->
+                                            commitEdit { p ->
+                                                p.updateClip(stickerClip.id) {
+                                                    it.withStickerAnimationFrom(next)
+                                                }
+                                            }
+                                        },
+                                        onEditStart = { beginEdit() },
+                                        onEditEnd = { finishEdit() },
+                                        onPreview = {
+                                            current?.let { proj ->
+                                                playback.pause()
+                                                playback.seek(proj, stickerClip.timelineStartMs)
+                                                playback.play(proj)
+                                            }
+                                        },
+                                    )
+                                    PanelHint("关键帧（可与入场/出场/循环动画叠加）")
+                                    ClipAnimationPanel(
+                                        clip = stickerClip,
+                                        playheadMs = playback.playheadMs,
+                                        keyframeProperty = keyframeProperty,
+                                        onToggleKeyframe = { prop -> toggleKeyframe(stickerClip, prop) },
+                                        onSelectKeyframe = { prop -> keyframeProperty = prop },
+                                        onPreview = {
+                                            current?.let { proj ->
+                                                playback.pause()
+                                                playback.seek(proj, stickerClip.timelineStartMs)
+                                                playback.play(proj)
+                                            }
+                                        },
+                                    )
+                                }
                                 TextPanelTab.POSITION -> ClipPositionPanel(
                                     clip = stickerClip,
                                     onLiveChange = { applyClipLive(it) },
@@ -3201,8 +3235,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         val targetClip = target?.let { id ->
             project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
         }
+        val importedStickers = project?.tracks.orEmpty()
+            .flatMap { it.clips }
+            .mapNotNull { it.stickerPath }
+            .distinct()
+            .mapIndexed { index, path ->
+                ImportedSticker(path, "已导入 ${index + 1}")
+            }
         StickerPickerDialog(
-            selected = targetClip?.stickerAsset,
+            selected = targetClip?.stickerAsset ?: targetClip?.stickerPath,
+            imported = importedStickers,
             onDismiss = { stickerSheetFor = null },
             onPickBuiltin = { assetId ->
                 stickerSheetFor = null
@@ -3219,6 +3261,35 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 } else {
                     val base = project ?: return@StickerPickerDialog
                     val clip = newStickerClip(base, playback.playheadMs, stickerAsset = assetId)
+                    commitEdit { p -> p.addClip(TrackKind.STICKER, clip) }
+                    selectedClipId = clip.id
+                    refreshPlayback()
+                }
+            },
+            onPickImported = { path ->
+                stickerSheetFor = null
+                val animated = project?.tracks.orEmpty()
+                    .flatMap { it.clips }
+                    .firstOrNull { it.stickerPath == path }
+                    ?.stickerAnimated ?: false
+                if (target != null) {
+                    commitEdit { p ->
+                        p.updateClip(target) {
+                            it.copy(
+                                stickerAsset = null,
+                                stickerPath = path,
+                                stickerAnimated = animated,
+                            )
+                        }
+                    }
+                } else {
+                    val base = project ?: return@StickerPickerDialog
+                    val clip = newStickerClip(
+                        base,
+                        playback.playheadMs,
+                        stickerPath = path,
+                        animated = animated,
+                    )
                     commitEdit { p -> p.addClip(TrackKind.STICKER, clip) }
                     selectedClipId = clip.id
                     refreshPlayback()
@@ -5792,6 +5863,29 @@ private fun TextInspector(
     )
 }
 
+/** Maps a sticker clip's animation fields to the shared text animation panel. */
+private fun Clip.stickerAnimationOverlay(): TextOverlay = TextOverlay(
+    text = "",
+    enterAnim = enterAnim,
+    exitAnim = exitAnim,
+    loopAnim = loopAnim,
+    animMs = animMs,
+    enterEasing = enterEasing,
+    exitEasing = exitEasing,
+    loopEasing = loopEasing,
+)
+
+/** Writes animation fields back from the shared text animation panel. */
+private fun Clip.withStickerAnimationFrom(overlay: TextOverlay): Clip = copy(
+    enterAnim = overlay.enterAnim,
+    exitAnim = overlay.exitAnim,
+    loopAnim = overlay.loopAnim,
+    animMs = overlay.animMs,
+    enterEasing = overlay.enterEasing,
+    exitEasing = overlay.exitEasing,
+    loopEasing = overlay.loopEasing,
+)
+
 @Composable
 private fun StickerInspector(
     clip: Clip,
@@ -6434,8 +6528,10 @@ private fun MissingProject(onCreate: () -> Unit) {
 @Composable
 private fun StickerPickerDialog(
     selected: String?,
+    imported: List<ImportedSticker>,
     onDismiss: () -> Unit,
     onPickBuiltin: (String) -> Unit,
+    onPickImported: (String) -> Unit,
     onPickImage: () -> Unit,
 ) {
     AlertDialog(
@@ -6449,6 +6545,8 @@ private fun StickerPickerDialog(
                 selected = selected,
                 onPick = onPickBuiltin,
                 onPickImage = onPickImage,
+                imported = imported,
+                onPickImported = onPickImported,
             )
         },
         confirmButton = {

@@ -1,5 +1,6 @@
 package com.mymd.app.model
 
+import com.mymd.app.render.RenderPlanBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -76,20 +77,26 @@ class StickerRulesTest {
 
     @Test
     fun categoryCountsMatchTheLibrarySpec() {
+        assertEquals(
+            listOf("表情", "箭头", "标签", "边框", "节日", "导入", "最近", "收藏"),
+            STICKER_CATEGORIES.map { it.label },
+        )
         val expected = mapOf(
-            StickerCategory.ARROW to 8,
-            StickerCategory.SHAPE to 10,
-            StickerCategory.HIGHLIGHT to 6,
-            StickerCategory.FRAME to 6,
             StickerCategory.FACE to 6,
-            StickerCategory.SYMBOL to 4,
+            StickerCategory.ARROW to 8,
+            StickerCategory.TAG to 10,
+            StickerCategory.FRAME to 6,
+            StickerCategory.FESTIVAL to 10,
         )
         expected.forEach { (category, count) ->
             assertEquals(category.name, count, builtinStickersIn(category).size)
             assertEquals(count, BUILTIN_STICKERS.count { it.category == category })
         }
         assertEquals(40, expected.values.sum())
-        assertEquals(STICKER_CATEGORIES.size, expected.size)
+        assertEquals(8, STICKER_CATEGORIES.size)
+        STICKER_CATEGORIES.filterNot { it.hasBuiltins }.forEach { dynamic ->
+            assertTrue(dynamic.name, builtinStickersIn(dynamic).isEmpty())
+        }
     }
 
     @Test
@@ -101,13 +108,14 @@ class StickerRulesTest {
     }
 
     @Test
-    fun recentListDedupesAndCapsAtTwelve() {
+    fun recentListDedupesAndCapsAtTwenty() {
+        assertEquals(20, STICKER_RECENT_LIMIT)
         var recents = emptyList<String>()
         BUILTIN_STICKERS.forEach { recents = mergeStickerRecent(recents, it.id) }
         assertEquals(STICKER_RECENT_LIMIT, recents.size)
-        // Newest first: the last twelve catalogue ids survive.
+        // Newest first: the last twenty catalogue ids survive.
         assertEquals(BUILTIN_STICKERS.last().id, recents.first())
-        assertEquals(BUILTIN_STICKERS[28].id, recents.last())
+        assertEquals(BUILTIN_STICKERS[20].id, recents.last())
 
         // Re-picking an existing id moves it to the front without duplicating.
         val moved = mergeStickerRecent(recents, recents.last())
@@ -208,5 +216,58 @@ class StickerRulesTest {
         assertEquals(250f, stickerSidePx(1000f, 1f), 0.001f)
         assertEquals(250f * MIN_STICKER_SCALE, stickerSidePx(1000f, 0.01f), 0.001f)
         assertEquals(250f * MAX_STICKER_SCALE, stickerSidePx(1000f, 99f), 0.001f)
+    }
+
+    @Test
+    fun stickerAnimationRoundTripsAndResolvesInRenderPlan() {
+        val sticker = Clip(
+            id = "s",
+            sourcePath = "",
+            sourceDurationMs = 0L,
+            inMs = 0L,
+            outMs = 2_000L,
+            timelineStartMs = 0L,
+            stickerAsset = "builtin:star",
+            enterAnim = TextAnim.SLIDE_LEFT,
+            exitAnim = TextAnim.FADE,
+            loopAnim = TextAnim.NONE,
+            animMs = 400,
+            enterEasing = TextEasing.LINEAR,
+            exitEasing = TextEasing.LINEAR,
+        )
+        val project = Project(
+            id = "p", name = "贴纸动画", createdAt = 0L, updatedAt = 0L,
+            width = 1080, height = 1920,
+            tracks = listOf(
+                Track(id = "st", kind = TrackKind.STICKER, clips = listOf(sticker)),
+            ),
+        )
+        val decoded = TimelineJson.decode(TimelineJson.encode(project))!!
+            .tracks.single().clips.single()
+        assertEquals(TextAnim.SLIDE_LEFT, decoded.enterAnim)
+        assertEquals(TextAnim.FADE, decoded.exitAnim)
+        assertEquals(400, decoded.animMs)
+
+        val halfEnter = RenderPlanBuilder.from(project, atMs = 200L)
+            .composeAt(200L).single()
+        assertEquals(0.5f, halfEnter.textAnim!!.alpha, 1e-4f)
+        assertEquals(0.5f, halfEnter.alpha, 1e-4f)
+        // 25 % of 1080 = 270 px; SLIDE_LEFT at 50 % moves -28 px.
+        assertEquals(270f, halfEnter.destRect.width, 1e-3f)
+        assertEquals(540f - 28f, halfEnter.destRect.centerX, 1e-2f)
+
+        val halfExit = RenderPlanBuilder.from(project, atMs = 1_800L)
+            .composeAt(1_800L).single()
+        assertEquals(0.5f, halfExit.textAnim!!.alpha, 1e-4f)
+        assertEquals(0.5f, halfExit.alpha, 1e-4f)
+
+        val wipe = sticker.copy(enterAnim = TextAnim.WIPE, animMs = 1_000)
+        val wipeProject = project.copy(
+            tracks = listOf(Track(id = "st", kind = TrackKind.STICKER, clips = listOf(wipe))),
+        )
+        val midWipe = RenderPlanBuilder.from(wipeProject, atMs = 500L)
+            .composeAt(500L).single()
+        assertEquals(0.5f, midWipe.textAnim!!.clipRight, 1e-4f)
+        assertEquals(midWipe.destRect.centerX, midWipe.clip!!.right, 1e-3f)
     }
 }

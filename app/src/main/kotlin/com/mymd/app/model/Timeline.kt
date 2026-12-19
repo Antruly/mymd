@@ -297,6 +297,18 @@ data class Clip(
      * original without re-importing or a schema migration (issue #18).
      */
     val stickerAnimated: Boolean = false,
+    /** Sticker enter animation, using the same catalogue as text (issue #99). */
+    val enterAnim: String = TextAnim.NONE,
+    /** Sticker exit animation, played over the last [animMs] ms (issue #99). */
+    val exitAnim: String = TextAnim.NONE,
+    /** Sticker loop animation, runs for the whole clip (issue #99). */
+    val loopAnim: String = TextAnim.NONE,
+    /** Sticker animation length, clamped to [MIN_TEXT_ANIM_MS]..[MAX_TEXT_ANIM_MS]. */
+    val animMs: Int = DEFAULT_TEXT_ANIM_MS,
+    /** Easing of each sticker animation section (issue #99). */
+    val enterEasing: String = TextEasing.LINEAR,
+    val exitEasing: String = TextEasing.LINEAR,
+    val loopEasing: String = TextEasing.LINEAR,
     /** Animation keys, positioned relative to the clip's timeline start. */
     val keyframes: List<Keyframe> = emptyList(),
     /**
@@ -1561,6 +1573,21 @@ object TimelineJson {
         clip.stickerAsset?.let { put("stickerAsset", it) }
         clip.vaultOrigin?.takeIf { it.isNotBlank() }?.let { put("vaultOrigin", it) }
         if (clip.stickerAnimated) put("stickerAnimated", true)
+        if (clip.enterAnim != TextAnim.NONE) put("enterAnim", TextAnim.enter(clip.enterAnim))
+        if (clip.exitAnim != TextAnim.NONE) put("exitAnim", TextAnim.exit(clip.exitAnim))
+        if (clip.loopAnim != TextAnim.NONE) put("loopAnim", TextAnim.loop(clip.loopAnim))
+        if (clip.animMs != DEFAULT_TEXT_ANIM_MS) {
+            put("animMs", clip.animMs.coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS))
+        }
+        if (clip.enterEasing != TextEasing.LINEAR) {
+            put("enterEasing", TextEasing.normalize(clip.enterEasing))
+        }
+        if (clip.exitEasing != TextEasing.LINEAR) {
+            put("exitEasing", TextEasing.normalize(clip.exitEasing))
+        }
+        if (clip.loopEasing != TextEasing.LINEAR) {
+            put("loopEasing", TextEasing.normalize(clip.loopEasing))
+        }
         clip.transitionIn?.let { transition ->
             put("transitionIn", JSONObject().apply {
                 put("kind", transition.kind)
@@ -1670,6 +1697,14 @@ object TimelineJson {
             stickerPath = json.optString("stickerPath").takeIf { it.isNotBlank() },
             stickerAsset = json.optString("stickerAsset").takeIf { it.isNotBlank() },
             stickerAnimated = json.optBoolean("stickerAnimated", false),
+            enterAnim = TextAnim.enter(json.optString("enterAnim", TextAnim.NONE)),
+            exitAnim = TextAnim.exit(json.optString("exitAnim", TextAnim.NONE)),
+            loopAnim = TextAnim.loop(json.optString("loopAnim", TextAnim.NONE)),
+            animMs = json.optInt("animMs", DEFAULT_TEXT_ANIM_MS)
+                .coerceIn(MIN_TEXT_ANIM_MS, MAX_TEXT_ANIM_MS),
+            enterEasing = TextEasing.normalize(json.optString("enterEasing", TextEasing.LINEAR)),
+            exitEasing = TextEasing.normalize(json.optString("exitEasing", TextEasing.LINEAR)),
+            loopEasing = TextEasing.normalize(json.optString("loopEasing", TextEasing.LINEAR)),
             vaultOrigin = json.optString("vaultOrigin").takeIf { it.isNotBlank() },
             transitionIn = json.optJSONObject("transitionIn")?.let { transition ->
                 Transition(

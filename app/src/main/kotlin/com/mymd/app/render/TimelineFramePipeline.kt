@@ -445,8 +445,11 @@ class TimelineFramePipeline(
         val centerX = op.destRect.centerX
         val centerY = op.destRect.centerY
         val rotation = op.rotation
+        val clip = op.clip
         val asset = source.asset
         if (asset != null) {
+            canvas.save()
+            clip?.let { canvas.clipRect(it.left, it.top, it.right, it.bottom) }
             drawBuiltinSticker(
                 canvas = canvas,
                 id = asset,
@@ -456,6 +459,7 @@ class TimelineFramePipeline(
                 rotation = rotation,
                 alpha = alpha,
             )
+            canvas.restore()
             return
         }
         val path = source.path ?: return
@@ -466,6 +470,7 @@ class TimelineFramePipeline(
             this.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
         }
         canvas.save()
+        clip?.let { canvas.clipRect(it.left, it.top, it.right, it.bottom) }
         canvas.rotate(rotation, centerX, centerY)
         canvas.drawBitmap(
             bitmap,

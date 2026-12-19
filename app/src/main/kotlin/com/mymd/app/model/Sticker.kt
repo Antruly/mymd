@@ -22,18 +22,29 @@ const val STICKER_TOP_MARGIN_FRACTION = 0.06f
 const val MIN_STICKER_SCALE = 0.15f
 const val MAX_STICKER_SCALE = 3f
 
-/** `最近使用` keeps this many ids, newest first (issue #18). */
-const val STICKER_RECENT_LIMIT = 12
+/** `最近` keeps this many ids, newest first (issue #99). */
+const val STICKER_RECENT_LIMIT = 20
 
-/** One library section. [key] is stable on disk, [label] is the Chinese tab. */
+/**
+ * One library section. [key] is stable on disk, [label] is the Chinese tab.
+ * The first five hold bundled vectors; 导入 / 最近 / 收藏 are dynamic tabs
+ * backed by project assets and [com.mymd.app.data.StickerPreferences].
+ */
 enum class StickerCategory(val key: String, val label: String) {
-    ARROW("arrow", "箭头"),
-    SHAPE("shape", "形状"),
-    HIGHLIGHT("highlight", "高亮"),
-    FRAME("frame", "边框"),
     FACE("face", "表情"),
-    SYMBOL("symbol", "符号"),
+    ARROW("arrow", "箭头"),
+    TAG("tag", "标签"),
+    FRAME("frame", "边框"),
+    FESTIVAL("festival", "节日"),
+    IMPORT("import", "导入"),
+    RECENT("recent", "最近"),
+    FAVORITE("favorite", "收藏"),
     ;
+
+    /** True for the five categories that contain bundled vector stickers. */
+    val hasBuiltins: Boolean
+        get() = this == FACE || this == ARROW || this == TAG ||
+            this == FRAME || this == FESTIVAL
 
     companion object {
         fun fromKey(key: String?): StickerCategory? =
@@ -41,7 +52,7 @@ enum class StickerCategory(val key: String, val label: String) {
     }
 }
 
-/** Picker tab order (issue #18). */
+/** Picker tab order (issue #99): 表情/箭头/标签/边框/节日/导入/最近/收藏. */
 val STICKER_CATEGORIES: List<StickerCategory> = StickerCategory.entries.toList()
 
 /** One of the forty built-in vector shapes. */
@@ -55,11 +66,19 @@ private fun sticker(name: String, label: String, category: StickerCategory): Bui
     BuiltinSticker("$BUILTIN_STICKER_PREFIX$name", label, category)
 
 /**
- * The forty built-in stickers: arrows (8), shapes (10), highlights (6),
- * frames (6), faces (6), symbols (4). Ids of the original twelve are kept so
- * projects saved before #18 still resolve.
+ * The forty built-in stickers grouped into the five bundled categories
+ * (issue #99): faces (6), arrows (8), tags (10), frames (6), festival (10).
+ * Ids of the original twelve are kept so projects saved before #18/#99 still
+ * resolve.
  */
 val BUILTIN_STICKERS: List<BuiltinSticker> = listOf(
+    // Faces (6)
+    sticker("smile", "微笑", StickerCategory.FACE),
+    sticker("laugh", "大笑", StickerCategory.FACE),
+    sticker("wink", "眨眼", StickerCategory.FACE),
+    sticker("surprised", "惊讶", StickerCategory.FACE),
+    sticker("sad", "难过", StickerCategory.FACE),
+    sticker("angry", "生气", StickerCategory.FACE),
     // Arrows (8)
     sticker("arrow", "箭头", StickerCategory.ARROW),
     sticker("arrow_up", "向上", StickerCategory.ARROW),
@@ -69,24 +88,17 @@ val BUILTIN_STICKERS: List<BuiltinSticker> = listOf(
     sticker("arrow_curve", "弯箭头", StickerCategory.ARROW),
     sticker("arrow_bend", "折箭头", StickerCategory.ARROW),
     sticker("arrow_circle", "环形箭头", StickerCategory.ARROW),
-    // Shapes (10)
-    sticker("circle", "圆圈", StickerCategory.SHAPE),
-    sticker("square", "方块", StickerCategory.SHAPE),
-    sticker("triangle", "三角", StickerCategory.SHAPE),
-    sticker("diamond", "菱形", StickerCategory.SHAPE),
-    sticker("star", "星标", StickerCategory.SHAPE),
-    sticker("heart", "爱心", StickerCategory.SHAPE),
-    sticker("hexagon", "六边形", StickerCategory.SHAPE),
-    sticker("ring", "圆环", StickerCategory.SHAPE),
-    sticker("bracket", "括号", StickerCategory.SHAPE),
-    sticker("bubble", "气泡", StickerCategory.SHAPE),
-    // Highlights (6)
-    sticker("highlight", "高亮", StickerCategory.HIGHLIGHT),
-    sticker("underline", "下划线", StickerCategory.HIGHLIGHT),
-    sticker("marker", "马克笔", StickerCategory.HIGHLIGHT),
-    sticker("circle_mark", "圈重点", StickerCategory.HIGHLIGHT),
-    sticker("box_mark", "框重点", StickerCategory.HIGHLIGHT),
-    sticker("glow", "光晕", StickerCategory.HIGHLIGHT),
+    // Tags / callouts (10)
+    sticker("bubble", "气泡", StickerCategory.TAG),
+    sticker("bracket", "括号", StickerCategory.TAG),
+    sticker("quote", "引号", StickerCategory.TAG),
+    sticker("highlight", "高亮", StickerCategory.TAG),
+    sticker("underline", "下划线", StickerCategory.TAG),
+    sticker("marker", "马克笔", StickerCategory.TAG),
+    sticker("circle_mark", "圈重点", StickerCategory.TAG),
+    sticker("box_mark", "框重点", StickerCategory.TAG),
+    sticker("check", "对勾", StickerCategory.TAG),
+    sticker("cross", "叉号", StickerCategory.TAG),
     // Frames (6)
     sticker("frame", "边框", StickerCategory.FRAME),
     sticker("frame_round", "圆角框", StickerCategory.FRAME),
@@ -94,18 +106,17 @@ val BUILTIN_STICKERS: List<BuiltinSticker> = listOf(
     sticker("frame_corners", "四角框", StickerCategory.FRAME),
     sticker("frame_double", "双线框", StickerCategory.FRAME),
     sticker("frame_polaroid", "拍立得", StickerCategory.FRAME),
-    // Faces (6)
-    sticker("smile", "微笑", StickerCategory.FACE),
-    sticker("laugh", "大笑", StickerCategory.FACE),
-    sticker("wink", "眨眼", StickerCategory.FACE),
-    sticker("surprised", "惊讶", StickerCategory.FACE),
-    sticker("sad", "难过", StickerCategory.FACE),
-    sticker("angry", "生气", StickerCategory.FACE),
-    // Symbols (4)
-    sticker("check", "对勾", StickerCategory.SYMBOL),
-    sticker("cross", "叉号", StickerCategory.SYMBOL),
-    sticker("spark", "闪光", StickerCategory.SYMBOL),
-    sticker("quote", "引号", StickerCategory.SYMBOL),
+    // Festival / celebration (10)
+    sticker("star", "星标", StickerCategory.FESTIVAL),
+    sticker("heart", "爱心", StickerCategory.FESTIVAL),
+    sticker("spark", "闪光", StickerCategory.FESTIVAL),
+    sticker("glow", "光晕", StickerCategory.FESTIVAL),
+    sticker("circle", "圆圈", StickerCategory.FESTIVAL),
+    sticker("ring", "圆环", StickerCategory.FESTIVAL),
+    sticker("diamond", "菱形", StickerCategory.FESTIVAL),
+    sticker("triangle", "三角", StickerCategory.FESTIVAL),
+    sticker("square", "方块", StickerCategory.FESTIVAL),
+    sticker("hexagon", "六边形", StickerCategory.FESTIVAL),
 )
 
 /** Shape names [com.mymd.app.ui.components.drawBuiltinSticker] knows how to draw. */

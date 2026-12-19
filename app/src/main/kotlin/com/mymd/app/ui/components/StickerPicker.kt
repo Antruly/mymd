@@ -74,70 +74,99 @@ val STICKER_EMOJI: List<String> = listOf(
     "🔥", "👍", "🎉", "❤️", "⭐", "🐱",
 )
 
-/** One picker tab: [key] is `recent`, `favorite` or a [StickerCategory.key]. */
+/** One picker tab: [key] is a [StickerCategory.key]. */
 private data class StickerTab(val key: String, val label: String)
 
-private const val TAB_RECENT = "recent"
-private const val TAB_FAVORITE = "favorite"
+private val TAB_RECENT = StickerCategory.RECENT.key
+private val TAB_FAVORITE = StickerCategory.FAVORITE.key
+private val TAB_IMPORT = StickerCategory.IMPORT.key
 
 /** Columns in the library grid; thumbnails stay ~96 dp wide in the sheet. */
 private const val GRID_COLUMNS = 4
 
 private val LIBRARY_TABS: List<StickerTab> =
-    listOf(
-        StickerTab(TAB_RECENT, "最近使用"),
-        StickerTab(TAB_FAVORITE, "收藏"),
-    ) + STICKER_CATEGORIES.map { StickerTab(it.key, it.label) }
+    STICKER_CATEGORIES.map { StickerTab(it.key, it.label) }
+
+/** One project-local imported sticker shown in the `导入` tab. */
+data class ImportedSticker(
+    val path: String,
+    val label: String = path.substringAfterLast('/'),
+)
 
 /**
- * The editor's sticker library (SPEC §7, issue #18): 40 bundled vectors split
- * into `最近使用`, `收藏` and six category tabs, plus an `导入图片` tile.
+ * The editor's sticker library (SPEC §7, issues #18/#99): 40 bundled vectors
+ * split into 表情 / 箭头 / 标签 / 边框 / 节日, plus 导入 / 最近 / 收藏 tabs and
+ * an `导入图片` tile.
  *
  * Thumbnails are decoded once at [THUMB_PX] and held in an [LruCache] keyed by
  * the sticker id, so a 40-item grid scrolls without re-rasterising vectors.
- * Recents and stars persist in [StickerPreferences]; only built-in ids are
- * stored, never a project-local imported path.
+ * Recents (20) and stars persist in [StickerPreferences]; only built-in ids
+ * are stored, never a project-local imported path. Imported stickers stay on
+ * their project and are listed under 导入.
  */
 @Composable
 fun BuiltinStickerPicker(
     selected: String?,
     onPick: (String) -> Unit,
     onPickImage: () -> Unit,
+    imported: List<ImportedSticker> = emptyList(),
+    onPickImported: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val prefs = remember(context) { StickerPreferences(context) }
     var recent by remember(prefs) { mutableStateOf(prefs.recents()) }
     var favorites by remember(prefs) { mutableStateOf(prefs.favorites()) }
-    var tab by remember { mutableStateOf(TAB_RECENT) }
+    var tab by remember { mutableStateOf(StickerCategory.FACE.key) }
     val thumbs = remember { StickerThumbCache() }
     DisposableEffect(thumbs) {
         onDispose { thumbs.clear() }
     }
 
-    val visible = when (tab) {
+    val builtinVisible = when (tab) {
         TAB_RECENT -> recent.mapNotNull(::builtinSticker)
         TAB_FAVORITE -> BUILTIN_STICKERS.filter { it.id in favorites }
-        else -> StickerCategory.fromKey(tab)?.let { category ->
+        TAB_IMPORT -> emptyList()
+        else -> StickerCategory.fromKey(tab)?.takeIf { it.hasBuiltins }?.let { category ->
             BUILTIN_STICKERS.filter { it.category == category }
         }.orEmpty()
     }
+    val importedVisible = if (tab == TAB_IMPORT) imported else emptyList()
+    val hasAny = builtinVisible.isNotEmpty() || importedVisible.isNotEmpty()
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(LIBRARY_TABS, key = { it.key }) { entry ->
-                CategoryTab(
-                    label = entry.label,
-                    active = tab == entry.key,
-                    onClick = { tab = entry.key },
-                )
+        // Eight tabs in two rows of four: every category stays visible
+        // without horizontal scrolling (#99).
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            LIBRARY_TABS.chunked(4).forEach { rowTabs ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    rowTabs.forEach { entry ->
+                        CategoryTab(
+                            label = entry.label,
+                            active = tab == entry.key,
+                            modifier = Modifier.weight(1f),
+                            onClick = { tab = entry.key },
+                        )
+                    }
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
-        if (visible.isEmpty()) {
+        if (tab == TAB_IMPORT) {
+            // Offline limitation: no local image-classification model is
+            // bundled, so imports are grouped by origin instead of being
+            // auto-tagged into a semantic category (#99).
+            Text(
+                text = "导入贴纸统一归入「导入」（本机无图片识别模型，不自动细分）；" +
+                    "收藏与最近仅记录内置贴纸。",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
+        if (!hasAny && tab != TAB_IMPORT) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -157,7 +186,8 @@ fun BuiltinStickerPicker(
         } else {
             // Four columns; height follows the row count so a 4-item category
             // does not leave a large empty sheet below it.
-            val rows = ((visible.size + 1 + GRID_COLUMNS - 1) / GRID_COLUMNS)
+            val cellCount = builtinVisible.size + importedVisible.size + 1
+            val rows = ((cellCount + GRID_COLUMNS - 1) / GRID_COLUMNS)
                 .coerceIn(1, 3)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(GRID_COLUMNS),
@@ -168,7 +198,7 @@ fun BuiltinStickerPicker(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 4.dp),
             ) {
-                gridItems(visible, key = { it.id }) { sticker ->
+                gridItems(builtinVisible, key = { it.id }) { sticker ->
                     LibraryCell(
                         stickerId = sticker.id,
                         label = sticker.label,
@@ -184,6 +214,14 @@ fun BuiltinStickerPicker(
                         },
                     )
                 }
+                gridItems(importedVisible, key = { "import:${it.path}" }) { sticker ->
+                    ImportedCell(
+                        path = sticker.path,
+                        label = sticker.label,
+                        active = selected == sticker.path,
+                        onPick = { onPickImported(sticker.path) },
+                    )
+                }
                 item(key = "__import__") {
                     ImportCell(onClick = onPickImage)
                 }
@@ -194,9 +232,14 @@ fun BuiltinStickerPicker(
 
 /** 32 dp chip in the tab row; selected state uses an outline, not colour alone. */
 @Composable
-private fun CategoryTab(label: String, active: Boolean, onClick: () -> Unit) {
+private fun CategoryTab(
+    label: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .heightIn(min = 48.dp)
             .clickable(onClick = onClick)
             .a11yButton(label, selected = active, onTap = onClick),
@@ -204,6 +247,7 @@ private fun CategoryTab(label: String, active: Boolean, onClick: () -> Unit) {
     ) {
         Box(
             modifier = Modifier
+                .fillMaxWidth()
                 .height(ControlHeight.sm)
                 .clip(Radii.controlShape)
                 .background(
@@ -298,6 +342,65 @@ private fun LibraryCell(
                         .size(18.dp),
                 )
             }
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) Palette.Accent else Palette.Muted,
+            maxLines = 1,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** One project-local imported sticker, decoded from its asset path. */
+@Composable
+private fun ImportedCell(
+    path: String,
+    label: String,
+    active: Boolean,
+    onPick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    val bitmap by produceState<Bitmap?>(initialValue = null, path) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(
+                    if (active) Palette.Accent.copy(alpha = 0.16f)
+                    else Palette.SurfaceHi.copy(alpha = 0.7f),
+                )
+                .border(
+                    width = if (active) 1.5.dp else 1.dp,
+                    color = if (active) Palette.Accent else Palette.Line,
+                    shape = shape,
+                )
+                .clickable(onClickLabel = label, onClick = onPick)
+                .a11yButton(
+                    "导入贴纸 " + label + (if (active) "，已选择" else ""),
+                    selected = active,
+                    onTap = onPick,
+                )
+                .padding(8.dp),
+        ) {
+            Thumbnail(
+                bitmap = bitmap,
+                label = label,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f),
+            )
         }
         Spacer(Modifier.height(3.dp))
         Text(

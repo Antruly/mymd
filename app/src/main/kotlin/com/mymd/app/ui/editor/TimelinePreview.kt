@@ -42,8 +42,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -93,7 +95,7 @@ import com.mymd.app.ui.components.a11yNode
 import com.mymd.app.ui.components.drawOverlaySelection
 import com.mymd.app.ui.components.drawReadoutChip
 import com.mymd.app.ui.components.drawSnapLine
-import com.mymd.app.ui.components.drawStickerClip
+import com.mymd.app.ui.components.drawBuiltinSticker
 import com.mymd.app.ui.components.drawTextOverlay
 import com.mymd.app.ui.components.textFrameOf
 import com.mymd.app.ui.theme.Palette
@@ -744,13 +746,9 @@ fun TimelinePreview(
                     val cy = (0.5f + shown.transform.y).coerceIn(0f, 1f)
                     val text = shown.text
                     // Enter/exit/loop animations come from the shared RenderPlan
-                    // (issue #98): geometry, opacity and clipping are resolved
-                    // once for preview and export.
-                    val op = if (text != null) {
-                        RenderPlanBuilder.overlayDrawOp(project, clip, playhead)
-                    } else {
-                        null
-                    }
+                    // (issue #98/#99): geometry, opacity and clipping are
+                    // resolved once for preview and export.
+                    val op = RenderPlanBuilder.overlayDrawOp(project, clip, playhead)
                     val localMs = (playhead - shown.timelineStartMs).coerceAtLeast(0L)
                     val clipDurationMs = shown.durationMs()
                     if (text != null && clip.id != editingClipId) {
@@ -780,8 +778,63 @@ fun TimelinePreview(
                             )
                         }
                     }
-                    if (shown.text == null) {
-                        drawStickerClip(shown, shown.stickerPath?.let { bitmaps[it] })
+                    if (text == null && op != null) {
+                        val source = op.source as? LayerSource.Sticker
+                        if (source != null) {
+                            val sx = size.width / project.width.coerceAtLeast(1)
+                            val sy = size.height / project.height.coerceAtLeast(1)
+                            val left = op.destRect.left * sx
+                            val top = op.destRect.top * sy
+                            val w = op.destRect.width * sx
+                            val h = op.destRect.height * sy
+                            if (w > 0f && h > 0f) {
+                                val drawSticker = {
+                                    if (source.asset != null) {
+                                        drawBuiltinSticker(
+                                            canvas = drawContext.canvas.nativeCanvas,
+                                            id = source.asset,
+                                            left = left,
+                                            top = top,
+                                            side = w,
+                                            rotation = op.rotation,
+                                            alpha = op.alpha,
+                                        )
+                                    } else {
+                                        val bitmap = source.path?.let { bitmaps[it] }
+                                        if (bitmap != null) {
+                                            rotate(
+                                                op.rotation,
+                                                Offset(left + w / 2f, top + h / 2f),
+                                            ) {
+                                                drawImage(
+                                                    image = bitmap,
+                                                    dstOffset = IntOffset(
+                                                        left.roundToInt(),
+                                                        top.roundToInt(),
+                                                    ),
+                                                    dstSize = IntSize(
+                                                        w.roundToInt().coerceAtLeast(1),
+                                                        h.roundToInt().coerceAtLeast(1),
+                                                    ),
+                                                    alpha = op.alpha.coerceIn(0f, 1f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                val clipArea = op.clip
+                                if (clipArea != null) {
+                                    clipRect(
+                                        left = clipArea.left * sx,
+                                        top = clipArea.top * sy,
+                                        right = clipArea.right * sx,
+                                        bottom = clipArea.bottom * sy,
+                                    ) { drawSticker() }
+                                } else {
+                                    drawSticker()
+                                }
+                            }
+                        }
                     }
                 }
 

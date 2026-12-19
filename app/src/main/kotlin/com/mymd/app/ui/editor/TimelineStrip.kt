@@ -39,7 +39,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
@@ -86,6 +89,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mymd.app.BuildConfig
+import com.mymd.app.debug.ScrollFrameMeter
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
 import com.mymd.app.model.KeyframeEval
@@ -108,6 +112,9 @@ import com.mymd.app.model.effectiveClips
 import com.mymd.app.model.effectiveDurationMs
 import com.mymd.app.model.endMs
 import com.mymd.app.model.moveClipToTrack
+import kotlinx.coroutines.flow.collectLatest
+import com.mymd.app.render.ProxyInfo
+import com.mymd.app.render.ProxyState
 import com.mymd.app.model.nearestFreeStart
 import com.mymd.app.model.trackOf
 import com.mymd.app.ui.components.a11yButton
@@ -191,6 +198,32 @@ enum class TrimHandle { LEFT, RIGHT }
 
 /** The frame to preview while trimming; [atMs] is a source position. */
 internal data class TrimPreview(val clipId: String, val atMs: Long, val sourceMs: Long)
+
+/**
+ * One track's effective placements plus the start/end/prefix-max arrays the
+ * virtualised draw pass needs (issue #109). Built once per project edit so a
+ * scroll frame does not rebuild arrays or scan every clip for every track.
+ */
+internal class TrackPlacements(val items: List<EffectiveClip>) {
+    val starts = LongArray(items.size) { items[it].startMs }
+    val ends = LongArray(items.size) { items[it].endMs }
+    private val prefixMaxEnds = LongArray(items.size).also { prefix ->
+        var maxEnd = Long.MIN_VALUE
+        for (index in items.indices) {
+            maxEnd = maxOf(maxEnd, ends[index])
+            prefix[index] = maxEnd
+        }
+    }
+
+    fun visibleRange(window: StripWindow): IntRange {
+        if (items.isEmpty()) return IntRange.EMPTY
+        val first = StripWindowMath.lowerBound(prefixMaxEnds, window.startMs + 1L)
+            .coerceAtMost(items.size)
+        var last = first
+        while (last < items.size && starts[last] < window.endMs) last++
+        return if (last <= first) IntRange.EMPTY else first until last
+    }
+}
 
 /** Where a trim preview sits: [centerX]/[topY] are window pixels of the strip. */
 internal data class TrimAnchor(val centerX: Float, val topY: Float)
@@ -308,6 +341,8 @@ internal fun TimelineStrip(
      * lane colours; a state is owned by the screen and survives zoom/pan.
      */
     filmstrip: FilmstripState? = null,
+    /** Per-source preview proxy state for the clip badge (issue #109). */
+    proxyStates: Map<String, ProxyInfo> = emptyMap(),
     /**
      * Height the one-screen layout budgets for the whole strip (ruler, lanes
      * and the option row). Null keeps the historical five-row cap (#90).
@@ -318,7 +353,9 @@ internal fun TimelineStrip(
     modifier: Modifier = Modifier,
 ) {
     var pps by remember { mutableFloatStateOf(project.zoomPxPerSec) }
-    var offsetSec by remember { mutableFloatStateOf(0f) }
+    // Read through this state object only in draw/leaf scopes so a pan frame
+    // does not recompose the whole strip (issue #109).
+    val offsetState = remember { mutableFloatStateOf(0f) }
     /** Vertical scroll of the track lanes, in pixels; the ruler stays put. */
     var scrollYPx by remember { mutableFloatStateOf(0f) }
     var snapGuide by remember { mutableStateOf<SnapResult?>(null) }
@@ -342,6 +379,8 @@ internal fun TimelineStrip(
     // lambda from the first composition.
     val onSeekState by rememberUpdatedState(onSeek)
     val frameCache = remember { TrimFrameCache() }
+    val scrollMeter = remember { ScrollFrameMeter() }
+    DisposableEffect(scrollMeter) { onDispose { scrollMeter.cancel() } }
     val scope = rememberCoroutineScope()
     var flingJob by remember { mutableStateOf<Job?>(null) }
     // Height the one-screen layout budgets for the strap: ruler + lanes +
@@ -351,17 +390,19 @@ internal fun TimelineStrip(
     }
     val projectState by rememberUpdatedState(project)
     // Fling host: animates scroll pixels, translated into timeline seconds.
+    val durationMs = remember(project.tracks) { project.effectiveDurationMs() }
+    val durationState by rememberUpdatedState(durationMs)
     val flingState = androidx.compose.foundation.gestures.rememberScrollableState { delta ->
         val ppsLocal = pps
-        val maxOffset = TimelineZoom.maxOffsetSec(projectState.effectiveDurationMs())
-        val before = offsetSec
+        val maxOffset = TimelineZoom.maxOffsetSec(durationState)
+        val before = offsetState.floatValue
         val after = (before - delta / ppsLocal).coerceIn(0f, maxOffset)
-        offsetSec = after
+        offsetState.floatValue = after
         if (centerPlayheadOnPan && after != before) {
             // Keep the centred-playhead invariant while a fling settles.
             val centreMs = ((after + (stripSize.width / 2f - originPx) / ppsLocal) * 1000f)
                 .roundToLong()
-                .coerceIn(0L, projectState.effectiveDurationMs())
+                .coerceIn(0L, durationState)
             onSeekState(centreMs)
         }
         (before - after) * ppsLocal
@@ -409,7 +450,9 @@ internal fun TimelineStrip(
     // Per-kind lane geometry (#90): VIDEO rows are 56 dp so the filmstrip has
     // room, text/sticker/audio rows are 40 dp. The gesture, drawing, headers,
     // transition badges and TalkBack nodes all read this one layout.
-    val lanes = laneLayoutOf(project.tracks, largeTouch)
+    val lanes = remember(project.tracks, largeTouch) {
+        laneLayoutOf(project.tracks, largeTouch)
+    }
     val trackGap = TRACK_GAP_DP.dp
     val fullHeight = rulerHeight + (lanes.totalDp + TRACK_GAP_DP).dp + 4.dp
     // The one-screen layout hands the strip a fixed band; past what fits, the
@@ -433,25 +476,18 @@ internal fun TimelineStrip(
     // 30-minute track is not re-sorted on every playhead tick (issue #22b).
     val placementsByTrack = remember(project.tracks) {
         project.tracks.associate { track ->
-            track.id to track.effectiveClips().sortedBy { it.startMs }
+            track.id to TrackPlacements(track.effectiveClips().sortedBy { it.startMs })
         }
     }
-    // Half a viewport of margin keeps partially visible clips and joins alive.
-    val window = StripWindowMath.visible(
-        offsetSec = offsetSec - originPx / pps.coerceAtLeast(1f) -
-            (stripSize.width / pps.coerceAtLeast(1f)) / 2f,
-        pxPerSec = pps,
-        widthPx = stripSize.width * 2f,
-        durationMs = project.effectiveDurationMs(),
-    )
     // Filmstrip (issue #53): once panning/zooming has been still for 120 ms,
     // ask for only the frames the visible clips show. The worker decodes off
     // the UI thread; draw reads the already-decoded cache and never blocks.
+    // Observing offsetSec through snapshotFlow keeps pan frames from
+    // recomposing or restarting this effect (issue #109).
     LaunchedEffect(
         filmstrip,
         project.tracks,
         missingClipIds,
-        offsetSec,
         pps,
         scrollYPx,
         stripSize,
@@ -460,77 +496,88 @@ internal fun TimelineStrip(
         originPx,
         trackViewportPx,
         lanes,
+        durationMs,
     ) {
         val state = filmstrip ?: return@LaunchedEffect
         if (stripSize.width <= 0 || stripSize.height <= 0) return@LaunchedEffect
-        delay(FILMSTRIP_DEBOUNCE_MS)
-        val slotPx = FILMSTRIP_SLOT_DP * densityPx
-        val rulerPx = RULER_HEIGHT_DP * densityPx
-        // Per-kind lanes: walk every row and ask the shared layout where it
-        // starts instead of dividing by a uniform height (#90).
-        val requests = ArrayList<FilmstripRequest>()
-        for (row in 0 until lanes.count) {
-            val track = project.tracks.getOrNull(row) ?: continue
-            if (track.kind != TrackKind.VIDEO || !track.visible) continue
-            val laneTop = rulerPx + lanes.topsDp[row] * densityPx - scrollYPx
-            val trackPx = lanes.heightsDp[row] * densityPx
-            if (laneTop + trackPx <= rulerPx || laneTop >= stripSize.height) continue
-            val placements = placementsByTrack[track.id] ?: continue
-            for (placement in placements) {
-                if (!window.intersects(placement.startMs, placement.endMs)) continue
-                val clip = placement.clip
-                if (clip.id in missingClipIds) continue
-                if (clip.text != null || clip.stickerAsset != null || clip.stickerPath != null) continue
-                val path = clip.sourcePath
-                if (path.isBlank()) continue
-                val left = originPx + (placement.startMs / 1000f - offsetSec) * pps
-                val fullWidth = placement.durationMs / 1000f * pps
-                val visibleLeft = left.coerceAtLeast(0f)
-                val visibleRight = (left + fullWidth).coerceAtMost(stripSize.width.toFloat())
-                if (visibleRight <= visibleLeft) continue
-                // Vault plaintext stays out of another on-disk copy (CLAUDE.md).
-                val onDisk = clip.vaultOrigin == null
-                when {
-                    isImagePath(path) -> requests += FilmstripRequest(
-                        clip.id,
-                        path,
-                        clip.inMs,
-                        video = false,
-                        cacheOnDisk = onDisk,
-                    )
-                    isVideoPath(path) -> {
-                        val count = FilmstripSlots.slotCount(fullWidth, slotPx)
-                        if (count <= 0) continue
-                        val first = ((visibleLeft - left) / slotPx).toInt()
-                            .coerceIn(0, count - 1)
-                        val last = (ceil(((visibleRight - left) / slotPx).toDouble()).toInt() - 1)
-                            .coerceIn(0, count - 1)
-                        for (slot in first..last) {
-                            requests += FilmstripRequest(
-                                clip.id,
-                                path,
-                                FilmstripSlots.frameTimeMs(clip, slot, count),
-                                video = true,
-                                cacheOnDisk = onDisk,
-                            )
+        snapshotFlow { offsetState.floatValue to pps }.collectLatest { (offsetSec, ppsNow) ->
+            delay(FILMSTRIP_DEBOUNCE_MS)
+            val window = StripWindowMath.visible(
+                offsetSec = offsetSec - originPx / ppsNow.coerceAtLeast(1f) -
+                    (stripSize.width / ppsNow.coerceAtLeast(1f)) / 2f,
+                pxPerSec = ppsNow,
+                widthPx = stripSize.width * 2f,
+                durationMs = durationMs,
+            )
+            val slotPx = FILMSTRIP_SLOT_DP * densityPx
+            val rulerPx = RULER_HEIGHT_DP * densityPx
+            // Per-kind lanes: walk every row and ask the shared layout where it
+            // starts instead of dividing by a uniform height (#90).
+            val requests = ArrayList<FilmstripRequest>()
+            for (row in 0 until lanes.count) {
+                val track = project.tracks.getOrNull(row) ?: continue
+                if (track.kind != TrackKind.VIDEO || !track.visible) continue
+                val laneTop = rulerPx + lanes.topsDp[row] * densityPx - scrollYPx
+                val trackPx = lanes.heightsDp[row] * densityPx
+                if (laneTop + trackPx <= rulerPx || laneTop >= stripSize.height) continue
+                val placements = placementsByTrack[track.id] ?: continue
+                for (pi in placements.visibleRange(window)) {
+                    val placement = placements.items[pi]
+                    val clip = placement.clip
+                    if (clip.id in missingClipIds) continue
+                    if (clip.text != null || clip.stickerAsset != null || clip.stickerPath != null) continue
+                    val path = clip.sourcePath
+                    if (path.isBlank()) continue
+                    val left = originPx + (placement.startMs / 1000f - offsetSec) * ppsNow
+                    val fullWidth = placement.durationMs / 1000f * ppsNow
+                    val visibleLeft = left.coerceAtLeast(0f)
+                    val visibleRight = (left + fullWidth).coerceAtMost(stripSize.width.toFloat())
+                    if (visibleRight <= visibleLeft) continue
+                    // Vault plaintext stays out of another on-disk copy (CLAUDE.md).
+                    val onDisk = clip.vaultOrigin == null
+                    when {
+                        isImagePath(path) -> requests += FilmstripRequest(
+                            clip.id,
+                            path,
+                            clip.inMs,
+                            video = false,
+                            cacheOnDisk = onDisk,
+                        )
+                        isVideoPath(path) -> {
+                            val count = FilmstripSlots.slotCount(fullWidth, slotPx)
+                            if (count <= 0) continue
+                            val first = ((visibleLeft - left) / slotPx).toInt()
+                                .coerceIn(0, count - 1)
+                            val last = (ceil(((visibleRight - left) / slotPx).toDouble()).toInt() - 1)
+                                .coerceIn(0, count - 1)
+                            for (slot in first..last) {
+                                requests += FilmstripRequest(
+                                    clip.id,
+                                    path,
+                                    FilmstripSlots.frameTimeMs(clip, slot, count),
+                                    video = true,
+                                    cacheOnDisk = onDisk,
+                                )
+                            }
                         }
                     }
                 }
             }
+            state.request(requests)
         }
-        state.request(requests)
     }
     // Horizontal drags that start on the labels pan the same strip as the
     // canvas, so labels, ruler and clips always move together.
     fun panBy(dxPx: Float) {
         if (dxPx == 0f) return
-        val maxOffset = TimelineZoom.maxOffsetSec(project.effectiveDurationMs())
-        val next = (offsetSec - dxPx / pps.coerceAtLeast(1f)).coerceIn(0f, maxOffset)
-        if (next == offsetSec) return
-        offsetSec = next
+        val maxOffset = TimelineZoom.maxOffsetSec(durationMs)
+        val before = offsetState.floatValue
+        val next = (before - dxPx / pps.coerceAtLeast(1f)).coerceIn(0f, maxOffset)
+        if (next == before) return
+        offsetState.floatValue = next
         if (centerPlayheadOnPan) {
             val centreMs = ((next + (stripSize.width / 2f - originPx) / pps.coerceAtLeast(1f)) *
-                1000f).roundToLong().coerceIn(0L, project.effectiveDurationMs())
+                1000f).roundToLong().coerceIn(0L, durationMs)
             onSeekState(centreMs)
         }
     }
@@ -565,9 +612,10 @@ internal fun TimelineStrip(
                                     pps = it
                                     onZoomChangeState(it)
                                 },
-                                offsetProvider = { offsetSec },
-                                setOffset = { offsetSec = it },
+                                offsetProvider = { offsetState.floatValue },
+                                setOffset = { offsetState.floatValue = it },
                                 projectProvider = { projectState },
+                                durationProvider = { durationState },
                                 selectedClipId = { selectedState },
                                 multiSelectedIds = { selectedIdsState },
                                 playheadProvider = { playheadState },
@@ -613,13 +661,15 @@ internal fun TimelineStrip(
                                 },
                                 onPanEnd = { velocityPx ->
                                     // Fling settles with animateScrollBy, bounded to 0..duration+2s.
-                                    val pps = pps
-                                    val maxOffset = TimelineZoom.maxOffsetSec(projectState.effectiveDurationMs())
-                                    val target = (offsetSec - velocityPx / pps).coerceIn(0f, maxOffset)
+                                    val ppsNow = pps
+                                    val maxOffset = TimelineZoom.maxOffsetSec(durationState)
+                                    val currentOffset = offsetState.floatValue
+                                    val target = (currentOffset - velocityPx / ppsNow)
+                                        .coerceIn(0f, maxOffset)
                                     flingJob?.cancel()
                                     flingJob = scope.launch {
                                         // The host clamps every step to 0..duration+2s.
-                                        flingState.animateScrollBy((offsetSec - target) * pps)
+                                        flingState.animateScrollBy((currentOffset - target) * ppsNow)
                                     }
                                 },
                                 onSnap = { result ->
@@ -660,13 +710,15 @@ internal fun TimelineStrip(
                             )
                         },
                 ) {
+                    val drawStartedNs = System.nanoTime()
+                    val drawOffsetSec = offsetState.floatValue
                     drawStrip(
                         project = project,
                         playheadMs = playheadMs,
                         selectedClipId = selectedClipId,
                         selectedClipIds = selectedClipIds,
                         pps = pps,
-                        offsetSec = offsetSec,
+                        offsetSec = drawOffsetSec,
                         snapGuide = snapGuide,
                         rowCount = project.tracks.size,
                         densityPx = densityPx,
@@ -683,7 +735,10 @@ internal fun TimelineStrip(
                         dragTargetRow = dragTargetRow,
                         scrollYPx = scrollYPx,
                         filmstrip = filmstrip,
+                        proxyStates = proxyStates,
+                        durationMs = durationMs,
                     )
+                    scrollMeter.onDraw(drawOffsetSec, System.nanoTime() - drawStartedNs)
                 }
                 trimPreview?.let { preview ->
                     val clip = project.tracks.flatMap { it.clips }.firstOrNull { it.id == preview.clipId }
@@ -727,9 +782,10 @@ internal fun TimelineStrip(
                 TransitionJoinLayer(
                     project = project,
                     placementsByTrack = placementsByTrack,
-                    window = window,
+                    offsetProvider = { offsetState.floatValue },
+                    stripWidthPx = stripSize.width.toFloat(),
+                    durationMs = durationMs,
                     pps = pps,
-                    offsetSec = offsetSec,
                     originPx = originPx,
                     rulerHeight = rulerHeight,
                     lanes = lanes,
@@ -744,9 +800,10 @@ internal fun TimelineStrip(
                 ClipA11yLayer(
                     project = project,
                     placementsByTrack = placementsByTrack,
-                    window = window,
+                    offsetProvider = { offsetState.floatValue },
+                    stripWidthPx = stripSize.width.toFloat(),
+                    durationMs = durationMs,
                     pps = pps,
-                    offsetSec = offsetSec,
                     originPx = originPx,
                     rulerHeight = rulerHeight,
                     lanes = lanes,
@@ -757,12 +814,14 @@ internal fun TimelineStrip(
                 )
                 // Labels are part of the same strip: at offset 0 they sit at the
                 // left edge; any pan slides them out with the ruler and clips.
-                val headerOffset = with(LocalDensity.current) {
-                    (-offsetSec * pps).toDp()
-                }
+                // graphicsLayer defers the offset read to the draw phase, so a
+                // pan frame does not recompose or re-layout the header cells
+                // (issue #109).
                 TrackHeaders(
                     tracks = project.tracks,
-                    modifier = Modifier.offset(x = headerOffset),
+                    modifier = Modifier.graphicsLayer {
+                        translationX = -offsetState.floatValue * pps
+                    },
                     headerWidth = HEADER_WIDTH_DP.dp,
                     lanes = lanes,
                     cellsLargeTouch = largeTouch,
@@ -838,13 +897,17 @@ private fun DrawScope.drawStrip(
     /** Per-kind lane tops and heights shared with the gestures and headers (#90). */
     lanes: LaneLayout,
     /** Effective placements per track, laid out once per project edit (#22b). */
-    placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>> = emptyMap(),
+    placementsByTrack: Map<String, TrackPlacements> = emptyMap(),
     /** Row highlighted as the drop target during a long-press drag (#51). */
     dragTargetRow: Int? = null,
     /** Vertical lane scroll; the ruler stays pinned above the lanes (#52). */
     scrollYPx: Float = 0f,
     /** Decoded filmstrip frames; null draws the flat lane colour (#53). */
     filmstrip: FilmstripState? = null,
+    /** Per-source preview proxy state; ready/generating clips get a badge. */
+    proxyStates: Map<String, ProxyInfo> = emptyMap(),
+    /** Cached project length; avoids re-laying out every clip per draw (#109). */
+    durationMs: Long = project.effectiveDurationMs(),
 ) {
     val rulerPx = RULER_HEIGHT_DP * densityPx
     val handleMinWidthPx =
@@ -856,14 +919,14 @@ private fun DrawScope.drawStrip(
     // and keyframe diamonds so a drag can only move the whole selection (#46).
     val multiSelect = selectedClipIds.isNotEmpty()
 
-    val durationMs = project.effectiveDurationMs().coerceAtLeast(1L)
+    val timelineDurationMs = durationMs.coerceAtLeast(1L)
     // Time under screen x=0 and x=width. The labels occupy [0, originPx), so
     // the timeline content starts at originPx when offsetSec is 0.
     val startSec = offsetSec - originPx / pps
     val endSec = (offsetSec + (width - originPx) / pps)
-        .coerceAtMost(durationMs / 1000f + 2f)
+        .coerceAtMost(timelineDurationMs / 1000f + 2f)
     // Only clips, beats and ticks inside this window are drawn (issue #22).
-    val window = StripWindowMath.visible(startSec, pps, width, durationMs)
+    val window = StripWindowMath.visible(startSec, pps, width, timelineDurationMs)
 
     // Ruler ticks and labels.
     val step = when {
@@ -956,6 +1019,11 @@ private fun DrawScope.drawStrip(
         color = Palette.Vault.toArgb()
         textSize = 8.sp.toPx()
     }
+    // 代理 badge on clips using a preview proxy (issue #109).
+    val proxyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Palette.Canvas.toArgb()
+        textSize = 8.sp.toPx()
+    }
     // Lanes scroll underneath the ruler; clipping keeps a half-row from
     // painting over the pinned ticks and labels (issue #52).
     clipRect(left = 0f, top = rulerPx, right = width, bottom = height) {
@@ -996,12 +1064,11 @@ private fun DrawScope.drawStrip(
         // overlap is visible as two clips meeting inside the window (#16).
         // Placements are cached per project edit and binary-searched to the
         // visible range, instead of re-laying out every clip per frame (#22b).
-        val placements = placementsByTrack[track.id] ?: track.effectiveClips().sortedBy { it.startMs }
-        val starts = LongArray(placements.size) { placements[it].startMs }
-        val ends = LongArray(placements.size) { placements[it].endMs }
-        val visible = StripWindowMath.visibleRange(starts, ends, window)
+        val placements = placementsByTrack[track.id]
+            ?: TrackPlacements(track.effectiveClips().sortedBy { it.startMs })
+        val visible = placements.visibleRange(window)
         for (i in visible) {
-            val placement = placements[i]
+            val placement = placements.items[i]
             if (placement.startMs >= window.endMs) break
             if (!window.intersects(placement.startMs, placement.endMs)) continue
             val clip = placement.clip
@@ -1111,6 +1178,33 @@ private fun DrawScope.drawStrip(
                     clipTop + 11f * densityPx,
                     vaultPaint,
                 )
+            }
+            val proxyState = proxyStates[clip.sourcePath]?.state
+            if (clip.sourcePath.isNotBlank() &&
+                (proxyState == ProxyState.READY || proxyState == ProxyState.QUEUED ||
+                    proxyState == ProxyState.GENERATING)
+            ) {
+                val label = if (proxyState == ProxyState.READY) "代理" else "代理中"
+                val badgeW = (if (label.length > 2) 30f else 22f) * densityPx
+                val badgeH = 12f * densityPx
+                if (clipWidth > badgeW + 6f * densityPx) {
+                    val bx = x + clipWidth - badgeW - 3f * densityPx
+                    drawRoundRect(
+                        color = Palette.Audio.copy(
+                            alpha = (if (proxyState == ProxyState.READY) 0.92f else 0.75f) *
+                                trackAlpha,
+                        ),
+                        topLeft = Offset(bx, clipTop + 2f * densityPx),
+                        size = Size(badgeW, badgeH),
+                        cornerRadius = CornerRadius(4f * densityPx),
+                    )
+                    drawContext.canvas.nativeCanvas.drawText(
+                        label,
+                        bx + 3f * densityPx,
+                        clipTop + 11f * densityPx,
+                        proxyPaint,
+                    )
+                }
             }
             if (track.kind.isEffectTrack) {
                 // Strength meter (issue #84): the item's coverage is its block,
@@ -1869,10 +1963,11 @@ internal fun trimClipTo(clip: Clip, handle: TrimHandle, targetMs: Long): Clip {
 @Composable
 private fun TransitionJoinLayer(
     project: Project,
-    placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>>,
-    window: StripWindow,
+    placementsByTrack: Map<String, TrackPlacements>,
+    offsetProvider: () -> Float,
+    stripWidthPx: Float,
+    durationMs: Long,
     pps: Float,
-    offsetSec: Float,
     originPx: Float = 0f,
     rulerHeight: androidx.compose.ui.unit.Dp,
     lanes: LaneLayout,
@@ -1881,23 +1976,29 @@ private fun TransitionJoinLayer(
     /** Vertical lane scroll; badges move with their lanes (#52). */
     scrollYPx: Float = 0f,
 ) {
+    val offsetSec = offsetProvider()
+    val window = StripWindowMath.visible(
+        offsetSec = offsetSec - originPx / pps.coerceAtLeast(1f) -
+            (stripWidthPx / pps.coerceAtLeast(1f)) / 2f,
+        pxPerSec = pps,
+        widthPx = stripWidthPx * 2f,
+        durationMs = durationMs,
+    )
     project.tracks.forEachIndexed { index, track ->
         if (track.kind != TrackKind.VIDEO || track.locked) return@forEachIndexed
         // Effective placements are already sorted and carry the transition
         // shift, so neither the layout nor `effectiveClipOf` runs per join.
         val sorted = placementsByTrack[track.id] ?: return@forEachIndexed
-        sorted.forEachIndexed { clipIndex, placed ->
-            if (clipIndex == 0) return@forEachIndexed
-            // Only joins inside (or just outside) the viewport become nodes,
-            // so a 30-minute track does not build 59 `＋` bubbles per frame.
-            if (!window.intersects(placed.startMs, placed.endMs)) return@forEachIndexed
+        for (clipIndex in sorted.visibleRange(window)) {
+            if (clipIndex == 0) continue
+            val placed = sorted.items[clipIndex]
             val incoming = placed.clip
-            val outgoing = sorted[clipIndex - 1].clip
-            if (!TransitionWindow.isAdjacent(outgoing, incoming)) return@forEachIndexed
+            val outgoing = sorted.items[clipIndex - 1].clip
+            if (!TransitionWindow.isAdjacent(outgoing, incoming)) continue
             if (TransitionWindow.maxDurationMs(outgoing, incoming) <
                 MIN_TRANSITION_MS
             ) {
-                return@forEachIndexed
+                continue
             }
             // A transition moves the incoming clip left to the overlap start,
             // which is where the join is drawn, so the badge follows it.
@@ -1910,7 +2011,7 @@ private fun TransitionJoinLayer(
             val laneHeight = lanes.heightsDp.getOrElse(index) { TRACK_HEIGHT_DP }.dp
             // A row scrolled under the pinned ruler keeps its clip pixels but
             // not its tap targets.
-            if (laneTop + laneHeight <= rulerHeight) return@forEachIndexed
+            if (laneTop + laneHeight <= rulerHeight) continue
             val existing = TransitionWindow.overlapFor(
                 outgoing,
                 incoming,
@@ -1988,10 +2089,11 @@ internal fun transitionSummary(transition: Transition): String =
 @Composable
 private fun ClipA11yLayer(
     project: Project,
-    placementsByTrack: Map<String, List<com.mymd.app.model.EffectiveClip>>,
-    window: StripWindow,
+    placementsByTrack: Map<String, TrackPlacements>,
+    offsetProvider: () -> Float,
+    stripWidthPx: Float,
+    durationMs: Long,
     pps: Float,
-    offsetSec: Float,
     originPx: Float = 0f,
     rulerHeight: androidx.compose.ui.unit.Dp,
     lanes: LaneLayout,
@@ -2001,31 +2103,35 @@ private fun ClipA11yLayer(
     /** Vertical lane scroll; nodes follow their lanes (#52). */
     scrollYPx: Float = 0f,
 ) {
+    val offsetSec = offsetProvider()
+    val window = StripWindowMath.visible(
+        offsetSec = offsetSec - originPx / pps.coerceAtLeast(1f) -
+            (stripWidthPx / pps.coerceAtLeast(1f)) / 2f,
+        pxPerSec = pps,
+        widthPx = stripWidthPx * 2f,
+        durationMs = durationMs,
+    )
     val density = LocalDensity.current
     val scrollDp = with(density) { scrollYPx.toDp() }
     project.tracks.forEachIndexed { trackIndex, track ->
         val laneHeight = lanes.heightsDp.getOrElse(trackIndex) { TRACK_HEIGHT_DP }.dp
         val laneHeightPx = with(density) { laneHeight.toPx() }
         val placements = placementsByTrack[track.id] ?: return@forEachIndexed
-        val total = placements.size
-        placements.forEachIndexed { clipIndex, placement ->
-            // TalkBack walks what is on screen; off-screen clips are skipped
-            // so the node count stays bounded by the viewport (#22b).
-            if (!window.intersects(placement.startMs, placement.endMs)) {
-                return@forEachIndexed
-            }
+        val total = placements.items.size
+        for (clipIndex in placements.visibleRange(window)) {
+            val placement = placements.items[clipIndex]
             val clip = placement.clip
             val left = originPx + (placement.startMs / 1000f - offsetSec) * pps
             val right = originPx +
                 (placement.startMs / 1000f + placement.durationMs / 1000f - offsetSec) * pps
-            if (right <= 0f) return@forEachIndexed
+            if (right <= 0f) continue
             val x = with(density) { left.coerceAtLeast(0f).toDp() }
             val width = with(density) {
                 (right - left).coerceAtLeast(laneHeightPx).toDp()
             }
             val top = rulerHeight +
                 lanes.topsDp.getOrElse(trackIndex) { 0f }.dp - scrollDp
-            if (top + laneHeight <= rulerHeight) return@forEachIndexed
+            if (top + laneHeight <= rulerHeight) continue
             val label = clipLabel(clip)
             val duration = formatTimelineTime(placement.durationMs)
             Box(
@@ -2059,6 +2165,7 @@ private suspend fun PointerInputScope.timelineGestures(
     offsetProvider: () -> Float,
     setOffset: (Float) -> Unit,
     projectProvider: () -> Project,
+    durationProvider: () -> Long = { projectProvider().effectiveDurationMs() },
     selectedClipId: () -> String?,
     /** Non-empty while multi-select is active; taps toggle, drags move all. */
     multiSelectedIds: () -> Set<String> = { emptySet() },
@@ -2448,7 +2555,7 @@ private suspend fun PointerInputScope.timelineGestures(
                             // rows under the pinned ruler (issue #52).
                             setScroll((scrollProvider() - delta.y).coerceIn(0f, maxScrollProvider()))
                         } else {
-                        val maxOffset = TimelineZoom.maxOffsetSec(projectProvider().effectiveDurationMs())
+                        val maxOffset = TimelineZoom.maxOffsetSec(durationProvider())
                         val nextOffset = (offsetProvider() - delta.x / ppsProvider())
                             .coerceIn(0f, maxOffset)
                         setOffset(nextOffset)
@@ -2458,7 +2565,7 @@ private suspend fun PointerInputScope.timelineGestures(
                             val centreMs = ((nextOffset +
                                 (size.width / 2f - originPx) / ppsProvider()) * 1000f)
                                 .roundToLong()
-                                .coerceIn(0L, projectProvider().effectiveDurationMs())
+                                .coerceIn(0L, durationProvider())
                             onSeek(centreMs)
                         }
                         }
@@ -2466,7 +2573,7 @@ private suspend fun PointerInputScope.timelineGestures(
                     DragMode.SEEK -> onSeek(
                         ((offsetProvider() + (change.position.x - originPx) /
                             ppsProvider()) * 1000f)
-                            .roundToLong().coerceIn(0L, projectProvider().effectiveDurationMs()),
+                            .roundToLong().coerceIn(0L, durationProvider()),
                     )
                     DragMode.LONG_MOVE -> {
                         // Free drag (issue #51): horizontal time follows the
@@ -2750,7 +2857,7 @@ private suspend fun PointerInputScope.timelineGestures(
                     onKeyframeTap(keyframeHit.first, keyframeHit.second)
                 }
                 mode == DragMode.SEEK ->
-                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().effectiveDurationMs()))
+                    onSeek(timeAt(down.position.x).coerceAtMost(durationProvider()))
                 hit != null -> {
                     // Double tap on an envelope point resets it to 100 %
                     // (issue #70); on a trim handle it opens the numeric
@@ -2784,7 +2891,7 @@ private suspend fun PointerInputScope.timelineGestures(
                 }
                 else -> {
                     onSelect(null)
-                    onSeek(timeAt(down.position.x).coerceAtMost(projectProvider().effectiveDurationMs()))
+                    onSeek(timeAt(down.position.x).coerceAtMost(durationProvider()))
                 }
             }
         } else if (!multiMode && (mode == DragMode.MOVE || mode == DragMode.TRIM_LEFT)) {

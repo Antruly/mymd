@@ -14,8 +14,29 @@ class ProxyPolicyTest {
     }
 
     @Test
-    fun sourceLongerThanOneMinuteNeedsAProxy() {
-        assertTrue(ProxyPolicy.needsProxy(durationMs = 60_001L, width = 640, height = 360))
+    fun sourceLongerThanTenMinutesNeedsAProxy() {
+        assertFalse(ProxyPolicy.needsProxy(durationMs = 600_000L, width = 640, height = 360))
+        assertTrue(ProxyPolicy.needsProxy(durationMs = 600_001L, width = 640, height = 360))
+    }
+
+    @Test
+    fun sourceLargerThan4GbNeedsAProxy() {
+        assertFalse(
+            ProxyPolicy.needsProxy(
+                durationMs = 5_000L,
+                width = 1920,
+                height = 1080,
+                sizeBytes = 4L * 1024L * 1024L * 1024L,
+            ),
+        )
+        assertTrue(
+            ProxyPolicy.needsProxy(
+                durationMs = 5_000L,
+                width = 1920,
+                height = 1080,
+                sizeBytes = 4L * 1024L * 1024L * 1024L + 1L,
+            ),
+        )
     }
 
     @Test

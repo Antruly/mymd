@@ -17,6 +17,21 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlin.math.min
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Lifecycle of one source's preview proxy (issue #109). */
+enum class ProxyState { QUEUED, GENERATING, READY, FAILED, CANCELLED, SKIPPED }
+
+/** Observable state used by the clip badge and the cancel control. */
+data class ProxyInfo(val state: ProxyState)
+
+/** Cancellation handle for one background transcode. */
+private class ProxyJob {
+    @Volatile var cancelled: Boolean = false
+    @Volatile var editor: FfmpegEditor? = null
+}
 
 /**
  * Per-project 540p H.264 proxy cache (issue #22).
@@ -46,9 +61,29 @@ class ProxyStore(private val projectDir: File) {
     private val requestedNormal = HashSet<String>()
     private val requestedForced = HashSet<String>()
 
+    private val jobs = HashMap<String, ProxyJob>()
+    private val _states = MutableStateFlow<Map<String, ProxyInfo>>(emptyMap())
+    /** Per-source proxy lifecycle for the clip badge / cancel UI (issue #109). */
+    val states: StateFlow<Map<String, ProxyInfo>> = _states.asStateFlow()
+
+    @Volatile
+    private var closed = false
+
+    private fun publishLocked(sourcePath: String, state: ProxyState) {
+        _states.value = _states.value + (sourcePath to ProxyInfo(state))
+    }
+
+    private fun clearStateLocked(sourcePath: String) {
+        if (sourcePath in _states.value) _states.value = _states.value - sourcePath
+    }
+
     /** Proxy file already resolved for [sourcePath], or null while unknown. */
     fun existing(sourcePath: String): File? = synchronized(lock) {
-        known[sourcePath]?.takeIf { it.isFile && it.length() > 0L }
+        val file = known[sourcePath]?.takeIf { it.isFile && it.length() > 0L }
+        if (file != null && _states.value[sourcePath]?.state != ProxyState.READY) {
+            publishLocked(sourcePath, ProxyState.READY)
+        }
+        file
     }
 
     /** Forgets a proxy that failed to decode so the original is used again. */
@@ -57,7 +92,40 @@ class ProxyStore(private val projectDir: File) {
             requestedNormal -= sourcePath
             requestedForced -= sourcePath
             known[sourcePath] = null
+            publishLocked(sourcePath, ProxyState.FAILED)
         }
+    }
+
+    /**
+     * Cancels a queued or running proxy for [sourcePath]. The worker skips a
+     * queued task or interrupts the active transcode, and the temporary file
+     * is removed so the next request starts clean.
+     */
+    fun cancel(sourcePath: String) {
+        if (sourcePath.isBlank()) return
+        val job: ProxyJob?
+        synchronized(lock) {
+            job = jobs[sourcePath]
+            job?.cancelled = true
+            requestedNormal -= sourcePath
+            requestedForced -= sourcePath
+            if (job != null) publishLocked(sourcePath, ProxyState.CANCELLED)
+        }
+        runCatching { job?.editor?.cancel() }
+    }
+
+    /** Cancels every queued/running proxy (user action or screen dispose). */
+    fun cancelAll() {
+        val paths = synchronized(lock) { jobs.keys.toList() }
+        paths.forEach(::cancel)
+    }
+
+    /** Releases the worker; any in-flight proxy is cancelled (issue #109). */
+    fun close() {
+        if (closed) return
+        closed = true
+        cancelAll()
+        executor.shutdownNow()
     }
 
     /**
@@ -75,27 +143,60 @@ class ProxyStore(private val projectDir: File) {
         force: Boolean = false,
         onReady: () -> Unit,
     ) {
-        if (sourcePath.isBlank()) return
+        if (sourcePath.isBlank() || closed) return
+        val job = ProxyJob()
         synchronized(lock) {
+            if (closed) return
             if (known[sourcePath]?.isFile == true) return
             val started = if (force) requestedForced else requestedNormal
             // A normal probe does not block a later forced one; a forced probe
             // is final.
             if (sourcePath in started) return
             if (force) requestedForced += sourcePath else requestedNormal += sourcePath
+            jobs[sourcePath] = job
+            publishLocked(sourcePath, ProxyState.QUEUED)
         }
-        executor.execute {
-            val file = runCatching { prepare(File(sourcePath), durationMs, force) }
+        runCatching {
+            executor.execute {
+            if (closed || job.cancelled) {
+                synchronized(lock) {
+                    if (jobs[sourcePath] === job) jobs.remove(sourcePath)
+                    if (!closed) publishLocked(sourcePath, ProxyState.CANCELLED)
+                }
+                return@execute
+            }
+            synchronized(lock) { publishLocked(sourcePath, ProxyState.GENERATING) }
+            val file = runCatching { prepare(File(sourcePath), durationMs, force, job) }
                 .onFailure { Log.w(TAG, "proxy failed for ${File(sourcePath).name}: ${it.message}") }
                 .getOrNull()
+            val cancelled = job.cancelled || closed
             synchronized(lock) {
-                known[sourcePath] = file?.takeIf { it.isFile && it.length() > 0L }
+                val current = jobs[sourcePath] === job
+                if (current) jobs.remove(sourcePath)
+                if (cancelled) {
+                    if (current) publishLocked(sourcePath, ProxyState.CANCELLED)
+                } else if (file != null && file.isFile && file.length() > 0L) {
+                    known[sourcePath] = file
+                    publishLocked(sourcePath, ProxyState.READY)
+                } else {
+                    known[sourcePath] = null
+                    publishLocked(sourcePath, ProxyState.FAILED)
+                }
             }
-            if (file != null) main.post(onReady)
+            if (file != null && !cancelled) main.post(onReady)
+            }
+        }.onFailure {
+            synchronized(lock) {
+                if (jobs[sourcePath] === job) jobs.remove(sourcePath)
+                if (sourcePath in requestedNormal || sourcePath in requestedForced) {
+                    publishLocked(sourcePath, ProxyState.CANCELLED)
+                }
+            }
         }
     }
 
-    private fun prepare(source: File, durationMs: Long, force: Boolean): File? {
+    private fun prepare(source: File, durationMs: Long, force: Boolean, job: ProxyJob): File? {
+        if (job.cancelled || closed) return null
         if (!source.isFile || !source.canRead()) return null
         val size = source.length()
         if (size <= 0L) return null
@@ -104,8 +205,9 @@ class ProxyStore(private val projectDir: File) {
         if (target.isFile && target.length() > 0L) return target
 
         val probe = probe(source)
+        if (job.cancelled || closed) return null
         val effectiveDuration = if (durationMs > 0L) durationMs else probe.durationMs
-        if (!ProxyPolicy.needsProxy(effectiveDuration, probe.width, probe.height)) {
+        if (!ProxyPolicy.needsProxy(effectiveDuration, probe.width, probe.height, size)) {
             // A long project forces proxies, but only where one actually
             // shrinks the picture; a source already at or below 540p decodes
             // cheaply enough that transcoding it would only add latency.
@@ -137,14 +239,27 @@ class ProxyStore(private val projectDir: File) {
                 width = rawWidth,
                 height = rawHeight,
                 durationMs = effectiveDuration,
+                isCancelled = { job.cancelled || closed },
             )
         }.getOrElse {
             Log.w(TAG, "MediaCodec proxy failed for ${source.name}: ${it.message}")
             false
         }
+        if (job.cancelled || closed) {
+            temp.delete()
+            return null
+        }
         val ok = codecOk ||
-            ffmpegTranscode(source, temp, rawWidth, rawHeight, effectiveDuration, probe.rotation)
-        if (!ok || !temp.isFile || temp.length() <= 0L) {
+            ffmpegTranscode(
+                source,
+                temp,
+                rawWidth,
+                rawHeight,
+                effectiveDuration,
+                probe.rotation,
+                job,
+            )
+        if (!ok || job.cancelled || closed || !temp.isFile || temp.length() <= 0L) {
             temp.delete()
             return null
         }
@@ -164,7 +279,9 @@ class ProxyStore(private val projectDir: File) {
         height: Int,
         durationMs: Long,
         rotation: Int,
+        job: ProxyJob,
     ): Boolean {
+        if (job.cancelled || closed) return false
         val args = listOf(
             "-y",
             // Keep the rotation as metadata so this path matches MediaCodec.
@@ -178,9 +295,16 @@ class ProxyStore(private val projectDir: File) {
             "-movflags", "+faststart",
             target.absolutePath,
         )
-        val result = FfmpegEditor().run(args, durationMs.coerceAtLeast(1L)) { }
+        val editor = FfmpegEditor()
+        job.editor = editor
+        if (job.cancelled || closed) editor.cancel()
+        val result = try {
+            editor.run(args, durationMs.coerceAtLeast(1L)) { }
+        } finally {
+            job.editor = null
+        }
         if (!result.ok) Log.w(TAG, "ffmpeg proxy failed (rot=$rotation): ${result.error}")
-        return result.ok
+        return result.ok && !job.cancelled && !closed
     }
 
     private data class Probe(
@@ -259,6 +383,7 @@ internal object MediaCodecProxyTranscoder {
         width: Int,
         height: Int,
         durationMs: Long,
+        isCancelled: () -> Boolean = { false },
     ): Boolean {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
@@ -316,6 +441,7 @@ internal object MediaCodecProxyTranscoder {
             var encoderDone = false
             var idleLoops = 0
             while (!encoderDone && idleLoops < MAX_IDLE_LOOPS) {
+                if (isCancelled()) return false
                 var progressed = false
                 if (!inputDone) {
                     val index = dec.dequeueInputBuffer(TIMEOUT_US)
@@ -398,6 +524,7 @@ internal object MediaCodecProxyTranscoder {
                 idleLoops = if (progressed) 0 else idleLoops + 1
                 if (!progressed) Thread.sleep(1L)
             }
+            if (isCancelled()) return false
             if (!muxerStarted || trackIndex < 0) {
                 Log.w(TAG, "encoder produced no track for ${source.name}")
                 return false

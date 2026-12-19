@@ -87,6 +87,11 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         set(value) {
             if (field === value) return
             field = value
+            projectSetNs = System.nanoTime()
+            if (value?.id != lastLoggedProjectId) {
+                lastLoggedProjectId = value?.id
+                if (BuildConfig.DEBUG) Log.i("PerfBench", "preview_project_set id=${value?.id}")
+            }
             maps.clear()
             if (value != null) {
                 compositor?.setContentSize(value.width, value.height)
@@ -148,19 +153,32 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         compositor?.setPreviewTransform(previewZoom, previewPanX, previewPanY)
     }
 
+    /**
+     * Shared per-project proxy cache (issue #109). The editor owns it so the
+     * same state drives clip badges and cancellation; null disables proxies.
+     */
+    var proxyStore: ProxyStore? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            requestFrame()
+        }
+
     /** `projects/<id>`; a `proxy/` cache is kept inside it. Null disables proxies. */
     var proxyProjectDir: File? = null
         set(value) {
             if (field == value) return
             field = value
-            proxyStore = value?.let { ProxyStore(it) }
+            if (proxyStore == null) proxyStore = value?.let { ProxyStore(it) }
             requestFrame()
         }
 
     /** Reports whether any visible slot is currently decoding a proxy. */
     var onUsingProxy: ((Boolean) -> Unit)? = null
 
-    private var proxyStore: ProxyStore? = null
+    /** Wall time when the current project was handed to this view. */
+    private var projectSetNs: Long = 0L
+    private var lastLoggedProjectId: String? = null
     private val failedProxies = HashSet<String>()
     /** Sources whose proxy request was already logged once. */
     private val proxyRequested = HashSet<String>()
@@ -296,6 +314,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         fallbackTriggered = false
         forceDraw = true
         lastRenderedPositionMs = Long.MIN_VALUE
+        if (BuildConfig.DEBUG) Log.i("PerfBench", "preview_surface_ready after=${afterMs()}ms")
         if (!animating) {
             animating = true
             Choreographer.getInstance().postFrameCallback(frameCallback)
@@ -365,6 +384,9 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         animating = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
     }
+
+    private fun afterMs(): Long =
+        if (projectSetNs > 0L) (System.nanoTime() - projectSetNs) / 1_000_000L else -1L
 
     private fun resize(holder: SurfaceHolder) {
         val compositor = compositor ?: return
@@ -453,11 +475,14 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
 
     private fun renderFrame(compositor: GlCompositor, project: Project, nowNs: Long) {
         if (fallbackTriggered) return
+        val firstRender = lastRenderedPositionMs == Long.MIN_VALUE
+        val renderStarted = System.nanoTime()
         if (project !== mapProject) {
             maps.clear()
             mapProject = project
         }
         syncSlots(compositor, project)
+        val syncDone = System.nanoTime()
         if (fallbackTriggered) return
 
         val ms = positionMs.coerceAtLeast(0L)
@@ -522,6 +547,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             )
             if (gotMatrix) texMatrices[slot.trackId] = texMatrix.copyOf()
         }
+        val slotsDone = System.nanoTime()
         failedTracks.forEach { trackId ->
             val slot = slots[trackId] ?: return@forEach
             Log.w(TAG, "decoder failed at runtime for ${File(slot.sourcePath).name}: " +
@@ -574,12 +600,14 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
                 sizes[RenderPlanBuilder.clipSourceKey(clipId)] = SizePx(it.width, it.height)
             }
         }
+        val planStarted = System.nanoTime()
         val plan = RenderPlanBuilder.from(
             project = project,
             atMs = ms,
             sourceSizes = sizes,
             availableSources = textures.keys + clipTextures.keys,
         )
+        val planDone = System.nanoTime()
         val bindings = HashMap<String, DrawTexture>(sizes.size + 1)
         textures.forEach { (key, textureId) ->
             bindings[key] = DrawTexture(
@@ -599,6 +627,7 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         // geometry (issue #73).
         bindings[RenderPlanBuilder.BLACK_SOURCE] = DrawTexture(ensureBlackTexture(compositor))
         uploadPlanLuts(compositor, plan.effects)
+        val drawStarted = System.nanoTime()
         compositor.drawOps(
             ops = plan.composeAt(ms).filter { it.needsTexture },
             frameWidth = project.width,
@@ -607,10 +636,34 @@ class GlPreviewView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             timeMs = ms,
             effects = plan.effects,
         )
+        val drawDone = System.nanoTime()
         lastRenderedPositionMs = ms
         forceDraw = false
+        if (firstRender && BuildConfig.DEBUG) {
+            Log.i(
+                "PerfBench",
+                String.format(
+                    java.util.Locale.US,
+                    "preview_render_ms=%.1f sync_ms=%.1f slot_ms=%.1f plan_ms=%.1f gl_ms=%.1f slots=%d",
+                    (System.nanoTime() - renderStarted) / 1_000_000.0,
+                    (syncDone - renderStarted) / 1_000_000.0,
+                    (slotsDone - syncDone) / 1_000_000.0,
+                    (planDone - planStarted) / 1_000_000.0,
+                    (drawDone - drawStarted) / 1_000_000.0,
+                    slots.size + clipSlots.size,
+                ),
+            )
+        }
         if (first && BuildConfig.DEBUG) {
-            Log.i(TAG, "first frame at ${nowNs / 1_000_000L}ms, timeline=$ms")
+            val afterMs = if (projectSetNs > 0L) {
+                (System.nanoTime() - projectSetNs) / 1_000_000L
+            } else {
+                -1L
+            }
+            Log.i(
+                TAG,
+                "first frame at ${nowNs / 1_000_000L}ms, timeline=$ms, after=${afterMs}ms",
+            )
         }
         if (playing) countFrame(nowNs)
         checkAudioDrift(nowNs, project)

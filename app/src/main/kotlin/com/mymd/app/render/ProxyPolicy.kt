@@ -5,17 +5,21 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Pure rules for 540p preview proxies (issue #22, EDITOR-SPEC §1.3).
+ * Pure rules for 540p preview proxies (issue #22 / #109, EDITOR-SPEC §1.3).
  *
- * A source gets a proxy when it is longer than [LONG_SOURCE_MS], its picture
- * is above 1080p on either edge, or the project itself is long enough to need
- * one ([LONG_PROJECT_MS], issue #22b). The rules stay free of Android imports
- * so they run in `testDebugUnitTest`.
+ * A source clip gets a proxy when it is longer than [LONG_SOURCE_MS] (10 min),
+ * larger than [LONG_SOURCE_BYTES] (4 GB), or its picture is above 1080p on
+ * either edge. A long project ([LONG_PROJECT_MS], issue #22b) also previews
+ * through proxies when a source would shrink. The rules stay free of Android
+ * imports so they run in `testDebugUnitTest`.
  */
 object ProxyPolicy {
 
-    /** Sources longer than one minute are proxied for scrubbing. */
-    const val LONG_SOURCE_MS = 60_000L
+    /** Sources longer than ten minutes are proxied for scrubbing. */
+    const val LONG_SOURCE_MS = 10L * 60L * 1000L
+
+    /** Sources larger than 4 GB are proxied so preview never decodes them raw. */
+    const val LONG_SOURCE_BYTES = 4L * 1024L * 1024L * 1024L
 
     /**
      * A project at or above the editor's 20-minute warning threshold previews
@@ -49,9 +53,18 @@ object ProxyPolicy {
         return minOf(width, height) > PROXY_SHORT_EDGE
     }
 
-    /** True when [durationMs] or the [width]×[height] picture needs a proxy. */
-    fun needsProxy(durationMs: Long, width: Int, height: Int): Boolean {
+    /**
+     * True when [durationMs] (> 10 min), [sizeBytes] (> 4 GB) or the
+     * [width]×[height] picture (> 1080p) needs a proxy.
+     */
+    fun needsProxy(
+        durationMs: Long,
+        width: Int,
+        height: Int,
+        sizeBytes: Long = 0L,
+    ): Boolean {
         if (durationMs > LONG_SOURCE_MS) return true
+        if (sizeBytes > LONG_SOURCE_BYTES) return true
         if (width <= 0 || height <= 0) return false
         val longEdge = maxOf(width, height)
         val shortEdge = minOf(width, height)

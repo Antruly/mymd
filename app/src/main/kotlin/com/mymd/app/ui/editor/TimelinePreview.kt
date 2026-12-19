@@ -160,6 +160,8 @@ fun TimelinePreview(
     onFps: (Int) -> Unit = {},
     /** Missed display callbacks in the current play session (issue #22). */
     onDroppedFrames: (Long) -> Unit = {},
+    /** Shared 540p proxy store owned by the editor (issue #109). */
+    proxyStore: com.mymd.app.render.ProxyStore? = null,
     /** `projects/<id>` for the 540p proxy cache (issue #22). */
     proxyProjectDir: java.io.File? = null,
     /** `代理预览` auto: prefer a proxy when one exists. Export is unaffected. */
@@ -214,6 +216,7 @@ fun TimelinePreview(
     val latestOnDroppedFrames by rememberUpdatedState(onDroppedFrames)
     val latestOnUsingProxy by rememberUpdatedState(onUsingProxy)
     val latestOnSlowFrameRate by rememberUpdatedState(onSlowFrameRate)
+    val latestProxyStore by rememberUpdatedState(proxyStore)
     val latestProxyDir by rememberUpdatedState(proxyProjectDir)
     val latestProxyEnabled by rememberUpdatedState(proxyEnabled)
     val latestLutLoader by rememberUpdatedState(lutLoader)
@@ -623,6 +626,7 @@ fun TimelinePreview(
                             this.onUsingProxy = { value -> latestOnUsingProxy(value) }
                             this.onSlowFrameRate = { latestOnSlowFrameRate() }
                             this.proxyProjectDir = latestProxyDir
+                            this.proxyStore = latestProxyStore
                             this.proxyEnabled = latestProxyEnabled
                             this.lutLoader = { hash -> latestLutLoader?.invoke(hash) }
                             // The compositor publishes the letterboxed
@@ -655,6 +659,7 @@ fun TimelinePreview(
                         view.positionMs = playback.playheadMs
                         view.playing = playback.playing
                         view.proxyProjectDir = latestProxyDir
+                        view.proxyStore = latestProxyStore
                         view.proxyEnabled = latestProxyEnabled
                         view.previewZoom = zoomNow
                         view.previewPanX = panXNow

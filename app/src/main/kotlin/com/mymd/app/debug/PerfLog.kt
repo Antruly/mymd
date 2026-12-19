@@ -2,8 +2,12 @@ package com.mymd.app.debug
 
 import android.content.Context
 import android.os.Debug
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /** One local performance sample (issue #23b §4). Never uploaded. */
@@ -144,5 +148,77 @@ class PerfLog(
             Debug.getMemoryInfo(info)
             (info.totalPss / 1024.0).roundToInt()
         }.getOrDefault(memoryMb())
+    }
+}
+
+/**
+ * Measures the timeline scroll session's draw cadence without touching the
+ * production path (issue #109). Every time the timeline offset changes in
+ * [com.mymd.app.ui.editor.TimelineStrip]'s draw pass, the frame interval and
+ * draw duration are collected; once scroll has been idle for [idleMs] the
+ * p50/p95 are written to logcat under the `PerfBench` tag for the benchmark
+ * script to read. Never uploaded.
+ */
+class ScrollFrameMeter(
+    private val tag: String = "PerfBench",
+    private val idleMs: Long = 350L,
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val intervals = ArrayList<Double>()
+    private val draws = ArrayList<Double>()
+    private var lastOffset = Float.NaN
+    private var lastFrameNs = 0L
+    private val finish = Runnable { finishSession() }
+
+    fun onDraw(offsetSec: Float, drawNs: Long) {
+        val now = System.nanoTime()
+        val offsetChanged = lastOffset.isNaN() || offsetSec != lastOffset
+        if (!offsetChanged) return
+        if (!lastOffset.isNaN()) {
+            val dt = (now - lastFrameNs) / 1_000_000.0
+            if (dt > 0.0 && dt < 2_000.0) intervals.add(dt)
+        }
+        draws.add(drawNs / 1_000_000.0)
+        lastOffset = offsetSec
+        lastFrameNs = now
+        handler.removeCallbacks(finish)
+        handler.postDelayed(finish, idleMs)
+    }
+
+    private fun finishSession() {
+        if (intervals.size >= 2) {
+            val sorted = intervals.sorted()
+            val drawSorted = draws.sorted()
+            Log.i(
+                tag,
+                String.format(
+                    Locale.US,
+                    "scroll frames=%d p50_ms=%.1f p95_ms=%.1f draw_p50_ms=%.1f draw_p95_ms=%.1f",
+                    sorted.size,
+                    percentile(sorted, 0.50),
+                    percentile(sorted, 0.95),
+                    percentile(drawSorted, 0.50),
+                    percentile(drawSorted, 0.95),
+                ),
+            )
+        }
+        intervals.clear()
+        draws.clear()
+        lastOffset = Float.NaN
+        lastFrameNs = 0L
+    }
+
+    /** Stops the pending idle callback when the strip leaves composition. */
+    fun cancel() {
+        handler.removeCallbacks(finish)
+        intervals.clear()
+        draws.clear()
+        lastOffset = Float.NaN
+        lastFrameNs = 0L
+    }
+
+    private fun percentile(sorted: List<Double>, fraction: Double): Double {
+        if (sorted.isEmpty()) return 0.0
+        return sorted[((sorted.size - 1) * fraction).toInt().coerceIn(0, sorted.size - 1)]
     }
 }

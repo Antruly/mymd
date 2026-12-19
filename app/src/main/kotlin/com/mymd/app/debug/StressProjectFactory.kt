@@ -10,9 +10,11 @@ import com.mymd.app.model.Transform
 import java.util.UUID
 
 /**
- * Builds the 30-minute editor stress fixture from one source video (issue
- * #22b): 60 back-to-back copies on V1 plus a text clip every 2 minutes and a
- * sticker every 3 minutes, so the strip holds ~85 clips across three tracks.
+ * Builds the 30-minute editor stress fixture from one source video (issues
+ * #22b / #109): 60 back-to-back copies on V1, 20 PiP clips on V2, a text clip
+ * every 2 minutes and a sticker every 3 minutes — 105 clips across four
+ * layers. The first text, sticker and PiP clips overlap around 13 s so the
+ * benchmark can measure a four-layer preview frame rate.
  *
  * Kept free of Android media APIs so `scripts/make_stress_project.sh` and the
  * `生成长片压测工程` debug action can produce exactly the same JSON shape.
@@ -25,21 +27,31 @@ object StressProjectFactory {
     /** Back-to-back copies of the source clip on V1. */
     const val VIDEO_COPIES = 60
 
-    /** Text overlay spacing and length. */
-    const val TEXT_EVERY_MS = 2 * 60 * 1000L
-    const val TEXT_LENGTH_MS = 4_000L
+    /** PiP clips: one every 90 s, 20 s long starting 10 s into each cycle. */
+    const val PIP_EVERY_MS = 90_000L
+    const val PIP_START_OFFSET_MS = 10_000L
+    const val PIP_LENGTH_MS = 20_000L
 
-    /** Sticker spacing and length. */
+    /** Text overlay spacing, offset and length (overlaps PiP from 12–22 s). */
+    const val TEXT_EVERY_MS = 2 * 60 * 1000L
+    const val TEXT_START_OFFSET_MS = 12_000L
+    const val TEXT_LENGTH_MS = 10_000L
+
+    /** Sticker spacing, offset and length (all four layers overlap 13–22 s). */
     const val STICKER_EVERY_MS = 3 * 60 * 1000L
-    const val STICKER_LENGTH_MS = 3_000L
+    const val STICKER_START_OFFSET_MS = 13_000L
+    const val STICKER_LENGTH_MS = 10_000L
+
+    /** Playhead where all four preview layers are visible. */
+    const val FOUR_LAYER_PLAYHEAD_MS = 13_000L
 
     /** One built-in id, so the fixture needs no imported sticker file. */
     const val STICKER_ASSET = "builtin:star"
 
     /**
      * Builds the project in memory. [sourceDurationMs] is the full source
-     * length; each video clip plays all of it. For a 30 s source the timeline
-     * is 60 × 30 s = 30 min.
+     * length; each V1/PiP clip plays all of it (capped to the timing window).
+     * For a 30 s source the timeline is 60 × 30 s = 30 min and holds 105 clips.
      */
     fun build(
         sourcePath: String,
@@ -60,6 +72,19 @@ object StressProjectFactory {
                 timelineStartMs = index * duration,
             )
         }
+        val pipLength = PIP_LENGTH_MS.coerceAtMost(duration)
+        val pip = (0L until totalMs step PIP_EVERY_MS).mapIndexed { index, start ->
+            Clip(
+                id = "pi${index + 1}",
+                sourcePath = sourcePath,
+                sourceDurationMs = duration,
+                inMs = 0L,
+                outMs = pipLength,
+                timelineStartMs = (start + PIP_START_OFFSET_MS)
+                    .coerceAtMost((totalMs - pipLength).coerceAtLeast(0L)),
+                transform = Transform(scale = 0.35f, x = 0.28f, y = 0.24f),
+            )
+        }
         val text = (0L until totalMs step TEXT_EVERY_MS).mapIndexed { index, start ->
             Clip(
                 id = "tx${index + 1}",
@@ -67,7 +92,8 @@ object StressProjectFactory {
                 sourceDurationMs = 0L,
                 inMs = 0L,
                 outMs = TEXT_LENGTH_MS,
-                timelineStartMs = (start + 2_000L).coerceAtMost(totalMs - TEXT_LENGTH_MS),
+                timelineStartMs = (start + TEXT_START_OFFSET_MS)
+                    .coerceAtMost((totalMs - TEXT_LENGTH_MS).coerceAtLeast(0L)),
                 text = TextOverlay(
                     text = "压测文字 ${index + 1}",
                     sizePx = 56,
@@ -87,7 +113,8 @@ object StressProjectFactory {
                 sourceDurationMs = 0L,
                 inMs = 0L,
                 outMs = STICKER_LENGTH_MS,
-                timelineStartMs = (start + 1_000L).coerceAtMost(totalMs - STICKER_LENGTH_MS),
+                timelineStartMs = (start + STICKER_START_OFFSET_MS)
+                    .coerceAtMost((totalMs - STICKER_LENGTH_MS).coerceAtLeast(0L)),
                 stickerAsset = STICKER_ASSET,
                 transform = Transform(scale = 0.35f, x = 0.30f, y = -0.30f),
             )
@@ -100,7 +127,15 @@ object StressProjectFactory {
             width = 1080,
             height = 1920,
             fps = 30,
+            // PiP track first (topmost); the base V1 track must stay the last
+            // VIDEO track so `videoTrack()` still resolves to V1.
             tracks = listOf(
+                Track(
+                    id = "t0",
+                    kind = TrackKind.VIDEO,
+                    clips = pip,
+                    name = "画中画 1",
+                ),
                 Track(
                     id = "t1",
                     kind = TrackKind.VIDEO,
@@ -120,6 +155,7 @@ object StressProjectFactory {
                     name = "贴纸 1",
                 ),
             ),
+            playheadMs = if (totalMs > FOUR_LAYER_PLAYHEAD_MS) FOUR_LAYER_PLAYHEAD_MS else 0L,
         )
     }
 

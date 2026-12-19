@@ -7,6 +7,7 @@ import android.Manifest
 import android.os.Build
 import android.os.StatFs
 import android.provider.Settings
+import android.util.Log
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaCodecList
@@ -138,6 +139,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -337,6 +339,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import com.mymd.app.render.ProxyInfo
+import com.mymd.app.render.ProxyState
+import com.mymd.app.render.ProxyStore
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import java.io.File
@@ -427,6 +433,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var project by remember { mutableStateOf<Project?>(null) }
+    // Benchmark timestamps for `PerfBench load_ms` (issue #109); read by the
+    // perf script, never shown in the UI.
+    val loadBenchStartNs = remember { longArrayOf(0L) }
+    val loadBenchStoreMs = remember { doubleArrayOf(0.0) }
     // Staged unsaved version found on open; the user chooses 恢复上次编辑 (#107).
     var pendingRecovery by remember { mutableStateOf<Project?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -560,6 +570,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     var speedCurveLive by remember { mutableStateOf("1.0x") }
 
     suspend fun loadProject() {
+        val benchStarted = System.nanoTime()
         loading = true
         beatAnalyses = emptyMap()
         beatTransitionKind = null
@@ -577,6 +588,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             withContext(Dispatchers.IO) { store.loadWithRecovery(projectId) }
         }
         project = loaded?.project
+        loadBenchStoreMs[0] = (System.nanoTime() - benchStarted) / 1_000_000.0
         loading = false
         if (loaded != null) {
             history.reset(loaded.project)
@@ -632,7 +644,31 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         }
     }
 
-    LaunchedEffect(projectId) { loadProject() }
+    LaunchedEffect(projectId) {
+        loadBenchStartNs[0] = System.nanoTime()
+        loadProject()
+    }
+
+    // Once the project and its first UI frame are on screen, log the load
+    // timing for the 30-minute benchmark script (issue #109).
+    LaunchedEffect(loading, project?.id) {
+        val loaded = project
+        if (loading || loaded == null || loadBenchStartNs[0] <= 0L) return@LaunchedEffect
+        withFrameNanos { }
+        val totalMs = (System.nanoTime() - loadBenchStartNs[0]) / 1_000_000.0
+        Log.i(
+            "PerfBench",
+            String.format(
+                Locale.US,
+                "load_ms=%.1f store_ms=%.1f project=%s clips=%d",
+                totalMs,
+                loadBenchStoreMs[0],
+                loaded.id,
+                loaded.tracks.sumOf { it.clips.size },
+            ),
+        )
+        loadBenchStartNs[0] = 0L
+    }
 
     // Referenced sources can disappear between sessions (moved, or the SAF
     // copy was cleaned). Re-check off the main thread whenever the set of
@@ -1786,6 +1822,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
     }
 
     val current = project
+    // One shared proxy store per project (issue #109): the preview requests
+    // proxies through it, the strip badges clips from its state flow, and the
+    // export sheet / screen dispose can cancel background generation.
+    val proxyStore = remember(current?.id) {
+        current?.let { ProxyStore(store.projectDir(it.id)) }
+    }
+    DisposableEffect(proxyStore) { onDispose { proxyStore?.close() } }
+    val emptyProxyStates = remember { MutableStateFlow<Map<String, ProxyInfo>>(emptyMap()) }
+    val proxyStates by (proxyStore?.states ?: emptyProxyStates).collectAsState()
     // Selection-derived values shared by the contextual tool row and the
     // secondary panel host (issue #68).
     val selectedClip = current?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == selectedClipId }
@@ -2405,7 +2450,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 },
                 onFps = { previewFps = it },
                 onDroppedFrames = { previewDroppedFrames = it },
-                proxyProjectDir = store.projectDir(current.id),
+                proxyStore = proxyStore,
                 proxyEnabled = current.proxyPreview,
                 lutLoader = lutStore::loadCube,
                 onUsingProxy = { proxyActive = it },
@@ -2687,6 +2732,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 },
                 thumbnailLoader = { path, atMs -> extractFrame(path, atMs) },
                 filmstrip = filmstrip,
+                proxyStates = proxyStates,
                 maxBandHeight = bandHeight,
                 optionsLeading = optionsLeading,
                 onTransitionTap = { clip -> transitionSheetFor = clip.id },
@@ -4045,7 +4091,12 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             mixerRms = mixerRms,
             onDismiss = { exportSheet = false },
             onStart = { settings, cover -> startExport(settings, cover = cover) },
+            proxyActiveCount = proxyStates.values.count {
+                it.state == ProxyState.QUEUED || it.state == ProxyState.GENERATING
+            },
+            onCancelProxies = { proxyStore?.cancelAll() },
             onProxyPreviewChange = { enabled ->
+                if (!enabled) proxyStore?.cancelAll()
                 updateProject { it.copy(proxyPreview = enabled) }
             },
         )
@@ -9185,6 +9236,8 @@ private fun ExportSheet(
     mixerRms: Map<String, Float> = emptyMap(),
     onDismiss: () -> Unit,
     onStart: (ExportSettings, CoverSelection) -> Unit,
+    proxyActiveCount: Int = 0,
+    onCancelProxies: () -> Unit = {},
     onProxyPreviewChange: (Boolean) -> Unit = {},
 ) {
     var settings by remember(project.id) { mutableStateOf(initial.normalized()) }
@@ -9369,6 +9422,23 @@ private fun ExportSheet(
                     onProxyPreviewChange(it)
                 },
             )
+            if (proxyActiveCount > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "正在后台生成 $proxyActiveCount 个 540p 代理 · 仅预览，导出始终用原片",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Muted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onCancelProxies) {
+                        Text("取消生成", color = Palette.Accent)
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = settings.name,

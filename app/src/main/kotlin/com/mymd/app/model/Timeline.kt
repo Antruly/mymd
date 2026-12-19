@@ -102,6 +102,60 @@ data class ChromaKey(
 }
 
 /**
+ * 美颜 settings of one visual clip (issue #103): 磨皮 / 美白 / 红润.
+ *
+ * All three are 0–100 slider values. There is no face-detection model in the
+ * app, so the GL shader applies the settings to the whole picture (global
+ * beauty) — the panel subtitle says so. The offline shader is a local
+ * edge-preserving smoothing approximation plus tone/colour lifts; preview and
+ * GL export run the exact same implementation via the plan's resolved values.
+ * A clip with a non-null [Beauty] has 美颜 enabled; the panel turns it off by
+ * clearing the field (the 关 preset).
+ */
+data class Beauty(
+    val smooth: Int = DEFAULT_SMOOTH,
+    val whiten: Int = DEFAULT_WHITEN,
+    val rosy: Int = DEFAULT_ROSY,
+) {
+    /** True when every slider is at zero, so the shader pass can be skipped. */
+    val isNeutral: Boolean
+        get() = smooth == 0 && whiten == 0 && rosy == 0
+
+    /** Clamps every slider to the panel's 0–100 range. */
+    fun normalized(): Beauty = Beauty(
+        smooth = smooth.coerceIn(MIN_VALUE, MAX_VALUE),
+        whiten = whiten.coerceIn(MIN_VALUE, MAX_VALUE),
+        rosy = rosy.coerceIn(MIN_VALUE, MAX_VALUE),
+    )
+
+    companion object {
+        const val MIN_VALUE = 0
+        const val MAX_VALUE = 100
+        const val DEFAULT_SMOOTH = 0
+        const val DEFAULT_WHITEN = 0
+        const val DEFAULT_ROSY = 0
+        val RANGE = MIN_VALUE.toFloat()..MAX_VALUE.toFloat()
+    }
+}
+
+/** The four 美颜 presets (issue #103): 关 / 低 / 中 / 高. */
+enum class BeautyPreset(val label: String, val levels: Beauty) {
+    OFF("关", Beauty(0, 0, 0)),
+    LOW("低", Beauty(25, 25, 20)),
+    MEDIUM("中", Beauty(50, 50, 40)),
+    HIGH("高", Beauty(80, 80, 65)),
+    ;
+
+    companion object {
+        /** Nearest preset whose values equal [beauty], or null for a custom mix. */
+        fun match(beauty: Beauty?): BeautyPreset? {
+            val current = (beauty ?: Beauty()).normalized()
+            return entries.firstOrNull { it.levels == current }
+        }
+    }
+}
+
+/**
  * 画布背景 (issue #102): what fills the part of the project frame a
  * letterboxed source leaves empty. Shown only when the current material's
  * aspect ratio differs from the project frame's. [BLUR] samples the current
@@ -429,6 +483,8 @@ data class Clip(
     val strength: Float = 1f,
     /** 色度抠图 of a video / PIP clip (issue #101); null keeps the picture. */
     val chromaKey: ChromaKey? = null,
+    /** 美颜 of a visual clip (issue #103); null keeps the picture unchanged. */
+    val beauty: Beauty? = null,
 )
 
 /** One animation key (spec §8): value of [property] at [atMs] into the clip. */
@@ -1728,6 +1784,13 @@ object TimelineJson {
                 put("spill", chroma.spill)
             })
         }
+        clip.beauty?.normalized()?.takeIf { !it.isNeutral }?.let { beauty ->
+            put("beauty", JSONObject().apply {
+                put("smooth", beauty.smooth)
+                put("whiten", beauty.whiten)
+                put("rosy", beauty.rosy)
+            })
+        }
         if (clip.blend != BlendMode.NORMAL) put("blend", clip.blend.name)
         clip.mask?.takeIf { it.isActive }?.normalized()?.let { mask ->
             put("mask", JSONObject().apply {
@@ -1867,6 +1930,13 @@ object TimelineJson {
                     shadow = chroma.optInt("shadow", ChromaKey.DEFAULT_SHADOW),
                     spill = chroma.optInt("spill", ChromaKey.DEFAULT_SPILL),
                 ).normalized()
+            },
+            beauty = json.optJSONObject("beauty")?.let { beauty ->
+                Beauty(
+                    smooth = beauty.optInt("smooth", Beauty.DEFAULT_SMOOTH),
+                    whiten = beauty.optInt("whiten", Beauty.DEFAULT_WHITEN),
+                    rosy = beauty.optInt("rosy", Beauty.DEFAULT_ROSY),
+                ).normalized().takeIf { !it.isNeutral }
             },
             blend = BlendMode.from(json.optString("blend")),
             mask = json.optJSONObject("mask")?.let { mask ->

@@ -81,6 +81,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.EmojiEmotions
+import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Speed
@@ -199,6 +200,8 @@ import com.mymd.app.edit.estimateBytes
 import com.mymd.app.edit.normalized
 import com.mymd.app.edit.targetSize
 import com.mymd.app.edit.upscaleWarning
+import com.mymd.app.model.Beauty
+import com.mymd.app.model.BeautyPreset
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.CanvasBackground
 import com.mymd.app.model.CanvasBackgroundMode
@@ -353,6 +356,8 @@ internal enum class EditorPanelKind(val title: String) {
     FILTER("滤镜"),
     /** 色度抠图 of a video / PIP clip (issue #101). */
     CHROMA("抠图"),
+    /** 美颜 of a visual clip (issue #103). */
+    BEAUTY("美颜"),
 }
 
 /** The pages of the 文字 / 贴纸 panel (issue #68; 花字 in issue #97). */
@@ -1438,6 +1443,16 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             }
             return
         }
+        if (actual.encoder != ExportEncoder.GL &&
+            current.tracks.any { track ->
+                track.clips.any { it.beauty?.normalized()?.isNeutral == false }
+            }
+        ) {
+            scope.launch {
+                snackbarHostState.showSnackbar("美颜仅支持 GL 导出，兼容（ffmpeg）不做近似")
+            }
+            return
+        }
         if (!hasSpaceForExport(actual)) return
         exportSheet = false
         saveExportPrefs(context, actual)
@@ -1641,6 +1656,10 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             clip.sourcePath.substringAfterLast('.', "").lowercase(Locale.US) !in
             CHROMA_IMAGE_EXTENSIONS
 
+    /** 美颜 applies to visual clips on a VIDEO track; audio/text/sticker skip. */
+    fun beautyEligible(clip: Clip?, kind: TrackKind?): Boolean =
+        clip != null && kind == TrackKind.VIDEO && clip.sourcePath.isNotBlank()
+
     /** Opens one secondary panel; never stacks two panels. */
     fun openPanel(kind: EditorPanelKind, tab: TextPanelTab? = null) {
         playback.pause()
@@ -1703,6 +1722,15 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         if (editBaseline == null) editBaseline = base
         val value = key?.normalized()
         project = base.updateClip(clip.id) { it.copy(chromaKey = value) }
+        refreshPlayback()
+    }
+
+    /** Live 美颜 edit while sliders are dragged (issue #103). */
+    fun setClipBeautyLive(clip: Clip, beauty: Beauty?) {
+        val base = project ?: return
+        if (editBaseline == null) editBaseline = base
+        val value = beauty?.normalized()?.takeIf { !it.isNeutral }
+        project = base.updateClip(clip.id) { it.copy(beauty = value) }
         refreshPlayback()
     }
 
@@ -1982,6 +2010,9 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         when (panelKind) {
             EditorPanelKind.CHROMA -> if (!chromaEligible(selectedClip, selectedClipKind)) {
                 chromaPicking = false
+                panelKind = null
+            }
+            EditorPanelKind.BEAUTY -> if (!beautyEligible(selectedClip, selectedClipKind)) {
                 panelKind = null
             }
             EditorPanelKind.TEXT -> if (selectedClipKind != TrackKind.TEXT) {
@@ -2564,19 +2595,31 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 val canRedo = remember(historyVersion) { history.canRedo }
                 val clip = selectedClip
                 val kind = selectedClipKind
-                val chromaExtra = if (chromaEligible(clip, kind)) {
-                    ExtraToolSlot(
-                        label = "抠图",
-                        icon = Icons.Outlined.Colorize,
-                        active = panelKind == EditorPanelKind.CHROMA,
-                        onClick = { openPanel(EditorPanelKind.CHROMA) },
-                    )
-                } else {
-                    null
-                }
+                val extras = listOfNotNull(
+                    if (beautyEligible(clip, kind)) {
+                        ExtraToolSlot(
+                            label = "美颜",
+                            icon = Icons.Outlined.Face,
+                            active = panelKind == EditorPanelKind.BEAUTY,
+                            onClick = { openPanel(EditorPanelKind.BEAUTY) },
+                        )
+                    } else {
+                        null
+                    },
+                    if (chromaEligible(clip, kind)) {
+                        ExtraToolSlot(
+                            label = "抠图",
+                            icon = Icons.Outlined.Colorize,
+                            active = panelKind == EditorPanelKind.CHROMA,
+                            onClick = { openPanel(EditorPanelKind.CHROMA) },
+                        )
+                    } else {
+                        null
+                    },
+                )
                 ContextualToolRow(
                     tools = EditorToolRows.toolsFor(kind),
-                    extra = chromaExtra,
+                    extras = extras,
                     enabled = { tool ->
                         when (tool) {
                             EditorTool.UNDO -> canUndo
@@ -2795,6 +2838,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                     EditorPanelKind.EFFECT -> "叠加在画面上的动态特效"
                     EditorPanelKind.FILTER -> "调色滤镜与导入 LUT"
                     EditorPanelKind.CHROMA -> "色度抠图 · 仅视频 / 画中画层"
+                    EditorPanelKind.BEAUTY -> "磨皮 · 美白 · 红润 · 无人脸检测，全局应用"
                 },
                 fraction = panelFraction,
                 onFractionChange = { panelFraction = it },
@@ -3079,6 +3123,28 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                                         p.updateClip(target.id) { it.copy(chromaKey = null) }
                                     }
                                 },
+                            )
+                        }
+                    }
+
+                    EditorPanelKind.BEAUTY -> {
+                        val target = clip?.takeIf { beautyEligible(it, selectedClipKind) }
+                        if (target == null) {
+                            PanelHint("美颜仅支持视频 / 图片片段")
+                        } else {
+                            BeautyPanel(
+                                beauty = target.beauty,
+                                onLiveChange = { next -> setClipBeautyLive(target, next) },
+                                onPickPreset = { preset ->
+                                    val next = preset?.levels
+                                        ?.normalized()
+                                        ?.takeIf { !it.isNeutral }
+                                    commitEdit { p ->
+                                        p.updateClip(target.id) { it.copy(beauty = next) }
+                                    }
+                                },
+                                onEditStart = { beginEdit() },
+                                onEditEnd = { finishEdit() },
                             )
                         }
                     }
@@ -3878,7 +3944,7 @@ private fun ContextualToolRow(
     enabled: (EditorTool) -> Boolean,
     active: (EditorTool) -> Boolean,
     onTool: (EditorTool) -> Unit,
-    extra: ExtraToolSlot? = null,
+    extras: List<ExtraToolSlot> = emptyList(),
 ) {
     // Fills the 56 dp bottom bar. Portrait gives every slot an equal share;
     // the landscape rail is narrower than its column, so the row turns into a
@@ -3901,7 +3967,7 @@ private fun ContextualToolRow(
                         compact = true,
                     )
                 }
-                if (extra != null) {
+                extras.forEach { extra ->
                     ToolRailAction(
                         icon = extra.icon,
                         label = extra.label,
@@ -3928,7 +3994,7 @@ private fun ContextualToolRow(
                         modifier = Modifier.weight(1f),
                     )
                 }
-                if (extra != null) {
+                extras.forEach { extra ->
                     ExtraToolRowSlot(
                         label = extra.label,
                         icon = extra.icon,
@@ -7726,6 +7792,82 @@ private fun ChromaKeyPanel(
                 color = Palette.Muted,
             )
         }
+    }
+}
+
+/**
+ * 美颜 panel (issue #103): 磨皮 / 美白 / 红润 sliders (0–100) and the four
+ * 关/低/中/高 presets. There is no face-detection model in the app, so the
+ * shader applies the values globally; the note says so and states the offline
+ * approximation. Preview and GL export share the same shader pass.
+ */
+@Composable
+private fun BeautyPanel(
+    beauty: Beauty?,
+    onLiveChange: (Beauty) -> Unit,
+    onPickPreset: (BeautyPreset?) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+) {
+    val current = (beauty ?: Beauty()).normalized()
+    val matched = BeautyPreset.match(beauty)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "未内置人脸检测模型，美颜参数全局作用于整个画面；磨皮为本地边缘保留近似（离线，无模型/网络素材）。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BeautyPreset.entries.forEach { preset ->
+                TimeChip(
+                    label = preset.label,
+                    active = matched == preset,
+                    onClick = { onPickPreset(preset) },
+                )
+            }
+            Text(
+                text = if (beauty?.isNeutral == false) "已开启" else "未开启",
+                style = MaterialTheme.typography.labelSmall,
+                color = Palette.Muted,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+        }
+        PanelSlider(
+            label = "磨皮",
+            valueText = current.smooth.toString(),
+            value = current.smooth.toFloat(),
+            range = Beauty.RANGE,
+            onValueChange = { onLiveChange(current.copy(smooth = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "美白",
+            valueText = current.whiten.toString(),
+            value = current.whiten.toFloat(),
+            range = Beauty.RANGE,
+            onValueChange = { onLiveChange(current.copy(whiten = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        PanelSlider(
+            label = "红润",
+            valueText = current.rosy.toString(),
+            value = current.rosy.toFloat(),
+            range = Beauty.RANGE,
+            onValueChange = { onLiveChange(current.copy(rosy = it.roundToInt())) },
+            onEditStart = onEditStart,
+            onEditEnd = onEditEnd,
+        )
+        Text(
+            text = if (beauty?.isNeutral == false) "已应用美颜 · 预览与导出同一着色器" else "当前无美颜 · 选择预设或拖动滑块开启",
+            style = MaterialTheme.typography.labelSmall,
+            color = Palette.Muted,
+        )
     }
 }
 

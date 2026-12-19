@@ -605,7 +605,7 @@ class GlExporter(
                 // (转场/调节/混合/蒙版) cannot be reproduced by ffmpeg, so name
                 // the real reason instead of a generic failure (issues #71/#100).
                 val message = if (project.usesGlOnlyEffects()) {
-                    "该设备的 GL 导出失败；转场、调节、混合、蒙版、抠图与花字只支持 GL 导出"
+                    "该设备的 GL 导出失败；转场、调节、混合、蒙版、抠图、美颜与花字只支持 GL 导出"
                 } else {
                     fallback.error ?: failureMessage(t)
                 }
@@ -836,8 +836,9 @@ class GlExporter(
     /**
      * Whether the compatibility pipeline can stand in for the GL pass.
      *
-     * The ffmpeg graph has no 调节, 混合, 蒙版, 色度抠图 or 画布背景 stages
-     * (issues #71, #101 and #102), so a project that uses any of them must not
+     * The ffmpeg graph has no 调节, 混合, 蒙版, 色度抠图, 美颜 or 画布背景
+     * stages (issues #71, #101, #102 and #103), so a project that uses any of
+     * them must not
      * silently export without the effect: those exports fail with a clear
      * message instead of producing a file that disagrees with the preview.
      * Everything else may fall back.
@@ -854,6 +855,7 @@ class GlExporter(
                         clip.transitionIn != null ||
                             clip.blend != BlendMode.NORMAL || clip.mask != null ||
                             clip.chromaKey?.normalized()?.isActive == true ||
+                            clip.beauty?.normalized()?.isNeutral == false ||
                             TextPresets.normalize(clip.text?.presetId ?: "") != TextPresets.NONE
                     }
             }

@@ -1,5 +1,7 @@
 package com.mymd.app.render
 
+import com.mymd.app.model.Beauty
+import com.mymd.app.model.BeautyPreset
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.CanvasBackground
 import com.mymd.app.model.CanvasBackgroundMode
@@ -466,6 +468,67 @@ class RenderPlanTest {
                 assertTrue(frame.clipRight in 0f..1f && frame.clipBottom in 0f..1f)
             }
         }
+    }
+
+
+    // ---- 美颜 (issue #103) --------------------------------------------------
+
+    @Test
+    fun beautyClampsAndPresetsMatch() {
+        val raw = Beauty(smooth = 140, whiten = -3, rosy = 55)
+        assertEquals(Beauty(100, 0, 55), raw.normalized())
+        assertTrue(Beauty(0, 0, 0).isNeutral)
+        assertEquals(
+            listOf("关", "低", "中", "高"),
+            BeautyPreset.entries.map { it.label },
+        )
+        BeautyPreset.entries.forEach { preset ->
+            assertEquals(preset, BeautyPreset.match(preset.levels))
+        }
+        assertNull(BeautyPreset.match(Beauty(12, 34, 56)))
+        assertEquals(BeautyPreset.OFF, BeautyPreset.match(null))
+    }
+
+    @Test
+    fun beautyRoundTripsThroughProjectJson() {
+        val beauty = Beauty(smooth = 50, whiten = 40, rosy = 30)
+        val original = project(
+            videoTrack("v", clip("a").copy(beauty = beauty)),
+        )
+        val restored = TimelineJson.decode(TimelineJson.encode(original))!!
+            .tracks.single().clips.single()
+        assertEquals(beauty, restored.beauty)
+        val plain = TimelineJson.encode(project(videoTrack("v", clip("b"))))
+        assertFalse(plain.contains("\"beauty\""))
+        assertNull(TimelineJson.decode(plain)!!.tracks.single().clips.single().beauty)
+    }
+
+    @Test
+    fun planDeliversBeautyToVisualLayersOnlyAndDropsNeutral() {
+        val project = project(
+            videoTrack("v", clip("a").copy(beauty = Beauty(80, 80, 65))),
+            videoTrack("b", clip("b").copy(beauty = Beauty(0, 0, 0))),
+            Track(
+                id = "photo",
+                kind = TrackKind.VIDEO,
+                clips = listOf(
+                    clip("photo").copy(
+                        sourcePath = "/media/p.png",
+                        beauty = Beauty(25, 25, 20),
+                    ),
+                ),
+            ),
+            textTrack("t", clip("t1", text = TextOverlay("标题")).copy(
+                beauty = Beauty(50, 50, 40),
+            )),
+        )
+        val ops = RenderPlanBuilder.from(project, atMs = 500L).composeAt(500L)
+        val byId = ops.associateBy { it.clipId }
+        assertEquals(Beauty(80, 80, 65), byId.getValue("a").beauty)
+        assertEquals(Beauty(25, 25, 20), byId.getValue("photo").beauty)
+        assertNull(byId.getValue("b").beauty)
+        // Text/sticker layers never carry 美颜 even if a stale field is set.
+        assertNull(byId.getValue("t1").beauty)
     }
 
 }

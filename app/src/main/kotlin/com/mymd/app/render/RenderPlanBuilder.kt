@@ -1,6 +1,7 @@
 package com.mymd.app.render
 
 import com.mymd.app.model.CanvasBackgroundMode
+import com.mymd.app.model.Beauty
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
@@ -341,6 +342,16 @@ object RenderPlanBuilder {
         } else {
             null
         }
+        // 美颜 (issue #103) is a visual-clip feature; the shader applies it
+        // globally (no face-detection model), and the plan only passes the
+        // clamped 0–100 values when at least one slider is non-zero.
+        val beauty = if (kind == LayerKind.VIDEO || kind == LayerKind.IMAGE ||
+            kind == LayerKind.PIP
+        ) {
+            clip.beauty?.normalized()?.takeIf { !it.isNeutral }
+        } else {
+            null
+        }
         return Layer(
             kind = kind,
             trackIndex = trackIndex,
@@ -365,6 +376,7 @@ object RenderPlanBuilder {
             speed = clip.speed,
             speedCurve = clip.speedCurve,
             chromaKey = chroma,
+            beauty = beauty,
         )
     }
 

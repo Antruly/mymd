@@ -2,6 +2,7 @@ package com.mymd.app.render
 
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.CanvasBackgroundMode
+import com.mymd.app.model.Beauty
 import com.mymd.app.model.ChromaKey
 import com.mymd.app.model.ColorAdjust
 import com.mymd.app.model.EffectSpec
@@ -337,6 +338,8 @@ data class Layer(
     val transition: TransitionOp? = null,
     /** 色度抠图 of a video / PIP layer (issue #101); null draws unchanged. */
     val chromaKey: ChromaKey? = null,
+    /** 美颜 of a visual layer (issue #103); null draws unchanged. */
+    val beauty: Beauty? = null,
 ) {
     /**
      * Playback rate at [timeMs] (issue #70). Preview and export both call
@@ -379,6 +382,7 @@ data class Layer(
         clipDurationMs = clipDurationMs,
         transition = transition,
         chromaKey = chromaKey,
+        beauty = beauty,
     )
 }
 
@@ -413,6 +417,8 @@ data class DrawOp(
     val transition: TransitionOp? = null,
     /** 色度抠图 of a video / PIP layer (issue #101); null draws unchanged. */
     val chromaKey: ChromaKey? = null,
+    /** 美颜 of a visual layer (issue #103); null draws unchanged. */
+    val beauty: Beauty? = null,
 ) {
 
     /**

@@ -17,6 +17,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import com.mymd.app.BuildConfig
+import com.mymd.app.model.Beauty
 import com.mymd.app.model.BlendMode
 import com.mymd.app.model.CanvasBackgroundMode
 import com.mymd.app.model.ChromaKey
@@ -76,6 +77,8 @@ data class GlLayer(
     val transitionProgress: Float = 0f,
     /** 色度抠图 parameters for this layer (issue #101); null keeps it opaque. */
     val chromaKey: ChromaKey? = null,
+    /** 美颜 parameters for this layer (issue #103); null draws unchanged. */
+    val beauty: Beauty? = null,
     /**
      * 画布背景 (issue #102): when non-null this layer is the project's canvas
      * background and is drawn by the background programs instead of the layer
@@ -116,6 +119,7 @@ data class GlLayer(
                 transitionMode = op.transition?.shaderId ?: -1,
                 transitionProgress = op.transition?.progress ?: 0f,
                 chromaKey = op.chromaKey,
+                beauty = op.beauty,
             )
         }
 
@@ -270,6 +274,9 @@ class GlCompositor(
     private var chromaStrengthLocation = -1
     private var chromaShadowLocation = -1
     private var chromaSpillLocation = -1
+    private var beautySmoothLocation = -1
+    private var beautyWhitenLocation = -1
+    private var beautyRosyLocation = -1
 
     private var externalProgram = 0
     private var externalMvpLocation = -1
@@ -288,6 +295,9 @@ class GlCompositor(
     private var externalChromaStrengthLocation = -1
     private var externalChromaShadowLocation = -1
     private var externalChromaSpillLocation = -1
+    private var externalBeautySmoothLocation = -1
+    private var externalBeautyWhitenLocation = -1
+    private var externalBeautyRosyLocation = -1
 
     /** Post-processing pass for effect / 滤镜 tracks (issue #84). */
     private var postProgram = 0
@@ -822,6 +832,7 @@ class GlCompositor(
                     transitionMode = it.transitionMode,
                     transitionProgress = it.transitionProgress,
                     chromaKey = it.chromaKey,
+                    beauty = it.beauty,
                     background = it.background,
                     backgroundCrop = it.backgroundCrop,
                 )
@@ -1699,6 +1710,12 @@ class GlCompositor(
                 shadowLocation = externalChromaShadowLocation,
                 spillLocation = externalChromaSpillLocation,
             )
+            setBeautyUniforms(
+                beauty = layer.beauty,
+                smoothLocation = externalBeautySmoothLocation,
+                whitenLocation = externalBeautyWhitenLocation,
+                rosyLocation = externalBeautyRosyLocation,
+            )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         } else {
             // Non-texture ids (0, or the renderer's -1 black placeholder
@@ -1734,6 +1751,12 @@ class GlCompositor(
                 strengthLocation = chromaStrengthLocation,
                 shadowLocation = chromaShadowLocation,
                 spillLocation = chromaSpillLocation,
+            )
+            setBeautyUniforms(
+                beauty = layer.beauty,
+                smoothLocation = beautySmoothLocation,
+                whitenLocation = beautyWhitenLocation,
+                rosyLocation = beautyRosyLocation,
             )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
@@ -1887,6 +1910,28 @@ class GlCompositor(
         GLES30.glUniform1f(strengthLocation, key.strength.coerceIn(0, 100) / 100f)
         GLES30.glUniform1f(shadowLocation, key.shadow.coerceIn(0, 100) / 100f)
         GLES30.glUniform1f(spillLocation, key.spill.coerceIn(0, 100) / 100f)
+    }
+
+    /**
+     * Uploads 美颜 uniforms (issue #103) to the program currently in use.
+     * The plan already normalised [Beauty]; values are still clamped inline so
+     * the draw loop stays allocation-free and a null/neutral value is a no-op.
+     */
+    private fun setBeautyUniforms(
+        beauty: Beauty?,
+        smoothLocation: Int,
+        whitenLocation: Int,
+        rosyLocation: Int,
+    ) {
+        if (beauty == null || beauty.isNeutral) {
+            GLES30.glUniform1f(smoothLocation, 0f)
+            GLES30.glUniform1f(whitenLocation, 0f)
+            GLES30.glUniform1f(rosyLocation, 0f)
+            return
+        }
+        GLES30.glUniform1f(smoothLocation, beauty.smooth.coerceIn(0, 100) / 100f)
+        GLES30.glUniform1f(whitenLocation, beauty.whiten.coerceIn(0, 100) / 100f)
+        GLES30.glUniform1f(rosyLocation, beauty.rosy.coerceIn(0, 100) / 100f)
     }
 
     // ---- colour buffers ------------------------------------------------------
@@ -2162,6 +2207,9 @@ class GlCompositor(
         chromaStrengthLocation = -1
         chromaShadowLocation = -1
         chromaSpillLocation = -1
+        beautySmoothLocation = -1
+        beautyWhitenLocation = -1
+        beautyRosyLocation = -1
         externalMvpLocation = -1
         externalAlphaLocation = -1
         externalTextureLocation = -1
@@ -2178,6 +2226,9 @@ class GlCompositor(
         externalChromaStrengthLocation = -1
         externalChromaShadowLocation = -1
         externalChromaSpillLocation = -1
+        externalBeautySmoothLocation = -1
+        externalBeautyWhitenLocation = -1
+        externalBeautyRosyLocation = -1
         compositeBaseLocation = -1
         compositeLayerLocation = -1
         compositeModeLocation = -1
@@ -2283,6 +2334,9 @@ class GlCompositor(
         chromaStrengthLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeyStrength")
         chromaShadowLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeyShadow")
         chromaSpillLocation = GLES30.glGetUniformLocation(bitmapProgram, "uKeySpill")
+        beautySmoothLocation = GLES30.glGetUniformLocation(bitmapProgram, "uBeautySmooth")
+        beautyWhitenLocation = GLES30.glGetUniformLocation(bitmapProgram, "uBeautyWhiten")
+        beautyRosyLocation = GLES30.glGetUniformLocation(bitmapProgram, "uBeautyRosy")
 
         val videoProgram = linkProgram(EXTERNAL_FRAGMENT_SHADER)
         if (videoProgram == 0) {
@@ -2309,6 +2363,9 @@ class GlCompositor(
             GLES30.glGetUniformLocation(videoProgram, "uKeyStrength")
         externalChromaShadowLocation = GLES30.glGetUniformLocation(videoProgram, "uKeyShadow")
         externalChromaSpillLocation = GLES30.glGetUniformLocation(videoProgram, "uKeySpill")
+        externalBeautySmoothLocation = GLES30.glGetUniformLocation(videoProgram, "uBeautySmooth")
+        externalBeautyWhitenLocation = GLES30.glGetUniformLocation(videoProgram, "uBeautyWhiten")
+        externalBeautyRosyLocation = GLES30.glGetUniformLocation(videoProgram, "uBeautyRosy")
 
         val blendProgram = linkProgram(COMPOSITE_FRAGMENT_SHADER)
         if (blendProgram == 0) {
@@ -2798,6 +2855,37 @@ class GlCompositor(
                 return clamp(c, 0.0, 1.0);
             }
 
+            // 美颜 (issue #103): 磨皮 / 美白 / 红润, 0..1 uniforms resolved by
+            // RenderPlan. No face-detection model is shipped, so the pass is
+            // global. 美白 and 红润 are pure tone/colour lifts; 磨皮 samples
+            // neighbours in each shader (bilateral edge-aware blur) and is
+            // mixed in before the grade, so preview and GL export agree.
+            uniform float uBeautySmooth;
+            uniform float uBeautyWhiten;
+            uniform float uBeautyRosy;
+
+            vec3 applyBeautyTone(vec3 c) {
+                float w = clamp(uBeautyWhiten, 0.0, 1.0);
+                if (w > 0.0001) {
+                    // Gamma lift + slight desaturation: a brighter, fairer
+                    // midtone without clipping the highlights.
+                    c = pow(max(c, 0.0), vec3(1.0 - 0.32 * w));
+                    float luma = dot(c, LUMA);
+                    c = mix(c, vec3(luma), 0.10 * w) + vec3(0.025 * w);
+                    c = clamp(c, 0.0, 1.0);
+                }
+                float r = clamp(uBeautyRosy, 0.0, 1.0);
+                if (r > 0.0001) {
+                    // Rosy tint concentrated in midtones (skin range), fading
+                    // towards deep shadow and blown highlights.
+                    float luma = dot(c, LUMA);
+                    float mid = clamp(1.0 - abs(luma - 0.55) * 1.7, 0.0, 1.0);
+                    c += vec3(0.16, -0.020, 0.012) * (r * mid);
+                    c = clamp(c, 0.0, 1.0);
+                }
+                return c;
+            }
+
             // 色度抠图 (issue #101): YUV-distance keying with a smooth
             // threshold and key-chroma spill suppression. The plan carries the
             // picked colour and three 0..1 values; preview and GL export run
@@ -2923,12 +3011,51 @@ class GlCompositor(
                 vec3 blur = (left + right + up + down) * 0.25;
                 return center + uSharpen * (center - blur);
             }
+            vec4 beautyTap(sampler2D tex, vec2 uv, vec2 off, vec3 center) {
+                vec3 s = clamp(
+                    unpremul(texture(tex, clamp(uv + off, 0.0, 1.0))),
+                    0.0, 1.0
+                );
+                float d = dot(s - center, LUMA);
+                float w = exp(-d * d * 120.0);
+                return vec4(s * w, w);
+            }
+            vec3 beautySmooth(sampler2D tex, vec2 uv, vec3 center) {
+                float strength = clamp(uBeautySmooth, 0.0, 1.0);
+                float radius = 1.0 + 2.5 * strength;
+                vec2 o = uTexel * radius;
+                vec3 sum = center;
+                float wsum = 1.0;
+                vec4 t;
+                t = beautyTap(tex, uv, vec2(o.x, 0.0), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTap(tex, uv, vec2(-o.x, 0.0), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTap(tex, uv, vec2(0.0, o.y), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTap(tex, uv, vec2(0.0, -o.y), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTap(tex, uv, vec2(o.x, o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                t = beautyTap(tex, uv, vec2(-o.x, o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                t = beautyTap(tex, uv, vec2(o.x, -o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                t = beautyTap(tex, uv, vec2(-o.x, -o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                return mix(center, sum / wsum, strength * 0.85);
+            }
             void main() {
                 vec4 c = texture(uTex, vTexCoord);
-                vec3 rgb = uSharpen > 0.0
-                    ? sharpenColor(uTex, vTexCoord)
-                    : unpremul(c);
+                vec3 rgb = unpremul(c);
+                if (uBeautySmooth > 0.0001) {
+                    rgb = beautySmooth(uTex, vTexCoord, clamp(rgb, 0.0, 1.0));
+                }
+                if (uSharpen > 0.0) {
+                    rgb = sharpenColor(uTex, vTexCoord);
+                }
                 rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
+                rgb = applyBeautyTone(rgb);
                 float a = c.a * uAlpha * maskAlpha(vTexCoord);
                 if (uChroma == 1) {
                     a *= chromaAlpha(rgb);
@@ -2957,12 +3084,51 @@ class GlCompositor(
                 vec3 blur = (left + right + up + down) * 0.25;
                 return center + uSharpen * (center - blur);
             }
+            vec4 beautyTapExt(vec2 uv, vec2 off, vec3 center) {
+                vec3 s = clamp(
+                    unpremul(texture(uTex, clamp(uv + off, 0.0, 1.0))),
+                    0.0, 1.0
+                );
+                float d = dot(s - center, LUMA);
+                float w = exp(-d * d * 120.0);
+                return vec4(s * w, w);
+            }
+            vec3 beautySmoothExt(vec2 uv, vec3 center) {
+                float strength = clamp(uBeautySmooth, 0.0, 1.0);
+                float radius = 1.0 + 2.5 * strength;
+                vec2 o = uTexel * radius;
+                vec3 sum = center;
+                float wsum = 1.0;
+                vec4 t;
+                t = beautyTapExt(uv, vec2(o.x, 0.0), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTapExt(uv, vec2(-o.x, 0.0), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTapExt(uv, vec2(0.0, o.y), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTapExt(uv, vec2(0.0, -o.y), center);
+                sum += t.rgb; wsum += t.a;
+                t = beautyTapExt(uv, vec2(o.x, o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                t = beautyTapExt(uv, vec2(-o.x, o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                t = beautyTapExt(uv, vec2(o.x, -o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                t = beautyTapExt(uv, vec2(-o.x, -o.y) * 0.7071, center);
+                sum += t.rgb * 0.7; wsum += t.a * 0.7;
+                return mix(center, sum / wsum, strength * 0.85);
+            }
             void main() {
                 vec4 c = texture(uTex, vTexCoord);
-                vec3 rgb = uSharpen > 0.0
-                    ? sharpenColorExt(vTexCoord)
-                    : unpremul(c);
+                vec3 rgb = unpremul(c);
+                if (uBeautySmooth > 0.0001) {
+                    rgb = beautySmoothExt(vTexCoord, clamp(rgb, 0.0, 1.0));
+                }
+                if (uSharpen > 0.0) {
+                    rgb = sharpenColorExt(vTexCoord);
+                }
                 rgb = applyAdjust(clamp(rgb, 0.0, 1.0));
+                rgb = applyBeautyTone(rgb);
                 float a = c.a * uAlpha * maskAlpha(vTexCoord);
                 if (uChroma == 1) {
                     a *= chromaAlpha(rgb);

@@ -210,6 +210,26 @@ sealed class LayerSource {
 data class SizePx(val width: Int, val height: Int)
 
 /**
+ * One side of a transition shader pass (issue #100). The outgoing and incoming
+ * [DrawOp]s of an overlap carry the same descriptor in adjacent z slots; the
+ * GL compositor renders each side into a colour buffer and runs the one
+ * transition shader selected by [shaderId] at [progress] 0..1. Geometry,
+ * timing and the shader choice are resolved here in the plan, so the preview
+ * and GL export never compute a second transition implementation.
+ */
+data class TransitionOp(
+    val kind: String,
+    val shaderId: Int,
+    val progress: Float,
+    val role: Int,
+) {
+    companion object {
+        const val OUTGOING = 1
+        const val INCOMING = 2
+    }
+}
+
+/**
  * One layer of a plan. [trackIndex] is its position in `Project.tracks` and
  * [z] the compositing slot (higher draws later). [sourceKey] names the texture
  * the renderer must bind for this layer; text and sticker layers have none.
@@ -245,6 +265,8 @@ data class Layer(
     val sourceSpanMs: Long = 0L,
     val speed: Float = 1f,
     val speedCurve: SpeedCurve? = null,
+    /** Transition shader side (issue #100), null outside an overlap. */
+    val transition: TransitionOp? = null,
 ) {
     /**
      * Playback rate at [timeMs] (issue #70). Preview and export both call
@@ -285,6 +307,7 @@ data class Layer(
         clip = clip,
         localMs = localMs,
         clipDurationMs = clipDurationMs,
+        transition = transition,
     )
 }
 
@@ -315,6 +338,8 @@ data class DrawOp(
     val clip: LayerRect? = null,
     val localMs: Long = 0L,
     val clipDurationMs: Long = 0L,
+    /** Transition shader side (issue #100), null outside an overlap. */
+    val transition: TransitionOp? = null,
 ) {
 
     /** True for ops whose texture must be supplied as a real image. */

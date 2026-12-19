@@ -934,6 +934,17 @@ class TimelineExporter(private val editor: FfmpegEditor = FfmpegEditor()) {
         }
         @Suppress("NAME_SHADOWING")
         val project = exportable
+        // Issue #100: transitions are GL shader passes. The compatibility
+        // ffmpeg path refuses such projects instead of approximating them with
+        // `xfade` (the old plan builder is kept only for legacy callers/tests).
+        if (project.tracks.any { track -> track.clips.any { it.transitionIn != null } }) {
+            return TimelineExportResult(
+                false,
+                null,
+                "转场仅支持 GL 导出，兼容（ffmpeg）不做近似",
+                failedStage = ExportStage.PREPARING,
+            )
+        }
         if (!outputDir.isDirectory && !outputDir.mkdirs()) {
             return TimelineExportResult(false, null, "导出失败，请重试")
         }

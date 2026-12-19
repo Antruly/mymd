@@ -1,6 +1,5 @@
 package com.mymd.app.render
 
-import com.mymd.app.model.BlendMode
 import com.mymd.app.model.Clip
 import com.mymd.app.model.EffectiveClip
 import com.mymd.app.model.EffectSpec
@@ -9,7 +8,7 @@ import com.mymd.app.model.Project
 import com.mymd.app.model.SpeedCurve
 import com.mymd.app.model.TextAnimFrame
 import com.mymd.app.model.TextOverlay
-import com.mymd.app.model.TransitionOverlap
+import com.mymd.app.model.TransitionKind
 import com.mymd.app.model.TransitionWindow
 import com.mymd.app.model.Track
 import com.mymd.app.model.TrackKind
@@ -269,88 +268,50 @@ object RenderPlanBuilder {
         overlap: com.mymd.app.model.TransitionOverlapView,
         sourceSizes: Map<String, SizePx>,
     ): List<Layer> {
-        val frame = TransitionBlend.frameAt(
-            TransitionOverlap(
-                overlap.prev,
-                overlap.next,
-                overlap.transition,
-                overlap.startMs,
-                overlap.endMs,
-            ),
-            atMs,
-        )
-        val fw = project.width.toFloat()
-        val fh = project.height.toFloat()
-        val result = mutableListOf<Layer>()
-        val prev = videoLayer(
-            project, track, trackIndex, baseZ, atMs, overlap.prevEffective,
+        // Issue #100: the transition is a shader pass over both pictures. The
+        // plan supplies the shader id and progress 0..1; the compositor runs
+        // the same pass for preview and GL export.
+        val rawKind = overlap.transition.kind
+        val kind = if (TransitionKind.isValid(rawKind)) {
+            rawKind
+        } else {
+            TransitionKind.DISSOLVE
+        }
+        val progress = overlap.progressAt(atMs).let {
+            if (it.isFinite()) it.coerceIn(0f, 1f) else 0f
+        }
+        val shaderId = TransitionKind.shaderId(kind)
+        val outgoing = videoLayer(
+            project, track, trackIndex, baseZ + 1, atMs, overlap.prevEffective,
             clipSourceKey(overlap.prev.id), sourceSizes,
-        )?.let { layer ->
-            layer.copy(
-                opacity = frame.outgoingAlpha,
-                transform = layer.transform.copy(
-                    rect = transitionRect(
-                        layer.transform.rect,
-                        frame.outgoingOffsetX,
-                        frame.outgoingOffsetY,
-                        frame.outgoingScale,
-                        fw,
-                        fh,
-                    ),
-                ),
-            )
-        }
-        if (prev != null) {
-            result += prev
-        }
-        val next = videoLayer(
-            project, track, trackIndex, baseZ + 1, atMs, overlap.nextEffective,
-            clipSourceKey(overlap.next.id), sourceSizes,
-        )?.copy(opacity = frame.incomingAlpha)
-        if (next != null) {
-            result += next
-        }
-        if (frame.blackAlpha > 0f) {
-            result += Layer(
-                kind = LayerKind.VIDEO,
-                trackIndex = trackIndex,
-                z = baseZ + 2,
-                startMs = overlap.startMs,
-                endMs = overlap.endMs,
-                transform = LayerTransform(LayerRect(0f, 0f, fw, fh)),
-                opacity = frame.blackAlpha,
-                crop = null,
-                adjustments = null,
-                mask = null,
-                blend = BlendMode.NORMAL,
-                source = LayerSource.Solid(),
-                sourceKey = BLACK_SOURCE,
-            )
-        }
-        return result
-    }
-
-    /**
-     * Applies a transition offset/scale to a layer's dest rect. Offsets are in
-     * frame units where 1 = half the frame (NDC 1), `+y` up (see
-     * [TransitionBlend]); the project frame is y-down.
-     */
-    private fun transitionRect(
-        rect: LayerRect,
-        offsetX: Float,
-        offsetY: Float,
-        scale: Float,
-        frameWidth: Float,
-        frameHeight: Float,
-    ): LayerRect {
-        if (offsetX == 0f && offsetY == 0f && scale == 1f) return rect
-        val s = if (scale.isFinite() && scale > 0f) scale else 1f
-        return LayerRect.centred(
-            centerX = rect.centerX + offsetX * frameWidth / 2f,
-            centerY = rect.centerY - offsetY * frameHeight / 2f,
-            width = rect.width * s,
-            height = rect.height * s,
         )
+        val incoming = videoLayer(
+            project, track, trackIndex, baseZ, atMs, overlap.nextEffective,
+            clipSourceKey(overlap.next.id), sourceSizes,
+        )
+        // The outgoing side is drawn first (lower z); the incoming one follows.
+        val first = outgoing?.copy(
+            z = baseZ,
+            transition = TransitionOp(
+                kind = kind,
+                shaderId = shaderId,
+                progress = progress,
+                role = TransitionOp.OUTGOING,
+            ),
+        )
+        val second = incoming?.copy(
+            z = baseZ + 1,
+            transition = TransitionOp(
+                kind = kind,
+                shaderId = shaderId,
+                progress = progress,
+                role = TransitionOp.INCOMING,
+            ),
+        )
+        if (first == null || second == null) {
+            return listOfNotNull(first, second).map { it.copy(transition = null) }
+        }
+        return listOf(first, second)
     }
 
     // ---- overlays ------------------------------------------------------------

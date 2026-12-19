@@ -64,6 +64,14 @@ data class GlLayer(
     /** Size of the layer's destination quad in frame pixels, for feather. */
     val destWidth: Float = 0f,
     val destHeight: Float = 0f,
+    /**
+     * Transition pass side (issue #100): 0 = ordinary layer,
+     * [TransitionOp.OUTGOING] / [TransitionOp.INCOMING] pair with the same
+     * [transitionMode] run the shared shader at [transitionProgress] 0..1.
+     */
+    val transitionRole: Int = 0,
+    val transitionMode: Int = -1,
+    val transitionProgress: Float = 0f,
 ) {
     companion object {
         /**
@@ -88,6 +96,9 @@ data class GlLayer(
             blend = op.blend,
             destWidth = op.destRect.width,
             destHeight = op.destRect.height,
+            transitionRole = op.transition?.role ?: 0,
+            transitionMode = op.transition?.shaderId ?: -1,
+            transitionProgress = op.transition?.progress ?: 0f,
         )
     }
 }
@@ -150,6 +161,9 @@ class GlCompositor(
     ) {
         /** GL name in the current context, 0 while the context is gone. */
         var glName: Int = 0
+        /** SurfaceTexture transform refreshed right after updateTexImage. */
+        val texMatrix = FloatArray(16)
+        var hasTexMatrix = false
     }
 
     private class FrameRequest(
@@ -237,6 +251,18 @@ class GlCompositor(
     private var postLutSizeLocation = -1
     private var postTexelLocation = -1
 
+    /** Shared transition shader pass (issue #100), one branch per kind. */
+    private var transitionProgram = 0
+    private var transitionOutgoingLocation = -1
+    private var transitionIncomingLocation = -1
+    private var transitionModeLocation = -1
+    private var transitionProgressLocation = -1
+    private var transitionTexelLocation = -1
+    private var transitionContentLocation = -1
+    private var transitionAspectLocation = -1
+    private var transitionMvpLocation = -1
+    private var transitionTexMatrixLocation = -1
+
     /** Uploaded 3D LUT textures by content hash. */
     private val lutTextures = LinkedHashMap<String, Int>()
     private var lutQueue: List<LutCube> = emptyList()
@@ -266,6 +292,9 @@ class GlCompositor(
     private val layerTarget = ColorTarget()
     /** Destination of an effect pass; [accumTarget] holds the picture. */
     private val effectTarget = ColorTarget()
+    /** Outgoing / incoming pictures of a transition pass (issue #100). */
+    private val transitionFromTarget = ColorTarget()
+    private val transitionToTarget = ColorTarget()
 
     private var viewportWidth = 0
     private var viewportHeight = 0
@@ -705,6 +734,9 @@ class GlCompositor(
                     blend = it.blend,
                     destWidth = it.destWidth,
                     destHeight = it.destHeight,
+                    transitionRole = it.transitionRole,
+                    transitionMode = it.transitionMode,
+                    transitionProgress = it.transitionProgress,
                 )
             }
 
@@ -935,6 +967,11 @@ class GlCompositor(
             if (entry.glName == 0) continue
             try {
                 entry.surfaceTexture.updateTexImage()
+                // Callers snapshot the matrix before drawFrame, which is
+                // identity on a decoder's first frame (and on a segment
+                // restart); refresh it after latching so both match.
+                entry.surfaceTexture.getTransformMatrix(entry.texMatrix)
+                entry.hasTexMatrix = true
             } catch (t: Throwable) {
                 Log.w(TAG, "updateTexImage failed: ${t.message}")
             }
@@ -950,11 +987,22 @@ class GlCompositor(
         for (i in effects.indices) {
             if (effects[i].shaderMode != 0) activeEffects.add(effects[i])
         }
-        if (activeEffects.isNotEmpty()) {
-            renderWithEffects(frame.layers, activeEffects, projection)
+        var hasTransition = false
+        val layers = frame.layers
+        for (i in layers.indices) {
+            if (layers[i].transitionRole != 0) {
+                hasTransition = true
+                break
+            }
+        }
+        if (hasTransition) {
+            if (!renderWithTransitions(layers, activeEffects, projection)) {
+                renderDirect(layers, projection)
+            }
+        } else if (activeEffects.isNotEmpty()) {
+            renderWithEffects(layers, activeEffects, projection)
         } else {
             var needsBlend = false
-            val layers = frame.layers
             for (i in layers.indices) {
                 if (layers[i].blend != BlendMode.NORMAL) {
                     needsBlend = true
@@ -1161,6 +1209,182 @@ class GlCompositor(
         return index
     }
 
+    /**
+     * Transition-aware path (issue #100). Works like [renderWithEffects] so an
+     * effect track still runs at its z barrier, but a transition pair is drawn
+     * into two colour buffers and folded by the shared transition shader
+     * instead of being layered on top of each other. Preview and GL export
+     * both come through here with the same plan ops.
+     */
+    private fun renderWithTransitions(
+        layers: List<GlLayer>,
+        effects: List<EffectSpec>,
+        projection: FloatArray,
+    ): Boolean {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return false
+        if (!ensureTargets(viewportWidth, viewportHeight)) return false
+        if (!ensureTransitionTargets(viewportWidth, viewportHeight)) return false
+        val width = viewportWidth
+        val height = viewportHeight
+        sortedLayers.clear()
+        sortedLayers.addAll(layers)
+        sortedLayers.sortWith(Z_ORDER)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, accumTarget.framebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        var current = accumTarget
+        var scratch = effectTarget
+        var cursor = 0
+        for (effectIndex in effects.indices) {
+            val effect = effects[effectIndex]
+            var barrier = -1
+            for (i in cursor until sortedLayers.size) {
+                if (sortedLayers[i].z > effect.z) {
+                    barrier = i
+                    break
+                }
+            }
+            val end = if (barrier < 0) sortedLayers.size else barrier
+            cursor = drawLayerRangeWithTransitions(
+                sortedLayers, cursor, end, current, projection, width, height,
+            )
+            if (!applyEffect(effect, current.texture, scratch)) return false
+            val previous = current
+            current = scratch
+            scratch = previous
+        }
+        drawLayerRangeWithTransitions(
+            sortedLayers, cursor, sortedLayers.size, current, projection, width, height,
+        )
+        blitToOutput(current.texture)
+        return true
+    }
+
+    /** [drawLayerRange] plus transition pairs rendered by the shared shader. */
+    private fun drawLayerRangeWithTransitions(
+        layers: List<GlLayer>,
+        from: Int,
+        until: Int,
+        target: ColorTarget,
+        projection: FloatArray,
+        width: Int,
+        height: Int,
+    ): Int {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        var index = from
+        while (index < until) {
+            val layer = layers[index]
+            if (layer.transitionRole == TransitionOp.OUTGOING && index + 1 < until) {
+                val incoming = layers[index + 1]
+                if (incoming.transitionRole == TransitionOp.INCOMING &&
+                    incoming.transitionMode == layer.transitionMode
+                ) {
+                    drawTransition(layer, incoming, target, projection)
+                    index += 2
+                    continue
+                }
+            }
+            drawLayer(layer, projection, contentWidth, contentHeight)
+            index++
+        }
+        GLES30.glDisable(GLES30.GL_BLEND)
+        return until
+    }
+
+    /** Renders one transition side into its colour buffer, transparent outside. */
+    private fun renderTransitionSide(
+        layer: GlLayer,
+        target: ColorTarget,
+        projection: FloatArray,
+    ) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+        GLES30.glViewport(0, 0, target.width, target.height)
+        GLES30.glClearColor(0f, 0f, 0f, 0f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        drawLayer(layer, projection, contentWidth, contentHeight)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    /** Runs another layer and its pass shader into [target] (issue #100). */
+    private fun drawTransition(
+        outgoing: GlLayer,
+        incoming: GlLayer,
+        target: ColorTarget,
+        projection: FloatArray,
+    ) {
+        val width = viewportWidth
+        val height = viewportHeight
+        renderTransitionSide(outgoing, transitionFromTarget, projection)
+        renderTransitionSide(incoming, transitionToTarget, projection)
+
+        // The projection maps the project frame into this rect of the viewport
+        // (top-left pixel space); the shader keeps every transition inside it
+        // so letterbox bars stay transparent.
+        GlViewport.writePreviewPictureRect(
+            pictureScratch,
+            width,
+            height,
+            contentWidth,
+            contentHeight,
+            previewZoom,
+            previewPanX,
+            previewPanY,
+        )
+        val contentLeft = pictureScratch[0] / width.coerceAtLeast(1)
+        val contentTop = pictureScratch[1] / height.coerceAtLeast(1)
+        val contentW = (pictureScratch[2] / width.coerceAtLeast(1)).coerceAtLeast(0.0001f)
+        val contentH = (pictureScratch[3] / height.coerceAtLeast(1)).coerceAtLeast(0.0001f)
+        val aspect = if (contentWidth > 0 && contentHeight > 0) {
+            contentWidth.toFloat() / contentHeight
+        } else {
+            width.toFloat() / height.coerceAtLeast(1)
+        }
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glUseProgram(transitionProgram)
+        GLES30.glUniform1i(transitionOutgoingLocation, 0)
+        GLES30.glUniform1i(transitionIncomingLocation, 1)
+        GLES30.glUniform1i(transitionModeLocation, outgoing.transitionMode)
+        GLES30.glUniform1f(
+            transitionProgressLocation,
+            outgoing.transitionProgress.coerceIn(0f, 1f),
+        )
+        GLES30.glUniform2f(
+            transitionTexelLocation,
+            1f / pictureScratch[2].coerceAtLeast(1f),
+            1f / pictureScratch[3].coerceAtLeast(1f),
+        )
+        GLES30.glUniform4f(
+            transitionContentLocation,
+            contentLeft,
+            contentTop,
+            contentW,
+            contentH,
+        )
+        GLES30.glUniform1f(transitionAspectLocation, aspect)
+        GLES30.glUniformMatrix4fv(transitionMvpLocation, 1, false, IDENTITY, 0)
+        GLES30.glUniformMatrix4fv(transitionTexMatrixLocation, 1, false, IDENTITY, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, transitionFromTarget.texture)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, transitionToTarget.texture)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
     /** Runs one effect shader from [sourceTexture] into [target]. */
     private fun applyEffect(effect: EffectSpec, sourceTexture: Int, target: ColorTarget): Boolean {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebuffer)
@@ -1351,8 +1575,10 @@ class GlCompositor(
             GLES30.glUniformMatrix4fv(externalMvpLocation, 1, false, mvpScratch, 0)
             // Our quad has v=0 on its top edge (bitmap convention); the
             // SurfaceTexture matrix expects the opposite, so compose with
-            // a vertical flip.
-            val st = layer.texMatrix ?: IDENTITY
+            // a vertical flip. Prefer the matrix refreshed after this frame's
+            // updateTexImage; the caller snapshot predates the latch and is
+            // identity on a decoder's first frame.
+            val st = if (entry.hasTexMatrix) entry.texMatrix else (layer.texMatrix ?: IDENTITY)
             GlMatrix.multiplyInto(texMatrixScratch, st, FLIP_V)
             GLES30.glUniformMatrix4fv(
                 externalTexMatrixLocation, 1, false, texMatrixScratch, 0,
@@ -1465,6 +1691,32 @@ class GlCompositor(
             createTarget(effectTarget, width, height)
     }
 
+    /** Colour buffers for the two transition sides (issue #100). */
+    private fun ensureTransitionTargets(width: Int, height: Int): Boolean {
+        if (transitionFromTarget.width == width && transitionFromTarget.height == height &&
+            transitionFromTarget.texture != 0 && transitionToTarget.texture != 0 &&
+            transitionToTarget.width == width && transitionToTarget.height == height
+        ) {
+            return true
+        }
+        if (transitionFromTarget.framebuffer != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(transitionFromTarget.framebuffer), 0)
+        }
+        if (transitionFromTarget.texture != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(transitionFromTarget.texture), 0)
+        }
+        resetTarget(transitionFromTarget)
+        if (transitionToTarget.framebuffer != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(transitionToTarget.framebuffer), 0)
+        }
+        if (transitionToTarget.texture != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(transitionToTarget.texture), 0)
+        }
+        resetTarget(transitionToTarget)
+        return createTarget(transitionFromTarget, width, height) &&
+            createTarget(transitionToTarget, width, height)
+    }
+
     private fun createTarget(target: ColorTarget, width: Int, height: Int): Boolean {
         val textures = IntArray(1)
         GLES30.glGenTextures(1, textures, 0)
@@ -1517,7 +1769,10 @@ class GlCompositor(
     }
 
     private fun releaseTargets() {
-        listOf(accumTarget, pingTarget, layerTarget, effectTarget).forEach { target ->
+        listOf(
+            accumTarget, pingTarget, layerTarget, effectTarget,
+            transitionFromTarget, transitionToTarget,
+        ).forEach { target ->
             if (target.framebuffer != 0) {
                 GLES30.glDeleteFramebuffers(1, intArrayOf(target.framebuffer), 0)
             }
@@ -1671,6 +1926,7 @@ class GlCompositor(
         externalProgram = 0
         compositeProgram = 0
         postProgram = 0
+        transitionProgram = 0
         vao = 0
         vbo = 0
         mvpLocation = -1
@@ -1708,11 +1964,22 @@ class GlCompositor(
         postLutLocation = -1
         postLutSizeLocation = -1
         postTexelLocation = -1
+        transitionOutgoingLocation = -1
+        transitionIncomingLocation = -1
+        transitionModeLocation = -1
+        transitionProgressLocation = -1
+        transitionTexelLocation = -1
+        transitionContentLocation = -1
+        transitionAspectLocation = -1
+        transitionMvpLocation = -1
+        transitionTexMatrixLocation = -1
         lutTextures.clear()
         resetTarget(accumTarget)
         resetTarget(pingTarget)
         resetTarget(layerTarget)
         resetTarget(effectTarget)
+        resetTarget(transitionFromTarget)
+        resetTarget(transitionToTarget)
     }
 
     private fun resetTarget(target: ColorTarget) {
@@ -1728,6 +1995,7 @@ class GlCompositor(
             if (externalProgram != 0) GLES30.glDeleteProgram(externalProgram)
             if (compositeProgram != 0) GLES30.glDeleteProgram(compositeProgram)
             if (postProgram != 0) GLES30.glDeleteProgram(postProgram)
+            if (transitionProgram != 0) GLES30.glDeleteProgram(transitionProgram)
             if (lutTextures.isNotEmpty()) {
                 val names = lutTextures.values.toIntArray()
                 GLES30.glDeleteTextures(names.size, names, 0)
@@ -1821,6 +2089,29 @@ class GlCompositor(
         postLutLocation = GLES30.glGetUniformLocation(effectProgram, "uLut")
         postLutSizeLocation = GLES30.glGetUniformLocation(effectProgram, "uLutSize")
         postTexelLocation = GLES30.glGetUniformLocation(effectProgram, "uTexel")
+
+        val transition = linkProgram(TRANSITION_FRAGMENT_SHADER)
+        if (transition == 0) {
+            GLES30.glDeleteProgram(bitmapProgram)
+            GLES30.glDeleteProgram(videoProgram)
+            GLES30.glDeleteProgram(blendProgram)
+            GLES30.glDeleteProgram(effectProgram)
+            program = 0
+            externalProgram = 0
+            compositeProgram = 0
+            postProgram = 0
+            return false
+        }
+        transitionProgram = transition
+        transitionOutgoingLocation = GLES30.glGetUniformLocation(transition, "uOutgoing")
+        transitionIncomingLocation = GLES30.glGetUniformLocation(transition, "uIncoming")
+        transitionModeLocation = GLES30.glGetUniformLocation(transition, "uMode")
+        transitionProgressLocation = GLES30.glGetUniformLocation(transition, "uProgress")
+        transitionTexelLocation = GLES30.glGetUniformLocation(transition, "uTexel")
+        transitionContentLocation = GLES30.glGetUniformLocation(transition, "uContent")
+        transitionAspectLocation = GLES30.glGetUniformLocation(transition, "uAspect")
+        transitionMvpLocation = GLES30.glGetUniformLocation(transition, "uMvp")
+        transitionTexMatrixLocation = GLES30.glGetUniformLocation(transition, "uTexMat")
 
         val data = floatArrayOf(
             -1f, -1f, 0f, 1f,
@@ -2350,6 +2641,245 @@ class GlCompositor(
                 // One strength control for every pass: blend with the input.
                 outC = mix(c, outC, uAmount);
                 fragColor = vec4(clamp(outC, 0.0, 1.0), 1.0);
+            }
+        """.trimIndent()
+
+        // Shared transition shader (issue #100). uMode selects one of the 20
+        // kinds, uProgress runs 0..1 over the overlap; both sides are already
+        // rendered into full-viewport colour buffers by the compositor, so the
+        // shader only combines them in content-local uv space. Preview and GL
+        // export bind the same mode/progress from RenderPlan.
+        val TRANSITION_FRAGMENT_SHADER = """
+            #version 300 es
+            precision highp float;
+            uniform sampler2D uOutgoing;
+            uniform sampler2D uIncoming;
+            uniform int uMode;
+            uniform float uProgress;
+            uniform vec2 uTexel;
+            uniform vec4 uContent;
+            uniform float uAspect;
+            uniform mat4 uMvp;
+            uniform mat4 uTexMat;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+
+            vec4 sampleTex(sampler2D tex, vec2 uv) {
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+                    return vec4(0.0);
+                }
+                vec2 screen = uContent.xy + uv * uContent.zw;
+                return texture(tex, vec2(screen.x, 1.0 - screen.y));
+            }
+
+            vec4 sampleClamped(sampler2D tex, vec2 uv) {
+                vec2 c = clamp(uv, 0.0, 1.0);
+                vec2 screen = uContent.xy + c * uContent.zw;
+                return texture(tex, vec2(screen.x, 1.0 - screen.y));
+            }
+
+            vec2 zoomUv(vec2 uv, float scale) {
+                return (uv - 0.5) / max(scale, 0.01) + 0.5;
+            }
+
+            vec2 rotateUv(vec2 uv, float angle) {
+                vec2 d = uv - 0.5;
+                float c = cos(angle);
+                float s = sin(angle);
+                return vec2(d.x * c + d.y * s, -d.x * s + d.y * c) + 0.5;
+            }
+
+            float hash21(vec2 p) {
+                return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+            }
+
+            vec4 blurAt(sampler2D tex, vec2 uv, float radius) {
+                vec2 d = uTexel * radius;
+                vec4 sum = sampleClamped(tex, uv) * 0.25;
+                sum += (sampleClamped(tex, uv + vec2(d.x, 0.0))
+                    + sampleClamped(tex, uv - vec2(d.x, 0.0))
+                    + sampleClamped(tex, uv + vec2(0.0, d.y))
+                    + sampleClamped(tex, uv - vec2(0.0, d.y))) * 0.125;
+                sum += (sampleClamped(tex, uv + vec2(d.x, d.y))
+                    + sampleClamped(tex, uv + vec2(-d.x, d.y))
+                    + sampleClamped(tex, uv + vec2(d.x, -d.y))
+                    + sampleClamped(tex, uv - vec2(d.x, d.y))) * 0.0625;
+                return sum;
+            }
+
+            void main() {
+                vec2 cuv = (vTexCoord - uContent.xy) / uContent.zw;
+                if (cuv.x < 0.0 || cuv.x > 1.0 || cuv.y < 0.0 || cuv.y > 1.0) {
+                    fragColor = vec4(0.0);
+                    return;
+                }
+                float p = clamp(uProgress, 0.0, 1.0);
+                vec4 a = sampleTex(uOutgoing, cuv);
+                vec4 b = sampleTex(uIncoming, cuv);
+                vec4 outColor = a;
+
+                if (uMode == 0) {
+                    // 叠化: direct cross-dissolve.
+                    outColor = mix(a, b, p);
+                } else if (uMode == 1) {
+                    // 黑场: dip through opaque black at the midpoint.
+                    float k = 1.0 - abs(2.0 * p - 1.0);
+                    outColor = mix(mix(a, b, p), vec4(0.0, 0.0, 0.0, 1.0), k);
+                } else if (uMode == 2) {
+                    // 白闪: dip through white.
+                    float k = 1.0 - abs(2.0 * p - 1.0);
+                    outColor = mix(mix(a, b, p), vec4(1.0), k);
+                } else if (uMode == 3) {
+                    // 左推移: both pictures travel left together.
+                    vec2 ua = cuv + vec2(p, 0.0);
+                    vec2 ub = cuv + vec2(p - 1.0, 0.0);
+                    outColor = ua.x <= 1.0
+                        ? sampleTex(uOutgoing, ua)
+                        : sampleTex(uIncoming, ub);
+                } else if (uMode == 4) {
+                    // 右推移.
+                    vec2 ua = cuv - vec2(p, 0.0);
+                    vec2 ub = cuv + vec2(1.0 - p, 0.0);
+                    outColor = cuv.x >= p
+                        ? sampleTex(uOutgoing, ua)
+                        : sampleTex(uIncoming, ub);
+                } else if (uMode == 5) {
+                    // 上推移: screen y grows downwards.
+                    vec2 ua = cuv + vec2(0.0, p);
+                    vec2 ub = cuv + vec2(0.0, p - 1.0);
+                    outColor = ua.y <= 1.0
+                        ? sampleTex(uOutgoing, ua)
+                        : sampleTex(uIncoming, ub);
+                } else if (uMode == 6) {
+                    // 下推移.
+                    vec2 ua = cuv - vec2(0.0, p);
+                    vec2 ub = cuv + vec2(0.0, 1.0 - p);
+                    outColor = cuv.y >= p
+                        ? sampleTex(uOutgoing, ua)
+                        : sampleTex(uIncoming, ub);
+                } else if (uMode == 7) {
+                    // 放大: outgoing pushes in while the incoming settles.
+                    vec4 za = sampleTex(uOutgoing, zoomUv(cuv, 1.0 + 0.35 * p));
+                    vec4 zb = sampleTex(uIncoming, zoomUv(cuv, 1.15 - 0.15 * p));
+                    outColor = mix(za, zb, p);
+                } else if (uMode == 8) {
+                    // 缩小: both pictures shrink towards the centre.
+                    vec4 za = sampleTex(uOutgoing, zoomUv(cuv, 1.0 - 0.35 * p));
+                    vec4 zb = sampleTex(uIncoming, zoomUv(cuv, 0.65 + 0.35 * p));
+                    outColor = mix(za, zb, p);
+                } else if (uMode == 9) {
+                    // 旋转: 90-degree turn in opposite directions.
+                    float angle = 1.5707963;
+                    vec4 ra = sampleTex(uOutgoing, rotateUv(cuv, angle * p));
+                    vec4 rb = sampleTex(uIncoming, rotateUv(cuv, -angle * (1.0 - p)));
+                    outColor = mix(ra, rb, p);
+                } else if (uMode == 10) {
+                    // 模糊: Gaussian blur peaks at the midpoint.
+                    float radius = sin(3.14159265 * p) * 30.0;
+                    vec4 ba = blurAt(uOutgoing, cuv, radius);
+                    vec4 bb = blurAt(uIncoming, cuv, radius);
+                    outColor = mix(ba, bb, p);
+                } else if (uMode == 11) {
+                    // 故障: horizontal band displacement + RGB split.
+                    float amount = sin(3.14159265 * p);
+                    float frame = floor(p * 12.0);
+                    float band = floor(cuv.y * 20.0);
+                    float jitA = (hash21(vec2(band, frame + 1.0)) - 0.5) * 0.16 * amount;
+                    float jitB = (hash21(vec2(band + 11.0, frame + 3.0)) - 0.5) * 0.16 * amount;
+                    float split = 0.012 * amount;
+                    vec2 ua = vec2(cuv.x + jitA, cuv.y);
+                    vec2 ub = vec2(cuv.x + jitB, cuv.y);
+                    vec4 ga = vec4(
+                        sampleClamped(uOutgoing, ua + vec2(split, 0.0)).r,
+                        sampleClamped(uOutgoing, ua).g,
+                        sampleClamped(uOutgoing, ua - vec2(split, 0.0)).b,
+                        sampleClamped(uOutgoing, ua).a
+                    );
+                    vec4 gb = vec4(
+                        sampleClamped(uIncoming, ub + vec2(split, 0.0)).r,
+                        sampleClamped(uIncoming, ub).g,
+                        sampleClamped(uIncoming, ub - vec2(split, 0.0)).b,
+                        sampleClamped(uIncoming, ub).a
+                    );
+                    outColor = mix(ga, gb, p);
+                    float tear = step(0.96, hash21(vec2(band, frame * 3.0))) * amount;
+                    outColor = mix(outColor, vec4(1.0), tear * 0.5);
+                } else if (uMode == 12) {
+                    // 闪切: hard cut at the midpoint with a short white flash.
+                    vec4 cut = p < 0.5 ? a : b;
+                    float w = 1.0 - smoothstep(0.04, 0.14, abs(p - 0.5));
+                    outColor = mix(cut, vec4(1.0), w);
+                } else if (uMode == 13) {
+                    // 擦除: soft vertical edge sweeps left to right.
+                    float edge = 0.04;
+                    float pos = p * (1.0 + edge) - edge;
+                    float m = 1.0 - smoothstep(pos, pos + edge, cuv.x);
+                    outColor = mix(a, b, m);
+                } else if (uMode == 14) {
+                    // 圆形: circular iris expanding from the centre.
+                    vec2 d = cuv - 0.5;
+                    d.x *= uAspect;
+                    float radius = length(d);
+                    float maxR = 0.5 * length(vec2(uAspect, 1.0));
+                    float edge = 0.03;
+                    float r = p * (maxR + edge);
+                    float m = 1.0 - smoothstep(r - edge, r, radius);
+                    outColor = mix(a, b, m);
+                } else if (uMode == 15) {
+                    // 菱形: L1 diamond iris expanding from the centre.
+                    vec2 d = abs(cuv - 0.5);
+                    d.x *= uAspect;
+                    float dist = d.x + d.y;
+                    float maxD = 0.5 * (uAspect + 1.0);
+                    float edge = 0.04;
+                    float r = p * (maxD + edge);
+                    float m = 1.0 - smoothstep(r - edge, r, dist);
+                    outColor = mix(a, b, m);
+                } else if (uMode == 16) {
+                    // 翻页: the outgoing picture folds away to the left.
+                    float boundary = 1.0 - p;
+                    float fold = sin(3.14159265 * p);
+                    if (cuv.x < boundary) {
+                        float nx = cuv.x / max(boundary, 0.001);
+                        vec4 old = sampleTex(uOutgoing, vec2(nx, cuv.y));
+                        float shade = 1.0 - 0.45 * fold * smoothstep(0.5, 1.0, nx);
+                        old.rgb *= shade;
+                        old.a *= shade;
+                        outColor = old;
+                    } else {
+                        vec4 nw = sampleTex(uIncoming, cuv);
+                        float shadow = (1.0 - smoothstep(0.0, 0.08, cuv.x - boundary)) * fold;
+                        nw.rgb *= 1.0 - 0.35 * shadow;
+                        outColor = nw;
+                    }
+                } else if (uMode == 17) {
+                    // 溶解: deterministic cell-noise threshold dissolve.
+                    vec2 cell = floor(cuv * vec2(60.0 * uAspect, 60.0));
+                    float t = 0.05 + 0.9 * hash21(cell);
+                    float m = smoothstep(t - 0.03, t + 0.03, p);
+                    outColor = mix(a, b, m);
+                } else if (uMode == 18) {
+                    // 抖动: damped two-axis shake with a slight zoom cover.
+                    float amount = sin(3.14159265 * p);
+                    vec2 offA = vec2(sin(p * 37.0), cos(p * 29.0)) * 0.06 * amount;
+                    vec2 offB = vec2(cos(p * 41.0), sin(p * 31.0)) * 0.06 * amount;
+                    float zoom = 1.0 + 0.06 * amount;
+                    vec4 sa = sampleTex(uOutgoing, zoomUv(cuv + offA, zoom));
+                    vec4 sb = sampleTex(uIncoming, zoomUv(cuv + offB, zoom));
+                    outColor = mix(sa, sb, p);
+                } else if (uMode == 19) {
+                    // 拉伸: horizontal stretch cross-fade.
+                    float sA = 1.0 + 0.6 * p;
+                    float sB = 1.6 - 0.6 * p;
+                    vec2 ua = vec2((cuv.x - 0.5) / sA + 0.5, cuv.y);
+                    vec2 ub = vec2((cuv.x - 0.5) / sB + 0.5, cuv.y);
+                    outColor = mix(
+                        sampleTex(uOutgoing, ua),
+                        sampleTex(uIncoming, ub),
+                        p
+                    );
+                }
+                fragColor = outColor;
             }
         """.trimIndent()
 

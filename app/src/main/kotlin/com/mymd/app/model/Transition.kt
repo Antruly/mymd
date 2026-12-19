@@ -7,54 +7,139 @@ const val MIN_TRANSITION_MS = 200
 const val MAX_TRANSITION_MS = 2_000
 const val DEFAULT_TRANSITION_MS = 500
 
-/** The transition kinds offered at a clip join (issue #16). */
+/** The transition kinds offered at a clip join (issues #16 and #100). */
 object TransitionKind {
-    const val FADE = "FADE"
     const val DISSOLVE = "DISSOLVE"
+    const val FADE = "FADE"
+    const val WHITE_FLASH = "WHITE_FLASH"
     const val SLIDE_LEFT = "SLIDE_LEFT"
     const val SLIDE_RIGHT = "SLIDE_RIGHT"
     const val SLIDE_UP = "SLIDE_UP"
     const val SLIDE_DOWN = "SLIDE_DOWN"
     const val ZOOM = "ZOOM"
+    const val ZOOM_OUT = "ZOOM_OUT"
+    const val ROTATE = "ROTATE"
+    const val BLUR = "BLUR"
+    const val GLITCH = "GLITCH"
+    const val FLASH_CUT = "FLASH_CUT"
+    const val ERASE = "ERASE"
+    const val CIRCLE = "CIRCLE"
+    const val DIAMOND = "DIAMOND"
+    const val PAGE_FLIP = "PAGE_FLIP"
+    const val PIXEL_DISSOLVE = "PIXEL_DISSOLVE"
+    const val SHAKE = "SHAKE"
+    const val STRETCH = "STRETCH"
 
-    /** Picker order, matching EDITOR-SPEC §9. */
+    /** Picker order: the 20 local GL transitions of issue #100. */
     val ALL = listOf(
-        FADE,
         DISSOLVE,
+        FADE,
+        WHITE_FLASH,
         SLIDE_LEFT,
         SLIDE_RIGHT,
         SLIDE_UP,
         SLIDE_DOWN,
         ZOOM,
+        ZOOM_OUT,
+        ROTATE,
+        BLUR,
+        GLITCH,
+        FLASH_CUT,
+        ERASE,
+        CIRCLE,
+        DIAMOND,
+        PAGE_FLIP,
+        PIXEL_DISSOLVE,
+        SHAKE,
+        STRETCH,
     )
 
     fun isValid(kind: String): Boolean = kind in ALL
 
     /** Chinese label for the picker and the join badge. */
     fun label(kind: String): String = when (kind) {
-        FADE -> "淡入淡出"
         DISSOLVE -> "叠化"
+        FADE -> "黑场"
+        WHITE_FLASH -> "白闪"
         SLIDE_LEFT -> "左推移"
         SLIDE_RIGHT -> "右推移"
         SLIDE_UP -> "上推移"
         SLIDE_DOWN -> "下推移"
-        ZOOM -> "缩放"
+        ZOOM -> "放大"
+        ZOOM_OUT -> "缩小"
+        ROTATE -> "旋转"
+        BLUR -> "模糊"
+        GLITCH -> "故障"
+        FLASH_CUT -> "闪切"
+        ERASE -> "擦除"
+        CIRCLE -> "圆形"
+        DIAMOND -> "菱形"
+        PAGE_FLIP -> "翻页"
+        PIXEL_DISSOLVE -> "溶解"
+        SHAKE -> "抖动"
+        STRETCH -> "拉伸"
         else -> "叠化"
     }
 
     /** Short label used on the small join badge. */
     fun shortLabel(kind: String): String = when (kind) {
-        FADE -> "淡"
         DISSOLVE -> "叠"
+        FADE -> "黑"
+        WHITE_FLASH -> "白"
         SLIDE_LEFT -> "左"
         SLIDE_RIGHT -> "右"
         SLIDE_UP -> "上"
         SLIDE_DOWN -> "下"
-        ZOOM -> "缩"
+        ZOOM -> "大"
+        ZOOM_OUT -> "小"
+        ROTATE -> "旋"
+        BLUR -> "模"
+        GLITCH -> "障"
+        FLASH_CUT -> "闪"
+        ERASE -> "擦"
+        CIRCLE -> "圆"
+        DIAMOND -> "菱"
+        PAGE_FLIP -> "翻"
+        PIXEL_DISSOLVE -> "溶"
+        SHAKE -> "抖"
+        STRETCH -> "拉"
         else -> "叠"
     }
 
-    /** ffmpeg `xfade` transition name; FADE fades through black. */
+    /**
+     * Shader selector for the single GL transition pass (issue #100). Every
+     * kind has its own branch driven by progress 0..1; preview and GL export
+     * bind the same id from the RenderPlan.
+     */
+    fun shaderId(kind: String): Int = when (kind) {
+        DISSOLVE -> 0
+        FADE -> 1
+        WHITE_FLASH -> 2
+        SLIDE_LEFT -> 3
+        SLIDE_RIGHT -> 4
+        SLIDE_UP -> 5
+        SLIDE_DOWN -> 6
+        ZOOM -> 7
+        ZOOM_OUT -> 8
+        ROTATE -> 9
+        BLUR -> 10
+        GLITCH -> 11
+        FLASH_CUT -> 12
+        ERASE -> 13
+        CIRCLE -> 14
+        DIAMOND -> 15
+        PAGE_FLIP -> 16
+        PIXEL_DISSOLVE -> 17
+        SHAKE -> 18
+        STRETCH -> 19
+        else -> 0
+    }
+
+    /**
+     * Legacy ffmpeg `xfade` name kept for the pure compatibility plan builder.
+     * The compatibility exporter refuses transition projects instead of
+     * approximating the GL transitions (issue #100: ffmpeg 无权近似).
+     */
     fun xfadeName(kind: String): String = when (kind) {
         FADE -> "fade"
         DISSOLVE -> "dissolve"

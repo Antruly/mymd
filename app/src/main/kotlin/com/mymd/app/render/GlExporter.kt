@@ -602,10 +602,10 @@ class GlExporter(
                 Log.w(TAG, "ffmpeg fallback failed: ${fallback.error}")
                 // The compatibility pass owns the output location now: nothing
                 // of the GL attempt is kept for a resume. A GL-only effect
-                // (调节/混合/蒙版) cannot be reproduced by ffmpeg, so name the
-                // real reason instead of a generic failure (issue #71).
+                // (转场/调节/混合/蒙版) cannot be reproduced by ffmpeg, so name
+                // the real reason instead of a generic failure (issues #71/#100).
                 val message = if (project.usesGlOnlyEffects()) {
-                    "该设备的 GL 导出失败；调节、混合、蒙版与花字只支持 GL 导出"
+                    "该设备的 GL 导出失败；转场、调节、混合、蒙版与花字只支持 GL 导出"
                 } else {
                     fallback.error ?: failureMessage(t)
                 }
@@ -849,7 +849,8 @@ class GlExporter(
             tracks.any { track ->
                 track.kind.isEffectTrack ||
                     track.clips.any { clip ->
-                        clip.blend != BlendMode.NORMAL || clip.mask != null ||
+                        clip.transitionIn != null ||
+                            clip.blend != BlendMode.NORMAL || clip.mask != null ||
                             TextPresets.normalize(clip.text?.presetId ?: "") != TextPresets.NONE
                     }
             }

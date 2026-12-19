@@ -1145,6 +1145,37 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         refreshPlayback()
     }
 
+    /**
+     * 「应用到全部」 (issue #100): writes the chosen kind and duration at every
+     * adjacent join of every video track, clamping per pair. One undo entry.
+     */
+    fun applyTransitionToAll(kind: String, durationMs: Int) {
+        val base = project ?: return
+        val requested = Transition(kind, durationMs)
+        var next = base
+        var count = 0
+        base.tracks.filter { it.kind == TrackKind.VIDEO }.forEach { track ->
+            val sorted = track.clips.sortedBy { it.timelineStartMs }
+            for (index in 1 until sorted.size) {
+                val prev = sorted[index - 1]
+                val incoming = sorted[index]
+                if (!TransitionWindow.isAdjacent(prev, incoming)) continue
+                val clamped = TransitionWindow.clamp(prev, incoming, requested) ?: continue
+                val currentId = incoming.id
+                next = next.updateClip(currentId) { it.copy(transitionIn = clamped) }
+                count++
+            }
+        }
+        if (count == 0) {
+            showToast("没有可添加转场的相邻片段")
+            return
+        }
+        commitEdit { _ -> next }
+        transitionSheetFor = null
+        refreshPlayback()
+        showToast("已应用到 $count 处")
+    }
+
     /** Removes the transition before [clipId] (long-press → 删除). */
     fun removeTransition(clipId: String) {
         commitEdit { p -> p.updateClip(clipId) { it.copy(transitionIn = null) } }
@@ -1370,6 +1401,17 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
             settings.copy(codec = ExportCodec.H264)
         } else {
             settings.normalized()
+        }
+        // Issue #100: transitions are a GL shader pass; ffmpeg is not allowed
+        // to approximate them with xfade, so the compatibility encoder refuses
+        // a project that has any transition.
+        if (actual.encoder != ExportEncoder.GL &&
+            current.tracks.any { track -> track.clips.any { it.transitionIn != null } }
+        ) {
+            scope.launch {
+                snackbarHostState.showSnackbar("转场仅支持 GL 导出，兼容（ffmpeg）不做近似")
+            }
+            return
         }
         if (!hasSpaceForExport(actual)) return
         exportSheet = false
@@ -3305,8 +3347,8 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
         )
     }
 
-    // Transition picker (issue #16): the 7 kinds and a 0.2–2 s slider for the
-    // join before the chosen clip.
+    // Transition picker (issue #16, #100): 20 local GL transitions and a
+    // 0.2–2 s slider for the join before the chosen clip, plus 应用到全部.
     val transitionTarget = transitionSheetFor?.let { id ->
         project?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == id }
     }
@@ -3320,6 +3362,7 @@ fun TimelineScreen(projectId: String, repository: MediaRepository, vaultStore: V
                 prev = pair.first,
                 onDismiss = { transitionSheetFor = null },
                 onApply = { kind, durationMs -> applyTransition(transitionTarget, kind, durationMs) },
+                onApplyAll = { kind, durationMs -> applyTransitionToAll(kind, durationMs) },
             )
         }
     }
@@ -4475,10 +4518,10 @@ private fun formatKeyframeValue(property: String, value: Float): String = when (
 }
 
 /**
- * Transition picker (issue #16, EDITOR-SPEC §9): a horizontal row of the seven
- * kinds, a duration slider bounded by the neighbours, and 添加/修改 + 删除.
- * The duration is clamped as the slider moves, so the chip text always shows
- * the value that will be stored.
+ * Transition picker (issues #16, #100): a horizontal row of the 20 local GL
+ * transitions, a duration slider bounded by the neighbours, and 添加/修改 +
+ * 应用到全部 + 取消. The duration is clamped as the slider moves, so the chip
+ * text always shows the value that will be stored.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -4487,6 +4530,7 @@ private fun TransitionPickerSheet(
     prev: Clip,
     onDismiss: () -> Unit,
     onApply: (kind: String, durationMs: Int) -> Unit,
+    onApplyAll: (kind: String, durationMs: Int) -> Unit,
 ) {
     val maxMs = TransitionWindow.maxDurationMs(prev, incoming)
     val existing = TransitionWindow.overlapFor(prev, incoming, incoming.transitionIn)
@@ -4522,7 +4566,7 @@ private fun TransitionPickerSheet(
                 color = Palette.Ink,
             )
             Text(
-                "两段之间的过渡 · 最长 ${formatTransitionSeconds(maxMs)} 秒",
+                "20 种转场 · 两段之间的过渡 · 最长 ${formatTransitionSeconds(maxMs)} 秒",
                 style = MaterialTheme.typography.bodySmall,
                 color = Palette.Muted,
             )
@@ -4608,12 +4652,15 @@ private fun TransitionPickerSheet(
                 ) {
                     Text(if (existing != null) "保存" else "添加")
                 }
+                TextButton(onClick = { onApplyAll(kind, durationMs) }) {
+                    Text("应用到全部", color = Palette.Accent)
+                }
                 TextButton(onClick = onDismiss) {
                     Text("取消", color = Palette.Muted)
                 }
             }
             Text(
-                text = "${TransitionKind.label(kind)} · 预览与导出一致",
+                text = "${TransitionKind.label(kind)} · 本地 GL 着色器 · 预览与导出一致；兼容（ffmpeg）不支持转场",
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.Muted,
             )

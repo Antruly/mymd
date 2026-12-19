@@ -166,7 +166,11 @@ object ConsistencyCheck {
         }
     }
 
-    /** Copies an RGBA_8888 image plane into a bitmap, flipping GL's origin. */
+    /**
+     * Copies an RGBA_8888 image plane into a bitmap. The ImageReader rows are
+     * already top-down in this readback path; flipping them would invert the
+     * preview against the encoder output.
+     */
     private fun toBitmap(image: Image): Bitmap {
         val plane = image.planes[0]
         val buffer = plane.buffer
@@ -187,7 +191,7 @@ object ConsistencyCheck {
                 val g = buffer.get(offset + 1).toInt() and 0xFF
                 val b = buffer.get(offset + 2).toInt() and 0xFF
                 val a = buffer.get(offset + 3).toInt() and 0xFF
-                pixels[(height - 1 - y) * width + x] = Color.argb(a, r, g, b)
+                pixels[y * width + x] = Color.argb(a, r, g, b)
             }
         }
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
